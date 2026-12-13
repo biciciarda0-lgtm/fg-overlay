@@ -1,4 +1,4 @@
-# LarpFG Reborn v0.6.0 — fail-open live X2
+# LarpFG Reborn v0.7.0 — fail-open live X2
 Extract the full ZIP. The EXE, native DLLs and bundled RIFE model must stay together. No runtime downloads are initiated. A working Vulkan driver and Windows C++ runtime are required.
 
 ## Use
@@ -22,3 +22,6 @@ Bounded readback under inference load, reused RGB conversion buffers, faster row
 
 ## 0.6.0
 Fail-open overlay: no 10 FPS fallback replay. Slow inference or blocked DXGI triggers a two-second cooldown; three good pairs are required to resume. Nonblocking DXGI Present, reuse of consecutive BGR input, fresher pending pairs and explicit 540p performance / 720p balanced / experimental 1080p modes. RIFE v4.6 and upstream FP16 storage are unchanged. 540p trades image resolution for speed. CPU readback/upload remains, no TensorRT or zero-copy implementation in this release. Log measures capture callback rate and successful overlay presents, not game render FPS. Actual GPU timings and overlay behavior need hardware testing.
+
+## 0.7.0 — experimental accelerated capture and arithmetic
+Live capture attempts D3D11 compute scaling and a reusable three-slot nonblocking staging ring; CPU capture remains the fallback when the native path fails. This removes full-resolution readback when processing at a lower resolution but is NOT end-to-end zero-copy. NVIDIA devices reporting FP16 arithmetic support request it in ncnn; other devices retain the prior arithmetic mode. To disable the experimental FP16 path, set environment variable LARPFG_DISABLE_FP16 before launching. Logs separate native RIFE and color conversion time and count pending capture copies. TensorRT/ONNX model conversion and GPU-memory Vulkan/D3D interop are not shipped. Actual speed, precision and driver compatibility require physical GPU testing.

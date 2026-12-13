@@ -48,6 +48,11 @@ fn preview_rgba(raw: &[u8], width: usize, height: usize, pitch: usize)
     rgba_with_limit(raw, width, height, pitch, [MAX_WIDTH, MAX_HEIGHT])
 }
 
+fn scaled_size(width: usize, height: usize, limit: [usize;2]) -> [usize;2] {
+    let scale = (limit[0] as f64 / width as f64).min(limit[1] as f64 / height as f64).min(1.0);
+    [((width as f64 * scale).floor() as usize).max(1), ((height as f64 * scale).floor() as usize).max(1)]
+}
+
 fn rgba_with_limit(raw: &[u8], width: usize, height: usize, pitch: usize, limit: [usize;2])
     -> Result<([usize; 2], Vec<u8>), String>
 {
@@ -56,10 +61,7 @@ fn rgba_with_limit(raw: &[u8], width: usize, height: usize, pitch: usize, limit:
     if width == 0 || height == 0 || pitch < row || raw.len() < required {
         return Err("Invalid capture buffer dimensions".into());
     }
-    let scale = (limit[0] as f64 / width as f64)
-        .min(limit[1] as f64 / height as f64).min(1.0);
-    let w = ((width as f64 * scale).floor() as usize).max(1);
-    let h = ((height as f64 * scale).floor() as usize).max(1);
+    let [w,h] = scaled_size(width,height,limit);
     let mut rgba = Vec::with_capacity(w * h * 4);
     if w == width && h == height {
         for line in raw.chunks_exact(pitch).take(height) { rgba.extend_from_slice(&line[..row]); }
@@ -80,6 +82,8 @@ fn rgba_with_limit(raw: &[u8], width: usize, height: usize, pitch: usize, limit:
 struct Handler {
     shared: Mailbox,
     last_preview: Option<Instant>,
+    gpu_readback: Option<crate::capture_gpu::Reader>,
+    gpu_failed: bool,
 }
 
 impl GraphicsCaptureApiHandler for Handler {
@@ -87,7 +91,7 @@ impl GraphicsCaptureApiHandler for Handler {
     type Error = String;
 
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
-        Ok(Self { shared: ctx.flags, last_preview: None })
+        Ok(Self { shared: ctx.flags, last_preview: None, gpu_readback: None, gpu_failed: false })
     }
 
     fn on_frame_arrived(&mut self, frame: &mut Frame<'_>, _: InternalCaptureControl)
@@ -107,16 +111,46 @@ impl GraphicsCaptureApiHandler for Handler {
         if width == 0 || height == 0 {
             return Ok(());
         }
-        if fg.as_ref().is_some_and(|sink| !sink.wants_frame()) { self.last_preview = None; return Ok(()); }
+        if fg.as_ref().is_some_and(|sink| !sink.wants_frame()) { self.last_preview = None; if let Some(reader) = &mut self.gpu_readback { reader.reset(); } return Ok(()); }
         let interval = fg.as_ref().map_or(PREVIEW_INTERVAL, |sink| sink.interval);
         if self.last_preview.is_some_and(|t| arrival.duration_since(t) < interval) {
             return Ok(());
         }
         if fg.as_ref().is_some_and(|sink| !sink.wants_readback()) { return Ok(()); }
         self.last_preview = Some(arrival);
+        let limit = fg.as_ref().map_or([MAX_WIDTH, MAX_HEIGHT], |sink| sink.max_size);
+        // The live path resizes on D3D11 and maps only completed staging copies.
+        if let Some(sink) = fg.as_ref() {
+            if !self.gpu_failed {
+                if self.gpu_readback.is_none() {
+                    match crate::capture_gpu::Reader::new() {
+                        Ok(reader) => { self.gpu_readback = Some(reader); crate::logging::write("capture backend=D3D11 async staging"); }
+                        Err(e) => { self.gpu_failed = true; crate::logging::write(&format!("capture GPU init failed: {e}; CPU fallback")); }
+                    }
+                }
+                if let Some(reader) = &mut self.gpu_readback {
+                    let size = scaled_size(width,height,limit);
+                    match reader.read(frame,size,arrival) {
+                        Ok(Some((rgba, captured_at))) => {
+                            let ms = arrival.elapsed().as_secs_f64()*1000.0;
+                            if captured_at.elapsed() <= sink.interval.mul_f64(2.5) {
+                                sink.offer(crate::rife::Sample { size, rgba: Arc::new(rgba), arrival: captured_at }, ms);
+                                if let Ok(mut shared) = self.shared.lock() { shared.produced += 1; }
+                            } else { sink.capture_pending(); }
+                            return Ok(());
+                        }
+                        Ok(None) => { sink.capture_pending(); return Ok(()); }
+                        Err(e) => {
+                            crate::logging::write(&format!("capture GPU path failed: {e}; CPU fallback"));
+                            self.gpu_failed = true;
+                            self.gpu_readback = None;
+                        }
+                    }
+                }
+            }
+        }
         let mut buffer = frame.buffer().map_err(|e| e.to_string())?;
         let pitch = buffer.row_pitch() as usize;
-        let limit = fg.as_ref().map_or([MAX_WIDTH, MAX_HEIGHT], |sink| sink.max_size);
         let (size, rgba) = rgba_with_limit(buffer.as_raw_buffer(), width, height, pitch, limit)?;
         drop(buffer);
         let processing_ms = arrival.elapsed().as_secs_f64() * 1000.0;

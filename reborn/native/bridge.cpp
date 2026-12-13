@@ -4,6 +4,7 @@
 #include "gpu.h"
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -50,7 +51,9 @@ API void* lf_create(const wchar_t* model, int gpu, char* info, int capacity) {
             message(info, capacity, "RIFE model load failed");
             return nullptr;
         }
-        std::string name = std::to_string(gpu) + ": " + ncnn::get_gpu_info(gpu).device_name();
+        const auto& device_info = ncnn::get_gpu_info(gpu);
+        const bool fp16 = device_info.vendor_id() == 0x10de && device_info.support_fp16_arithmetic() && !std::getenv("LARPFG_DISABLE_FP16");
+        std::string name = std::to_string(gpu) + ": " + device_info.device_name() + (fp16 ? " | FP16 arithmetic requested" : " | FP32 arithmetic");
         message(info, capacity, name.c_str());
         return s.release();
     } catch (...) {

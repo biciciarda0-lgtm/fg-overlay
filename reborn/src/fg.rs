@@ -44,6 +44,9 @@ struct State {
     slow_pairs: u32,
     present_busy: u64,
     cooldown_skips: u64,
+    capture_pending: u64,
+    native_ms: f64,
+    convert_ms: f64,
 }
 
 pub struct Sink {
@@ -75,7 +78,7 @@ impl Sink {
         !self.stopped() && self.foreground.load(Ordering::Acquire)
     }
     fn budget(&self) -> Duration { self.interval.mul_f64(1.45) }
-    fn max_age(&self) -> Duration { self.interval.mul_f64(3.0).min(Duration::from_millis(110)) }
+    fn max_age(&self) -> Duration { self.interval.mul_f64(4.0).min(Duration::from_millis(140)) }
     fn bypass(&self, s: &mut State, reason: &str) {
         if s.retry_at.is_some_and(|t| t > Instant::now()) { return; }
         s.epoch += 1;
@@ -92,6 +95,7 @@ impl Sink {
             if !s.ready || (s.busy && s.pending.as_ref().is_some_and(|p| p.b.sample.arrival.elapsed() < self.interval)) { s.skipped_busy += 1; false } else { true }
         }).unwrap_or(false)
     }
+    pub fn capture_pending(&self) { if let Ok(mut s) = self.state.lock() { s.capture_pending += 1; } }
     pub fn offer(&self, sample: Sample, capture_ms: f64) {
         if !self.wants_frame() { return; }
         if let Ok(mut s) = self.state.lock() {
@@ -162,6 +166,7 @@ fn inference(sink: &Sink, gpu: i32) -> Result<(), String> {
         if !sink.wants_frame() || pair.epoch != s.epoch { continue; }
         s.generated += 1;
         s.ms = ms;
+        s.native_ms = engine.native_ms; s.convert_ms = engine.convert_ms;
         let age = pair.b.sample.arrival.elapsed();
         let duration = Duration::from_secs_f64(ms / 1000.0);
         let too_slow = duration > sink.budget() || age > sink.max_age();
@@ -248,6 +253,7 @@ fn output(sink: &Sink, hwnd: usize, pid: u32) -> Result<(), String> {
         sink.foreground.store(true, Ordering::Release);
         let (ready, healthy, latest, packet) = {
             let mut s = sink.state.lock().map_err(|_| "FG mailbox poisoned")?;
+            // An asynchronous staging copy introduces up to one sample of latency.
             (s.ready, s.good_pairs >= 3 && s.retry_at.is_none(), s.last.clone(), s.packet.take())
         };
         if !ready || !healthy {
@@ -354,7 +360,7 @@ impl Session {
     pub fn finished(&self) -> bool { self.inference.is_finished() && self.output.is_finished() }
     pub fn failed_thread(&self) -> bool { !self.sink.stopped() && (self.inference.is_finished() || self.output.is_finished()) }
     pub fn log_metrics(&self, capture_fps: f64, real: f64, mid: f64) {
-        let line = self.sink.state.lock().ok().map(|s| format!("capture_fps={capture_fps:.1} present_real_fps={real:.1} present_mid_fps={mid:.1} readback_resize_ms={:.2} rife_ms={:.2} present_ms={:.2} generated={} dropped={} busy_skips={} scene_skips={} age_skips={} stale_output={} fallback={} stalls={} foreground={} overloads={} good_pairs={} present_busy={} cooldown_skips={} status={}", s.capture_ms,s.ms,s.present_ms,s.generated,s.dropped,s.skipped_busy,s.skipped_scene,s.skipped_age,s.stale_output,s.fallback,s.stalls,self.sink.wants_frame(),s.overloads,s.good_pairs,s.present_busy,s.cooldown_skips,s.status));
+        let line = self.sink.state.lock().ok().map(|s| format!("capture_fps={capture_fps:.1} present_real_fps={real:.1} present_mid_fps={mid:.1} readback_resize_ms={:.2} rife_ms={:.2} present_ms={:.2} generated={} dropped={} busy_skips={} scene_skips={} age_skips={} stale_output={} fallback={} stalls={} foreground={} overloads={} good_pairs={} present_busy={} cooldown_skips={} capture_pending={} native_rife_ms={:.2} color_convert_ms={:.2} status={}", s.capture_ms,s.ms,s.present_ms,s.generated,s.dropped,s.skipped_busy,s.skipped_scene,s.skipped_age,s.stale_output,s.fallback,s.stalls,self.sink.wants_frame(),s.overloads,s.good_pairs,s.present_busy,s.cooldown_skips,s.capture_pending,s.native_ms,s.convert_ms,s.status));
         if let Some(line) = line { crate::logging::write(&line); }
     }
     pub fn meter(&self) -> Option<Meter> {
@@ -378,7 +384,7 @@ mod tests {
     }
     #[test] fn budget_is_bounded() {
         let sink = Sink::new(30,[1280,720]);
-        assert!(sink.budget() > Duration::from_millis(33)); assert!(sink.max_age() < Duration::from_millis(100));
+        assert!(sink.budget() > Duration::from_millis(33)); assert!(sink.max_age() <= Duration::from_millis(140));
     }
     #[test] fn first_pair() { assert_eq!(plan(None, 1, 2), vec![Step::RealA,Step::Mid,Step::RealB]); }
     #[test] fn consecutive_pair() { assert_eq!(plan(Some(2),2,3), vec![Step::Mid,Step::RealB]); }

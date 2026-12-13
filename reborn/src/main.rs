@@ -3,6 +3,8 @@ use eframe::egui;
 #[cfg(windows)]
 mod capture;
 #[cfg(windows)]
+mod capture_gpu;
+#[cfg(windows)]
 mod rife;
 #[cfg(windows)]
 mod fg;
@@ -58,7 +60,7 @@ impl eframe::App for App {
         #[cfg(windows)]
         self.capture.poll(ctx);
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("LarpFG Reborn / 0.6.0");
+            ui.heading("LarpFG Reborn / 0.7.0");
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.live, false, "RIFE laboratuvari");
                 ui.selectable_value(&mut self.live, true, "FG X2");
@@ -82,4 +84,4 @@ impl eframe::App for App {
         });
     }
 }
-fn main() -> eframe::Result<()> { #[cfg(windows)] crate::logging::write("LarpFG v0.6.0 launched"); eframe::run_native("LarpFG Reborn", eframe::NativeOptions::default(), Box::new(|_| Ok(Box::new(App::default())))) }
+fn main() -> eframe::Result<()> { #[cfg(windows)] crate::logging::write("LarpFG v0.7.0 launched"); eframe::run_native("LarpFG Reborn", eframe::NativeOptions::default(), Box::new(|_| Ok(Box::new(App::default())))) }

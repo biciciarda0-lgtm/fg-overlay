@@ -26,3 +26,19 @@ for name in ("flownet", "contextnet", "fusionnet"):
     assert source.count(old) == 1, old
     source = source.replace(old, f"if (!{old[:-1]}) return -1;")
 path.write_text(source, encoding="utf-8")
+
+# Enable arithmetic half precision on NVIDIA GPUs only, when ncnn reports support.
+# The environment escape hatch retains the upstream numerical path.
+source = path.read_text(encoding="utf-8")
+source = '#include <cstdlib>\n' + source
+old = 'opt.use_fp16_arithmetic = false;'
+assert source.count(old) == 1
+source = source.replace(old, 'opt.use_fp16_arithmetic = vkdev && vkdev->info.vendor_id() == 0x10de && vkdev->info.support_fp16_arithmetic() && !std::getenv("LARPFG_DISABLE_FP16");')
+# Shader options can differ when the user switches GPUs between sessions.
+# Do not share compiled shader bytecode across distinct option sets.
+source = source.replace('static std::vector<uint32_t> spirv;', 'std::vector<uint32_t> spirv;')
+path.write_text(source, encoding="utf-8")
+warp = path.with_name("warp.cpp")
+source = warp.read_text(encoding="utf-8")
+source = source.replace('static std::vector<uint32_t> spirv;', 'std::vector<uint32_t> spirv;')
+warp.write_text(source, encoding="utf-8")
