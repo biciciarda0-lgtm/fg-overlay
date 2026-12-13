@@ -18,6 +18,7 @@ pub(crate) struct Native {
     destroy: Destroy,
     _library: libloading::Library,
     input_a: Vec<u8>, input_b: Vec<u8>, output: Vec<u8>,
+    last_b: Option<Arc<Vec<u8>>>,
 }
 
 impl Native {
@@ -46,7 +47,7 @@ impl Native {
             let end = info.iter().position(|&v| v == 0).unwrap_or(info.len());
             let text = String::from_utf8_lossy(&info[..end]).into_owned();
             if handle.is_null() { return Err(text); }
-            Ok((Self { handle, process, destroy, _library: library, input_a: Vec::new(), input_b: Vec::new(), output: Vec::new() }, text))
+            Ok((Self { handle, process, destroy, _library: library, input_a: Vec::new(), input_b: Vec::new(), output: Vec::new(), last_b: None }, text))
         }
     }
 
@@ -56,8 +57,11 @@ impl Native {
         if w == 0 || h == 0 || w > 1920 || h > 1080 { return Err("On izleme boyutu gecersiz".into()); }
         let length = w * h * 3;
         if a.rgba.len() != w*h*4 || b.rgba.len() != w*h*4 { return Err("Kare tamponu gecersiz".into()); }
-        rgba_to_bgr_into(&a.rgba, &mut self.input_a);
+        if self.last_b.as_ref().is_some_and(|last| Arc::ptr_eq(last,&a.rgba)) {
+            std::mem::swap(&mut self.input_a,&mut self.input_b);
+        } else { rgba_to_bgr_into(&a.rgba, &mut self.input_a); }
         rgba_to_bgr_into(&b.rgba, &mut self.input_b);
+        self.last_b = Some(b.rgba.clone());
         self.output.resize(length,0);
         let status = unsafe { (self.process)(self.handle, self.input_a.as_ptr(), self.input_b.as_ptr(), self.output.as_mut_ptr(), w as i32, h as i32, length) };
         if status != 0 { return Err(format!("RIFE islem hatasi: {status}")); }

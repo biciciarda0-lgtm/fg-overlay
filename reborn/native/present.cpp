@@ -180,7 +180,8 @@ API int lf_present_frame(void* handle, const uint8_t* rgba, int width, int heigh
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
         p->showing = true;
     }
-    HRESULT hr = p->swap->Present(1, 0);
+    HRESULT hr = p->swap->Present(1, DXGI_PRESENT_DO_NOT_WAIT);
+    if (hr == DXGI_ERROR_WAS_STILL_DRAWING) { p->hide(); return 2; }
     if (hr == DXGI_STATUS_OCCLUDED) { p->hide(); return 0; }
     if (FAILED(hr)) { p->hide(); return -2; }
     return 1;

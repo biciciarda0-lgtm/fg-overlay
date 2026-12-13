@@ -1,4 +1,4 @@
-# LarpFG Reborn v0.5.0 — experimental live X2
+# LarpFG Reborn v0.6.0 — fail-open live X2
 Extract the full ZIP. The EXE, native DLLs and bundled RIFE model must stay together. No runtime downloads are initiated. A working Vulkan driver and Windows C++ runtime are required.
 
 ## Use
@@ -6,7 +6,7 @@ Extract the full ZIP. The EXE, native DLLs and bundled RIFE model must stay toge
 2. Open LarpFG, refresh the window list, select the game, and press **FG X2 BASLAT**. The source cap defaults to 30 FPS and the processing limit to 720p; native output is stretched to the window. 1080p and higher source caps are experimental.
 3. Switch to the game. A non-activating, click-through Win32 overlay uses a D3D11 swap chain to display actual original / RIFE-generated / original sequences over the selected window. It hides on Alt+Tab, minimization, or capture stalls, and the input is intended to remain with the game.
 4. Press **Ctrl+Shift+F11** to stop; if necessary Alt+Tab and click Stop. If the hotkey cannot be registered, the presenter refuses to start. Exclusive fullscreen, HDR, protected windows, unusual drivers, and multi-monitor configurations are not validated.
-5. The UI reports actual successful DXGI Present calls by real/generated counts; it is not a physical display FPS measurement. If inference misses the deadline, the presenter may show a fresh original or drop a stale pair. It does not claim a guaranteed 2x multiplier.
+5. The UI reports actual successful DXGI Present calls by real/generated counts; it is not a physical display FPS measurement. If inference misses the deadline, the overlay is hidden rather than replaying slow originals. After overload, it backs off for two seconds and requires three healthy pairs before showing again. It does not claim a guaranteed 2x multiplier.
 
 ## Architecture
 Windows Graphics Capture samples directly into a bounded paired-frame mailbox without routing through egui. The pinned RIFE/ncnn Vulkan worker processes frame pairs independently and keeps model weights loaded. The native D3D11 presenter schedules actual midpoint and original frames using half of the measured capture interval and vsync. Stale pairs cannot be displayed in reverse order; hard scene cuts skip interpolation. CPU readback/upload still occurs; zero-copy interop, optimal pacing and full resolution performance remain future work.
@@ -15,7 +15,10 @@ The diagnostic capture and original file-based lab are retained. GPU inference, 
 
 See the bundled third-party licenses for pinned nihui/rife-ncnn-vulkan and ncnn. The original code remains separate from the upstream implementations.
 
-Hotfix 0.5.0: correct the bundled parameter file length and verify runtime model sizes during packaging. Physical GPU and overlay behavior remain unverified.
+Hotfix 0.6.0: correct the bundled parameter file length and verify runtime model sizes during packaging. Physical GPU and overlay behavior remain unverified.
 
 ## 0.5.0
 Bounded readback under inference load, reused RGB conversion buffers, faster row copying and revised pacing deadlines. The local larpfg.log records sampled performance, GPU selection and failures; it rotates at 10 MB. No network logging. CPU readback and GPU uploads remain; no zero-copy or performance guarantee.
+
+## 0.6.0
+Fail-open overlay: no 10 FPS fallback replay. Slow inference or blocked DXGI triggers a two-second cooldown; three good pairs are required to resume. Nonblocking DXGI Present, reuse of consecutive BGR input, fresher pending pairs and explicit 540p performance / 720p balanced / experimental 1080p modes. RIFE v4.6 and upstream FP16 storage are unchanged. 540p trades image resolution for speed. CPU readback/upload remains, no TensorRT or zero-copy implementation in this release. Log measures capture callback rate and successful overlay presents, not game render FPS. Actual GPU timings and overlay behavior need hardware testing.

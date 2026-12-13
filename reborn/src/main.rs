@@ -58,7 +58,7 @@ impl eframe::App for App {
         #[cfg(windows)]
         self.capture.poll(ctx);
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("LarpFG Reborn / 0.5.0");
+            ui.heading("LarpFG Reborn / 0.6.0");
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.live, false, "RIFE laboratuvari");
                 ui.selectable_value(&mut self.live, true, "FG X2");
@@ -82,4 +82,4 @@ impl eframe::App for App {
         });
     }
 }
-fn main() -> eframe::Result<()> { #[cfg(windows)] crate::logging::write("LarpFG v0.5.0 launched"); eframe::run_native("LarpFG Reborn", eframe::NativeOptions::default(), Box::new(|_| Ok(Box::new(App::default())))) }
+fn main() -> eframe::Result<()> { #[cfg(windows)] crate::logging::write("LarpFG v0.6.0 launched"); eframe::run_native("LarpFG Reborn", eframe::NativeOptions::default(), Box::new(|_| Ok(Box::new(App::default())))) }

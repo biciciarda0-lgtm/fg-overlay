@@ -196,7 +196,7 @@ pub struct CaptureUi {
     rife: crate::rife::RifeUi,
     fg: Option<crate::fg::Session>,
     fg_fps: u32,
-    fg_high: bool,
+    fg_resolution: u32,
     fg_meter: Option<crate::fg::Meter>,
     fg_sample: Option<(Instant,u64,u64)>,
     fg_real_rate: f64,
@@ -244,13 +244,14 @@ impl CaptureUi {
         let Some(target) = self.selected.and_then(|i| self.targets.get(i)).cloned() else { return };
         if self.session.is_some() || self.fg.is_some() || self.rife.busy() { return; }
         let fps = if self.fg_fps == 0 { 30 } else { self.fg_fps };
-        match crate::fg::Session::start(target.window.as_raw_hwnd() as usize, target.pid, self.rife.gpu_index(), fps, self.fg_high) {
+        match crate::fg::Session::start(target.window.as_raw_hwnd() as usize, target.pid, self.rife.gpu_index(), fps, match self.fg_resolution { 1 => [960,540], 2 => [1920,1080], _ => [1280,720] }) {
             Ok(fg) => {
                 let sink = fg.sink.clone();
                 self.fg = Some(fg);
                 self.fg_meter = None;
                 self.fg_sample = Some((Instant::now(), 0, 0));
                 self.fg_real_rate = 0.0; self.fg_mid_rate = 0.0;
+                self.fg_log_at = None;
                 self.start_capture(Some(sink));
                 if self.session.is_none() { if let Some(fg) = &self.fg { fg.stop(); } }
             }
@@ -417,8 +418,13 @@ impl CaptureUi {
             if self.fg_fps == 0 { self.fg_fps = 30; }
             ui.horizontal(|ui| {
                 ui.label("Kaynak FPS siniri:");
-                for fps in [30, 45, 60, 72] { ui.selectable_value(&mut self.fg_fps, fps, fps.to_string()); }
-                ui.checkbox(&mut self.fg_high, "1080p (daha agir)");
+                for fps in [24, 30, 45, 60, 72] { ui.selectable_value(&mut self.fg_fps, fps, fps.to_string()); }
+            });
+            ui.horizontal(|ui| {
+                ui.label("RIFE isleme cozunurlugu:");
+                ui.selectable_value(&mut self.fg_resolution, 1, "540p Hiz");
+                ui.selectable_value(&mut self.fg_resolution, 0, "720p Dengeli");
+                ui.selectable_value(&mut self.fg_resolution, 2, "1080p Deneysel");
             });
             ui.horizontal(|ui| {
                 if ui.add_enabled(self.selected.is_some(), egui::Button::new("FG X2 BASLAT")).clicked() { self.start_fg(); }
@@ -431,7 +437,7 @@ impl CaptureUi {
         }
         ui.label(&self.status);
         ui.strong("Ctrl+Shift+F11: FG durdur");
-        ui.small("Otomatik log: EXE yaninda larpfg.log");
+        ui.small("Otomatik log: EXE yaninda larpfg.log. RIFE gecikirse katman gizlenir; oyun gorunur.");
         if let Some(m) = &self.fg_meter {
             ui.label(&m.status);
             ui.label(format!("Vulkan GPU: {}", m.gpu));
