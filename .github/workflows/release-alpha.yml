@@ -1,0 +1,22 @@
+name: Publish LarpFG alpha
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/release-alpha.yml]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Verify Windows package and publish prerelease
+        run: |
+          gh api "repos/$GH_REPO/actions/artifacts/16698962681/zip" > LarpFG-Reborn-v0.6.0-alpha.1-Windows-x64.zip
+          echo "7818feb4ceb4a5f19b234247e41ecbce37155db9d2a4e4cfb155909d09229aae  LarpFG-Reborn-v0.6.0-alpha.1-Windows-x64.zip" | sha256sum -c -
+          unzip -tq LarpFG-Reborn-v0.6.0-alpha.1-Windows-x64.zip
+          gh release create v0.6.0-alpha.1 LarpFG-Reborn-v0.6.0-alpha.1-Windows-x64.zip --repo "$GH_REPO" --target ede26c4e740dffa54f50bbb107da794846bb11f3 --prerelease --title 'LarpFG Reborn 0.6.0 Alpha 1' --notes 'Windows x64 için deneysel kare üretimi. ZIP dosyasını bir klasöre çıkarıp larpfg-reborn.exe dosyasını çalıştırın. Pencereli veya kenarlıksız SDR oyunu seçip FG X2 BASLAT düğmesine basın. Durdurmak için Ctrl+Shift+F11 kullanın. Bu alfa sürümünde FPS düşüşü ve ara kare üretiminde kesintiler görülebilir.'
+          gh release view v0.6.0-alpha.1 --repo "$GH_REPO" --json isPrerelease,assets --jq '.isPrerelease and any(.assets[]; .name == "LarpFG-Reborn-v0.6.0-alpha.1-Windows-x64.zip" and .size == 15398832)' | grep -x true
