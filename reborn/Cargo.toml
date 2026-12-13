@@ -1,6 +1,6 @@
 [package]
 name = "larpfg-reborn"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 [dependencies]
@@ -11,3 +11,4 @@ tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
 windows-capture = "=2.0.1"
+libloading = "0.8"

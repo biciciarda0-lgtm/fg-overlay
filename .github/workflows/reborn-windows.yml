@@ -11,16 +11,74 @@ jobs:
     defaults:
       run:
         working-directory: reborn
+        shell: pwsh
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: nihui/rife-ncnn-vulkan
+          ref: a7532fc3f9f8f008cd6eecd6f2ffe2a9698e0cf7
+          path: upstream-rife
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: KhronosGroup/Vulkan-Headers
+          ref: 2bb0a23104ceffd9a28d5b7401f2cee7dae35bb8
+          path: upstream-vulkan-headers
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: native-deps
+          key: ncnn-20220729-vs2022-shared-v1
+      - name: Prepare native dependencies
+        run: |
+          $deps = Join-Path $env:GITHUB_WORKSPACE native-deps
+          New-Item -ItemType Directory -Force $deps | Out-Null
+          $name = 'ncnn-20220729-windows-vs2022-shared'
+          $root = Join-Path $deps "$name/x64"
+          if (!(Test-Path "$root/include/ncnn/net.h")) {
+            $zip = Join-Path $env:RUNNER_TEMP "$name.zip"
+            Invoke-WebRequest -Uri "https://github.com/Tencent/ncnn/releases/download/20220729/$name.zip" -OutFile $zip
+            if ((Get-Item $zip).Length -ne 8610001) { throw 'Unexpected ncnn archive size' }
+            Expand-Archive -Path $zip -DestinationPath $deps -Force
+          }
+          if (!(Test-Path "$root/include/ncnn/net.h")) { throw "Missing ncnn SDK: $root" }
+          "NCNN_ROOT=$root" >> $env:GITHUB_ENV
+      - name: Build native Vulkan bridge
+        run: |
+          $source = Join-Path $env:GITHUB_WORKSPACE upstream-rife/src
+          python native/prepare_rife.py $source
+          if ($LASTEXITCODE -ne 0) { throw 'RIFE adaptation failed' }
+          cmake -S native -B native-build -G "Visual Studio 17 2022" -A x64 "-DRIFE_SOURCE=$source" "-DNCNN_ROOT=$env:NCNN_ROOT" "-DVULKAN_HEADERS=$env:GITHUB_WORKSPACE/upstream-vulkan-headers"
+          if ($LASTEXITCODE -ne 0) { throw 'CMake configuration failed' }
+          cmake --build native-build --config Release --parallel 2
+          if ($LASTEXITCODE -ne 0) { throw 'Native compilation failed' }
       - run: rustup update stable
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: reborn -> target
       - run: cargo test
       - run: cargo build --release
+      - name: Package application and model
+        run: |
+          New-Item -ItemType Directory -Force dist/models/rife-v4.6,dist/licenses | Out-Null
+          Copy-Item target/release/larpfg-reborn.exe dist/
+          Copy-Item native-build/Release/larpfg_rife.dll dist/
+          $dll = Get-ChildItem $env:NCNN_ROOT -Filter ncnn.dll -File -Recurse | Select-Object -First 1
+          if (!$dll) { throw 'ncnn.dll missing from SDK' }
+          Copy-Item $dll.FullName dist/
+          $model = Join-Path $env:GITHUB_WORKSPACE upstream-rife/models/rife-v4.6
+          if ((git hash-object "$model/flownet.bin") -ne '70de38ecc5b6f1b63afa56108bf76911f04ce630') { throw 'Wrong model weights' }
+          if ((git hash-object "$model/flownet.param") -ne '3cb69d4ae09b085a2b5b51eb3c2e93745f805644') { throw 'Wrong model parameters' }
+          Copy-Item "$model/flownet.bin","$model/flownet.param" dist/models/rife-v4.6/
+          Copy-Item "$env:GITHUB_WORKSPACE/upstream-rife/LICENSE" dist/licenses/RIFE-MIT.txt
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/Tencent/ncnn/20220729/LICENSE.txt" -OutFile dist/licenses/ncnn-BSD.txt
+          Copy-Item README.md dist/
+          Get-ChildItem dist -File -Recurse | Select-Object Name,Length
       - uses: actions/upload-artifact@v4
         with:
-          name: larpfg-reborn-windows
-          path: reborn/target/release/larpfg-reborn.exe
+          name: larpfg-reborn-v0.3.0-windows
+          path: reborn/dist/
           if-no-files-found: error

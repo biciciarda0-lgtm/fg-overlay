@@ -1,0 +1,22 @@
+cmake_minimum_required(VERSION 3.20)
+project(larpfg_native LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 11)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+if(NOT DEFINED RIFE_SOURCE OR NOT DEFINED NCNN_ROOT OR NOT DEFINED VULKAN_HEADERS)
+  message(FATAL_ERROR "Set RIFE_SOURCE, NCNN_ROOT and VULKAN_HEADERS")
+endif()
+file(GLOB shaders "${RIFE_SOURCE}/*.comp")
+foreach(shader IN LISTS shaders)
+  get_filename_component(name "${shader}" NAME_WE)
+  execute_process(COMMAND "${CMAKE_COMMAND}" "-DSHADER_SRC=${shader}"
+    "-DSHADER_COMP_HEADER=${CMAKE_CURRENT_BINARY_DIR}/${name}.comp.hex.h"
+    -P "${RIFE_SOURCE}/generate_shader_comp_header.cmake" COMMAND_ERROR_IS_FATAL ANY)
+endforeach()
+add_library(larpfg_rife SHARED bridge.cpp "${RIFE_SOURCE}/rife.cpp" "${RIFE_SOURCE}/warp.cpp")
+target_include_directories(larpfg_rife PRIVATE "${RIFE_SOURCE}" "${CMAKE_CURRENT_BINARY_DIR}"
+  "${NCNN_ROOT}/include/ncnn" "${VULKAN_HEADERS}/include")
+find_library(NCNN_LIBRARY NAMES ncnn PATHS "${NCNN_ROOT}/lib" NO_DEFAULT_PATH REQUIRED)
+target_link_libraries(larpfg_rife PRIVATE "${NCNN_LIBRARY}")
+if(MSVC)
+  target_compile_options(larpfg_rife PRIVATE /EHsc /O2)
+endif()

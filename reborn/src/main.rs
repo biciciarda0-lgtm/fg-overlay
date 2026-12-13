@@ -2,6 +2,8 @@
 use eframe::egui;
 #[cfg(windows)]
 mod capture;
+#[cfg(windows)]
+mod rife;
 
 use std::{path::{Path, PathBuf}, process::Command, sync::mpsc, time::Instant};
 
@@ -43,7 +45,7 @@ impl eframe::App for App {
         #[cfg(windows)]
         self.capture.poll(ctx);
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("LarpFG Reborn / 0.2.0");
+            ui.heading("LarpFG Reborn / 0.3.0");
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.live, false, "RIFE laboratuvari");
                 ui.selectable_value(&mut self.live, true, "Canli yakalama");

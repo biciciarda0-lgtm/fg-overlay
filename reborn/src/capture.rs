@@ -169,6 +169,7 @@ struct Session {
 
 #[derive(Default)]
 pub struct CaptureUi {
+    rife: crate::rife::RifeUi,
     targets: Vec<Target>,
     selected: Option<usize>,
     session: Option<Session>,
@@ -235,6 +236,7 @@ impl CaptureUi {
     }
 
     pub fn stop(&mut self) {
+        self.rife.stop();
         if let Some(session) = &mut self.session {
             if !session.stopping {
                 session.stopping = true;
@@ -245,6 +247,7 @@ impl CaptureUi {
     }
 
     pub fn poll(&mut self, ctx: &egui::Context) {
+        self.rife.poll(ctx);
         let Some(session) = &self.session else { return };
         let mut finished = None;
         loop {
@@ -282,7 +285,9 @@ impl CaptureUi {
                 }
             }
             if let Some(preview) = preview {
-                let image = egui::ColorImage::from_rgba_unmultiplied(preview.size, &preview.rgba);
+                let rgba = Arc::new(preview.rgba);
+                self.rife.submit(crate::rife::Sample { size: preview.size, rgba: rgba.clone(), arrival: preview.arrival });
+                let image = egui::ColorImage::from_rgba_unmultiplied(preview.size, &rgba);
                 if let Some(texture) = &mut self.texture {
                     texture.set(image, egui::TextureOptions::LINEAR);
                 } else {
@@ -304,6 +309,7 @@ impl CaptureUi {
                 Ok(()) => "Yakalama sona erdi.".into(),
                 Err(e) => format!("Yakalama hatasi: {e}"),
             };
+            self.rife.stop();
             self.session = None;
             self.capture_fps = 0.0;
             self.preview_fps = 0.0;
@@ -350,12 +356,19 @@ impl CaptureUi {
                 arrival.elapsed().as_secs_f64() * 1000.0));
         }
         ui.small("WGC FPS, oyunun kendi render FPS olcumu degildir. On izleme 30 FPS / 720p ile sinirlidir.");
-        if let Some(texture) = &self.texture {
-            let size = texture.size_vec2();
-            let scale = (ui.available_width().max(1.0) / size.x)
-                .min(ui.available_height().max(1.0) / size.y).min(1.0);
-            ui.image((texture.id(), size * scale));
-        }
+        self.rife.controls(ui, self.session.as_ref().is_some_and(|s| !s.stopping));
+        ui.columns(2, |columns| {
+            columns[0].label("WGC kaynak (orijinal)");
+            columns[1].label("Son uretilen RIFE ara karesi");
+            for (column, texture) in columns.iter_mut().zip([self.texture.as_ref(), self.rife.texture()]) {
+                if let Some(texture) = texture {
+                    let size = texture.size_vec2();
+                    let scale = (column.available_width().max(1.0) / size.x)
+                        .min(column.available_height().max(1.0) / size.y).min(1.0);
+                    column.image((texture.id(), size * scale));
+                }
+            }
+        });
     }
 }
 
