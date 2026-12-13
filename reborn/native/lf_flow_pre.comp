@@ -1,14 +1,14 @@
 #version 450
 #extension GL_EXT_shader_16bit_storage : require
-#extension GL_EXT_shader_8bit_storage : require
-// Full-resolution packed BGR to lower-resolution padded planar RGB.
-layout(binding=0) readonly buffer Source { uint8_t pixels[]; };
+// Full-resolution packed RGBA to lower-resolution padded planar RGB.
+layout(binding=0) readonly buffer Source { uint pixels[]; };
 layout(binding=1) writeonly buffer Target { sfp values[]; };
 layout(push_constant) uniform Params {
     int w; int h; int fw; int fh; int pw; int ph; int stride;
 } p;
 float src(int x,int y,int c) {
-    return float(uint(pixels[(clamp(y,0,p.h-1)*p.w+clamp(x,0,p.w-1))*3+2-c]));
+    uint rgba=pixels[clamp(y,0,p.h-1)*p.w+clamp(x,0,p.w-1)];
+    return float((rgba >> (8*c)) & 255u);
 }
 void main() {
     ivec3 i=ivec3(gl_GlobalInvocationID);

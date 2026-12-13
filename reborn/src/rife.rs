@@ -10,7 +10,7 @@ use std::{
 
 type Create = unsafe extern "C" fn(*const u16, i32, *mut c_char, i32) -> *mut c_void;
 type Process = unsafe extern "C" fn(*mut c_void, *const u8, *const u8, *mut u8, i32, i32, usize) -> i32;
-type ScaledProcess = unsafe extern "C" fn(*mut c_void, *const u8, *const u8, *mut u8, i32, i32, usize, i32, i32) -> i32;
+type ScaledProcess = unsafe extern "C" fn(*mut c_void, *const u8, *const u8, *mut u8, i32, i32, usize, i32, i32, *mut f64) -> i32;
 type FlowAvailable = unsafe extern "C" fn(*mut c_void) -> i32;
 type Destroy = unsafe extern "C" fn(*mut c_void);
 
@@ -25,6 +25,7 @@ pub(crate) struct Native {
     last_b: Option<Arc<Vec<u8>>>,
     pub convert_ms: f64,
     pub native_ms: f64,
+    pub stage_host_ms: [f64;4],
 }
 
 impl Native {
@@ -43,10 +44,10 @@ impl Native {
             .map_err(|e| format!("RIFE DLL yuklenemedi: {e}. ZIP'in tamamini cikartin; Vulkan surucusunu kontrol edin."))?;
         unsafe {
             let abi = *library.get::<unsafe extern "C" fn() -> i32>(b"lf_abi_version\0").map_err(|e| e.to_string())?;
-            if abi() != 1 { return Err("RIFE ABI uyumsuz".into()); }
+            if abi() != 2 { return Err("RIFE ABI uyumsuz".into()); }
             let create = *library.get::<Create>(b"lf_create\0").map_err(|e| e.to_string())?;
             let process = *library.get::<Process>(b"lf_interpolate\0").map_err(|e| e.to_string())?;
-            let scaled_process = *library.get::<ScaledProcess>(b"lf_interpolate_scaled\0").map_err(|e| e.to_string())?;
+            let scaled_process = *library.get::<ScaledProcess>(b"lf_interpolate_scaled_rgba\0").map_err(|e| e.to_string())?;
             let flow_available = *library.get::<FlowAvailable>(b"lf_flow_available\0").map_err(|e| e.to_string())?;
             let destroy = *library.get::<Destroy>(b"lf_destroy\0").map_err(|e| e.to_string())?;
             let wide: Vec<u16> = model.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -55,7 +56,7 @@ impl Native {
             let end = info.iter().position(|&v| v == 0).unwrap_or(info.len());
             let text = String::from_utf8_lossy(&info[..end]).into_owned();
             if handle.is_null() { return Err(text); }
-            Ok((Self { handle, process, scaled_process, flow_available, destroy, _library: library, input_a: Vec::new(), input_b: Vec::new(), output: Vec::new(), last_b: None, convert_ms: 0.0, native_ms: 0.0 }, text))
+            Ok((Self { handle, process, scaled_process, flow_available, destroy, _library: library, input_a: Vec::new(), input_b: Vec::new(), output: Vec::new(), last_b: None, convert_ms: 0.0, native_ms: 0.0, stage_host_ms: [-1.0;4] }, text))
         }
     }
 
@@ -69,6 +70,20 @@ impl Native {
         if w == 0 || h == 0 || w > 1920 || h > 1080 { return Err("On izleme boyutu gecersiz".into()); }
         let length = w * h * 3;
         if a.rgba.len() != w*h*4 || b.rgba.len() != w*h*4 { return Err("Kare tamponu gecersiz".into()); }
+        self.stage_host_ms = [-1.0;4];
+        // Flow Scale accepts WGC's native packed RGBA; no CPU swizzle of either
+        // source frame or the output. The old BGR path is retained for the lab.
+        if let Some(limit) = limit {
+            let [fw,fh] = flow_size([w,h],limit);
+            let mut rgba=vec![0u8;w*h*4];
+            let started=Instant::now();
+            let status=unsafe{(self.scaled_process)(self.handle,a.rgba.as_ptr(),b.rgba.as_ptr(),rgba.as_mut_ptr(),w as i32,h as i32,rgba.len(),fw as i32,fh as i32,self.stage_host_ms.as_mut_ptr())};
+            self.native_ms=started.elapsed().as_secs_f64()*1000.0;
+            self.convert_ms=0.0;
+            self.last_b=None;
+            if status!=0 { return Err(format!("RIFE RGBA Flow Scale hatasi: {status}")); }
+            return Ok(rgba);
+        }
         let conversion_start = Instant::now();
         if self.last_b.as_ref().is_some_and(|last| Arc::ptr_eq(last,&a.rgba)) {
             std::mem::swap(&mut self.input_a,&mut self.input_b);
@@ -77,13 +92,8 @@ impl Native {
         self.last_b = Some(b.rgba.clone());
         self.output.resize(length,0);
         let converted = Instant::now();
-        let [fw,fh] = limit.map_or([w,h], |limit| flow_size([w,h],limit));
         let status = unsafe {
-            if fw != w || fh != h {
-                (self.scaled_process)(self.handle,self.input_a.as_ptr(),self.input_b.as_ptr(),self.output.as_mut_ptr(),w as i32,h as i32,length,fw as i32,fh as i32)
-            } else {
-                (self.process)(self.handle,self.input_a.as_ptr(),self.input_b.as_ptr(),self.output.as_mut_ptr(),w as i32,h as i32,length)
-            }
+            (self.process)(self.handle,self.input_a.as_ptr(),self.input_b.as_ptr(),self.output.as_mut_ptr(),w as i32,h as i32,length)
         };
         if status != 0 { return Err(format!("RIFE islem hatasi: {status}")); }
         self.native_ms = converted.elapsed().as_secs_f64()*1000.0;
@@ -117,6 +127,7 @@ fn bgr_to_rgba(input: &[u8]) -> Vec<u8> {
 pub struct Sample {
     pub size: [usize; 2],
     pub rgba: Arc<Vec<u8>>,
+    pub gpu: Option<Arc<crate::capture_gpu::GpuFrame>>,
     pub arrival: Instant,
 }
 struct Pair { a: Sample, b: Sample }

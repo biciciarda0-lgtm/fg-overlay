@@ -124,17 +124,17 @@ impl GraphicsCaptureApiHandler for Handler {
             if !self.gpu_failed {
                 if self.gpu_readback.is_none() {
                     match crate::capture_gpu::Reader::new() {
-                        Ok(reader) => { self.gpu_readback = Some(reader); crate::logging::write("capture backend=D3D11 async staging"); }
+                        Ok(reader) => { self.gpu_readback = Some(reader); crate::logging::write("capture backend=D3D11 async staging + shared-original candidate"); }
                         Err(e) => { self.gpu_failed = true; crate::logging::write(&format!("capture GPU init failed: {e}; CPU fallback")); }
                     }
                 }
                 if let Some(reader) = &mut self.gpu_readback {
                     let size = scaled_size(width,height,limit);
                     match reader.read(frame,size,arrival) {
-                        Ok(Some((rgba, captured_at))) => {
+                        Ok(Some((rgba, captured_at, gpu, gpu_ms))) => {
                             let ms = arrival.elapsed().as_secs_f64()*1000.0;
                             if captured_at.elapsed() <= sink.interval.mul_f64(2.5) {
-                                sink.offer(crate::rife::Sample { size, rgba: Arc::new(rgba), arrival: captured_at }, ms);
+                                sink.offer(crate::rife::Sample { size, rgba: Arc::new(rgba), gpu, arrival: captured_at }, ms, gpu_ms);
                                 if let Ok(mut shared) = self.shared.lock() { shared.produced += 1; }
                             } else { sink.capture_pending(); }
                             return Ok(());
@@ -157,7 +157,7 @@ impl GraphicsCaptureApiHandler for Handler {
 
         // Live X2 bypasses egui and delivers directly to the inference/presenter mailbox.
         if let Some(sink) = fg {
-            sink.offer(crate::rife::Sample { size, rgba: Arc::new(rgba), arrival }, processing_ms);
+            sink.offer(crate::rife::Sample { size, rgba: Arc::new(rgba), gpu: None, arrival }, processing_ms, -1.0);
             if let Ok(mut shared) = self.shared.lock() { shared.produced += 1; }
             return Ok(());
         }
@@ -400,7 +400,7 @@ impl CaptureUi {
             }
             if let Some(preview) = preview {
                 let rgba = Arc::new(preview.rgba);
-                self.rife.submit(crate::rife::Sample { size: preview.size, rgba: rgba.clone(), arrival: preview.arrival });
+                self.rife.submit(crate::rife::Sample { size: preview.size, rgba: rgba.clone(), gpu: None, arrival: preview.arrival });
                 let image = egui::ColorImage::from_rgba_unmultiplied(preview.size, &rgba);
                 if let Some(texture) = &mut self.texture {
                     texture.set(image, egui::TextureOptions::LINEAR);
@@ -462,7 +462,7 @@ impl CaptureUi {
                 ui.selectable_value(&mut self.fg_resolution, 2, "1080p Deneysel");
             });
             ui.checkbox(&mut self.fg_flow_scale, "Flow Scale (deneysel): dusuk cozunurlukte hareket, 1080p ye kadar cikis");
-            if self.fg_flow_scale { ui.small("540p veya 720p hareket cozunurlugu onerilir. Tam kareler RAM uzerinden gecmeye devam eder."); }
+            if self.fg_flow_scale { ui.small("540p veya 720p hareket cozunurlugu onerilir. RIFE RGBA dogrudan GPU'ya yuklenir; RAM aktarimi henuz kalkmadi."); }
             ui.horizontal(|ui| {
                 if ui.add_enabled(self.selected.is_some(), egui::Button::new("FG X2 BASLAT")).clicked() { self.start_fg(); }
                 if ui.add_enabled(self.selected.is_some(), egui::Button::new("Sadece yakalama testi")).clicked() { self.start(); }

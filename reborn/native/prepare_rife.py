@@ -60,7 +60,7 @@ header = path.with_name("rife.h")
 h = header.read_text(encoding="utf-8")
 anchor = "private:\n"
 assert h.count(anchor) == 1
-h = h.replace(anchor, """    int process_v4_scaled(const ncnn::Mat&, const ncnn::Mat&, float, ncnn::Mat&, int, int) const;
+h = h.replace(anchor, """    int process_v4_scaled(const ncnn::Mat&, const ncnn::Mat&, float, ncnn::Mat&, int, int, double*) const;
     bool flow_scale_ready() const { return lf_flow_pre && lf_flow_compose; }
 
 private:
@@ -69,7 +69,7 @@ private:
 """)
 header.write_text(h, encoding="utf-8")
 source = path.read_text(encoding="utf-8")
-source = '#include <cstring>\n#include "lf_flow_pre.comp.hex.h"\n#include "lf_flow_compose.comp.hex.h"\n' + source
+source = '#include <chrono>\n#include <cstring>\n#include "lf_flow_pre.comp.hex.h"\n#include "lf_flow_compose.comp.hex.h"\n' + source
 anchor = "    // cleanup preprocess and postprocess pipeline"
 assert source.count(anchor) == 1
 source = source.replace(anchor, "    delete lf_flow_pre;\n    delete lf_flow_compose;\n" + anchor)
@@ -77,8 +77,7 @@ anchor = "    if (vkdev && tta_mode)"
 assert source.count(anchor) == 1
 source = source.replace(anchor, """    // Extra pipelines are optional; ordinary RIFE stays available.
     if (vkdev && rife_v4 && !tta_mode && !tta_temporal_mode &&
-        opt.use_fp16_storage && opt.use_int8_storage &&
-        vkdev->info.support_fp16_storage() && vkdev->info.support_int8_storage())
+        opt.use_fp16_storage && vkdev->info.support_fp16_storage())
     {
         std::vector<ncnn::vk_specialization_type> specs;
         std::vector<uint32_t> spirv;

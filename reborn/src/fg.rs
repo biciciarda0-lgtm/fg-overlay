@@ -49,6 +49,12 @@ struct State {
     input_size: [usize;2],
     native_ms: f64,
     convert_ms: f64,
+    capture_gpu_ms: f64,
+    copy_gpu_ms: f64,
+    shared_captured: u64,
+    shared_presented: u64,
+    cpu_presented: u64,
+    stage_host_ms: [f64;4],
 }
 
 pub struct Sink {
@@ -63,7 +69,7 @@ pub struct Sink {
 impl Sink {
     fn new(source_fps: u32, max_size: [usize; 2]) -> Self {
         Self {
-            state: Mutex::new(State { status: "GPU ve sunum hazirlaniyor...".into(), ..Default::default() }),
+            state: Mutex::new(State { status: "GPU ve sunum hazirlaniyor...".into(), capture_gpu_ms: -1.0, copy_gpu_ms: -1.0, stage_host_ms: [-1.0;4], ..Default::default() }),
             wake: Condvar::new(), stop: AtomicBool::new(false), foreground: AtomicBool::new(false),
             // Tolerance prevents small timing jitter from halving the sampled FPS.
             interval: Duration::from_secs_f64(0.9 / source_fps.max(1) as f64), max_size, flow_limit: None,
@@ -99,12 +105,14 @@ impl Sink {
         }).unwrap_or(false)
     }
     pub fn capture_pending(&self) { if let Ok(mut s) = self.state.lock() { s.capture_pending += 1; } }
-    pub fn offer(&self, sample: Sample, capture_ms: f64) {
+    pub fn offer(&self, sample: Sample, capture_ms: f64, capture_gpu_ms: f64) {
         if !self.wants_frame() { return; }
         if let Ok(mut s) = self.state.lock() {
             if s.retry_at.is_some_and(|t| t > Instant::now()) || !self.wants_frame() { return; }
             s.retry_at = None;
             s.capture_ms = capture_ms;
+            s.capture_gpu_ms = capture_gpu_ms;
+            if sample.gpu.is_some() {s.shared_captured+=1;}
             s.input_size = sample.size;
             s.sequence += 1;
             let current = Frame { id: s.sequence, sample };
@@ -171,7 +179,7 @@ fn inference(sink: &Sink, gpu: i32) -> Result<(), String> {
         if !sink.wants_frame() || pair.epoch != s.epoch { continue; }
         s.generated += 1;
         s.ms = ms;
-        s.native_ms = engine.native_ms; s.convert_ms = engine.convert_ms;
+        s.native_ms = engine.native_ms; s.convert_ms = engine.convert_ms; s.stage_host_ms=engine.stage_host_ms;
         let age = pair.b.sample.arrival.elapsed();
         let duration = Duration::from_secs_f64(ms / 1000.0);
         let too_slow = duration > sink.budget() || age > sink.max_age();
@@ -190,7 +198,7 @@ fn inference(sink: &Sink, gpu: i32) -> Result<(), String> {
 
 type Create = unsafe extern "C" fn(usize, u32, *mut c_char, i32) -> *mut c_void;
 type Poll = unsafe extern "C" fn(*mut c_void) -> i32;
-type FrameFn = unsafe extern "C" fn(*mut c_void, *const u8, i32, i32, usize) -> i32;
+type FrameFn = unsafe extern "C" fn(*mut c_void, *const u8, i32, i32, usize, *const c_void, *mut i32, *mut f64) -> i32;
 type VoidFn = unsafe extern "C" fn(*mut c_void);
 struct Presenter {
     handle: *mut c_void, poll_fn: Poll, draw_fn: FrameFn, hide_fn: VoidFn, destroy: VoidFn,
@@ -204,7 +212,7 @@ impl Presenter {
         unsafe {
             let create = *library.get::<Create>(b"lf_present_create\0").map_err(|e| e.to_string())?;
             let poll_fn = *library.get::<Poll>(b"lf_present_poll\0").map_err(|e| e.to_string())?;
-            let draw_fn = *library.get::<FrameFn>(b"lf_present_frame\0").map_err(|e| e.to_string())?;
+            let draw_fn = *library.get::<FrameFn>(b"lf_present_frame_gpu\0").map_err(|e| e.to_string())?;
             let hide_fn = *library.get::<VoidFn>(b"lf_present_hide\0").map_err(|e| e.to_string())?;
             let destroy = *library.get::<VoidFn>(b"lf_present_destroy\0").map_err(|e| e.to_string())?;
             let mut info = [0u8;512];
@@ -220,8 +228,10 @@ impl Presenter {
     }
     fn poll(&self) -> i32 { unsafe { (self.poll_fn)(self.handle) } }
     fn hide(&self) { unsafe { (self.hide_fn)(self.handle) } }
-    fn draw(&self, size: [usize;2], pixels: &[u8]) -> i32 {
-        unsafe { (self.draw_fn)(self.handle, pixels.as_ptr(), size[0] as i32, size[1] as i32, pixels.len()) }
+    fn draw(&self, size: [usize;2], pixels: &[u8], gpu: Option<&crate::capture_gpu::GpuFrame>) -> (i32,bool,f64) {
+        let mut used=0; let mut ms=-1.0;
+        let result=unsafe{(self.draw_fn)(self.handle,pixels.as_ptr(),size[0] as i32,size[1] as i32,pixels.len(),gpu.map_or(std::ptr::null(),|g|g.raw().cast_const()),&mut used,&mut ms)};
+        (result,used!=0,ms)
     }
 }
 impl Drop for Presenter { fn drop(&mut self) { unsafe { (self.destroy)(self.handle) }; } }
@@ -293,13 +303,13 @@ fn output(sink: &Sink, hwnd: usize, pid: u32) -> Result<(), String> {
                         if !sink.wants_frame() { break; }
                         let valid = sink.state.lock().map(|s| s.epoch == packet.pair.epoch && s.good_pairs >= 3 && s.retry_at.is_none()).unwrap_or(false);
                         if !valid || packet.pair.b.sample.arrival.elapsed() > sink.max_age() { presenter.hide(); shown = false; last_real = None; break; }
-                        let (size, rgba, real) = match step {
-                            Step::RealA => (packet.pair.a.sample.size, &*packet.pair.a.sample.rgba, Some(packet.pair.a.id)),
-                            Step::Mid => (packet.pair.b.sample.size, &*packet.mid, None),
-                            Step::RealB => (packet.pair.b.sample.size, &*packet.pair.b.sample.rgba, Some(packet.pair.b.id)),
+                        let (size, rgba, real, gpu_frame) = match step {
+                            Step::RealA => (packet.pair.a.sample.size, &*packet.pair.a.sample.rgba, Some(packet.pair.a.id), packet.pair.a.sample.gpu.as_deref()),
+                            Step::Mid => (packet.pair.b.sample.size, &*packet.mid, None, None),
+                            Step::RealB => (packet.pair.b.sample.size, &*packet.pair.b.sample.rgba, Some(packet.pair.b.id), packet.pair.b.sample.gpu.as_deref()),
                         };
                         let draw_start = Instant::now();
-                        let mut result = presenter.draw(size, rgba);
+                        let (mut result,mut gpu_used,mut copy_ms) = presenter.draw(size, rgba,gpu_frame);
                         let retry_budget = interval.mul_f64(0.65).min(Duration::from_millis(12));
                         let mut retries = 0u64;
                         while (result == 2 || result == 3) && draw_start.elapsed() < retry_budget && !sink.stopped() {
@@ -307,7 +317,7 @@ fn output(sink: &Sink, hwnd: usize, pid: u32) -> Result<(), String> {
                                 || packet.pair.b.sample.arrival.elapsed() > sink.max_age() { break; }
                             retries += 1;
                             thread::sleep(Duration::from_millis(1));
-                            result = presenter.draw(size, rgba);
+                            (result,gpu_used,copy_ms) = presenter.draw(size, rgba,gpu_frame);
                         }
                         if retries > 0 { if let Ok(mut s) = sink.state.lock() { s.present_wait_retries += retries; } }
                         if sink.stopped() { return Ok(()); }
@@ -322,6 +332,8 @@ fn output(sink: &Sink, hwnd: usize, pid: u32) -> Result<(), String> {
                         }
                         let mut s = sink.state.lock().map_err(|_| "FG mailbox poisoned")?;
                         s.present_ms = draw_ms;
+                        s.copy_gpu_ms=copy_ms;
+                        if gpu_used {s.shared_presented+=1;} else {s.cpu_presented+=1;}
                         if Duration::from_secs_f64(draw_ms / 1000.0) > sink.budget() {
                             sink.bypass(&mut s, "DXGI sunumu gecikti");
                             drop(s); presenter.hide(); shown = false; last_real = None; break;
@@ -380,7 +392,7 @@ impl Session {
     pub fn finished(&self) -> bool { self.inference.is_finished() && self.output.is_finished() }
     pub fn failed_thread(&self) -> bool { !self.sink.stopped() && (self.inference.is_finished() || self.output.is_finished()) }
     pub fn log_metrics(&self, capture_fps: f64, real: f64, mid: f64) {
-        let line = self.sink.state.lock().ok().map(|s| format!("capture_fps={capture_fps:.1} present_real_fps={real:.1} present_mid_fps={mid:.1} readback_resize_ms={:.2} rife_ms={:.2} present_ms={:.2} generated={} dropped={} busy_skips={} scene_skips={} age_skips={} stale_output={} fallback={} stalls={} foreground={} overloads={} good_pairs={} present_busy={} present_wait_retries={} cooldown_skips={} capture_pending={} native_rife_ms={:.2} color_convert_ms={:.2} input_width={} input_height={} status={}", s.capture_ms,s.ms,s.present_ms,s.generated,s.dropped,s.skipped_busy,s.skipped_scene,s.skipped_age,s.stale_output,s.fallback,s.stalls,self.sink.wants_frame(),s.overloads,s.good_pairs,s.present_busy,s.present_wait_retries,s.cooldown_skips,s.capture_pending,s.native_ms,s.convert_ms,s.input_size[0],s.input_size[1],s.status));
+        let line = self.sink.state.lock().ok().map(|s| format!("capture_fps={capture_fps:.1} present_real_fps={real:.1} present_mid_fps={mid:.1} readback_resize_ms={:.2} rife_ms={:.2} present_ms={:.2} generated={} dropped={} busy_skips={} scene_skips={} age_skips={} stale_output={} fallback={} stalls={} foreground={} overloads={} good_pairs={} present_busy={} present_wait_retries={} cooldown_skips={} capture_pending={} native_rife_ms={:.2} color_convert_ms={:.2} capture_gpu_ms={:.2} present_copy_gpu_ms={:.2} rife_pre_record_host_ms={:.2} rife_flow_record_host_ms={:.2} rife_warp_record_host_ms={:.2} rife_submit_wait_host_ms={:.2} shared_captured={} shared_presented={} cpu_presented={} input_width={} input_height={} status={}", s.capture_ms,s.ms,s.present_ms,s.generated,s.dropped,s.skipped_busy,s.skipped_scene,s.skipped_age,s.stale_output,s.fallback,s.stalls,self.sink.wants_frame(),s.overloads,s.good_pairs,s.present_busy,s.present_wait_retries,s.cooldown_skips,s.capture_pending,s.native_ms,s.convert_ms,s.capture_gpu_ms,s.copy_gpu_ms,s.stage_host_ms[0],s.stage_host_ms[1],s.stage_host_ms[2],s.stage_host_ms[3],s.shared_captured,s.shared_presented,s.cpu_presented,s.input_size[0],s.input_size[1],s.status));
         if let Some(line) = line { crate::logging::write(&line); }
     }
     pub fn meter(&self) -> Option<Meter> {

@@ -12,6 +12,8 @@
 #include <cstdio>
 #include <memory>
 #include <new>
+#include "shared_frame.h"
+#include "gpu_timer.h"
 using Microsoft::WRL::ComPtr;
 
 #define API extern "C" __declspec(dllexport)
@@ -49,6 +51,7 @@ struct Presenter {
     UINT swap_flags = 0;
     bool capture_excluded = false;
     bool composition_active = false;
+    lf::GpuTimer copy_timer;
     void release_composition() {
         if (latency) { CloseHandle(latency); latency = nullptr; }
         if (composition_target) composition_target->SetRoot(nullptr);
@@ -65,7 +68,7 @@ struct Presenter {
     }
     bool init_composition(IDXGIFactory2* factory, IDXGIDevice* dxgi, DXGI_SWAP_CHAIN_DESC1 desc) {
         desc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
-        desc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+        desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
         if (FAILED(factory->CreateSwapChainForComposition(device.Get(), &desc, nullptr, &swap))) return false;
         ComPtr<IDXGISwapChain2> chain2;
         if (FAILED(swap.As(&chain2)) || FAILED(chain2->SetMaximumFrameLatency(1))) return false;
@@ -213,10 +216,14 @@ API int lf_present_poll(void* handle) {
 API void lf_present_hide(void* handle) {
     if (handle) static_cast<Presenter*>(handle)->hide();
 }
-API int lf_present_frame(void* handle, const uint8_t* rgba, int width, int height, size_t length) {
+API int lf_present_frame_gpu(void* handle, const uint8_t* rgba, int width, int height, size_t length,
+                             const void* shared, int* gpu_used, double* copy_ms) {
     if (!handle || !rgba || width <= 0 || height <= 0 || width > 1920 || height > 1080 ||
         length != static_cast<size_t>(width) * height * 4) return -2;
+    if(!gpu_used || !copy_ms) return -2;
+    *gpu_used=0;
     auto* p = static_cast<Presenter*>(handle);
+    *copy_ms=p->copy_timer.poll(p->context.Get());
     int active = p->poll();
     if (active <= 0) return active;
     if (p->width != static_cast<UINT>(width) || p->height != static_cast<UINT>(height)) {
@@ -234,7 +241,31 @@ API int lf_present_frame(void* handle, const uint8_t* rgba, int width, int heigh
     }
     ComPtr<ID3D11Texture2D> back;
     if (FAILED(p->swap->GetBuffer(0, IID_PPV_ARGS(&back)))) { p->hide(); return -2; }
-    p->context->UpdateSubresource(back.Get(), 0, nullptr, rgba, width * 4, 0);
+    const int q=p->copy_timer.begin(p->device.Get(),p->context.Get());
+    // Same-adapter GPU transfer for real frames. No blocking mutex wait.
+    // The retained RAM image is a compatibility fallback, not a strict GPU path.
+    if(shared) {
+        const auto& f=*static_cast<const lf::SharedRef*>(shared);
+        if(f && f->width==UINT(width) && f->height==UINT(height)) {
+            ComPtr<IDXGIDevice> dxgi;
+            ComPtr<IDXGIAdapter> adapter;
+            DXGI_ADAPTER_DESC desc{};
+            if(SUCCEEDED(p->device.As(&dxgi)) && SUCCEEDED(dxgi->GetAdapter(&adapter)) &&
+               SUCCEEDED(adapter->GetDesc(&desc)) && desc.AdapterLuid.LowPart==f->luid.LowPart &&
+               desc.AdapterLuid.HighPart==f->luid.HighPart) {
+                ComPtr<ID3D11Texture2D> texture;
+                ComPtr<IDXGIKeyedMutex> mutex;
+                if(SUCCEEDED(p->device->OpenSharedResource(f->handle,IID_PPV_ARGS(&texture))) &&
+                   SUCCEEDED(texture.As(&mutex)) && mutex->AcquireSync(1,0)==S_OK) {
+                    p->context->CopyResource(back.Get(),texture.Get());
+                    p->context->Flush();
+                    if(mutex->ReleaseSync(1)==S_OK) *gpu_used=1;
+                }
+            }
+        }
+    }
+    if(!*gpu_used) p->context->UpdateSubresource(back.Get(), 0, nullptr, rgba, width * 4, 0);
+    p->copy_timer.end(p->context.Get(),q);
     back.Reset();
     if (!p->showing) {
         ShowWindow(p->window, SW_SHOWNOACTIVATE);
@@ -248,4 +279,5 @@ API int lf_present_frame(void* handle, const uint8_t* rgba, int width, int heigh
     if (FAILED(hr)) { p->hide(); return -2; }
     return 1;
 }
+API int lf_present_frame(void* handle,const uint8_t* rgba,int w,int h,size_t len){int used=0;double ms=-1;return lf_present_frame_gpu(handle,rgba,w,h,len,nullptr,&used,&ms);}
 API void lf_present_destroy(void* handle) { delete static_cast<Presenter*>(handle); }
