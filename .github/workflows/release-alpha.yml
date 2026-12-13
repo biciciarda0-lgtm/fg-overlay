@@ -13,10 +13,21 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - name: Verify Windows package and publish prerelease
+      - name: Update and verify alpha release notes
         run: |
-          gh api "repos/$GH_REPO/actions/artifacts/16698962681/zip" > LarpFG-Reborn-v0.6.0-alpha.1-Windows-x64.zip
-          echo "7818feb4ceb4a5f19b234247e41ecbce37155db9d2a4e4cfb155909d09229aae  LarpFG-Reborn-v0.6.0-alpha.1-Windows-x64.zip" | sha256sum -c -
-          unzip -tq LarpFG-Reborn-v0.6.0-alpha.1-Windows-x64.zip
-          gh release create v0.6.0-alpha.1 LarpFG-Reborn-v0.6.0-alpha.1-Windows-x64.zip --repo "$GH_REPO" --target ede26c4e740dffa54f50bbb107da794846bb11f3 --prerelease --title 'LarpFG Reborn 0.6.0 Alpha 1' --notes 'Windows x64 için deneysel kare üretimi. ZIP dosyasını bir klasöre çıkarıp larpfg-reborn.exe dosyasını çalıştırın. Pencereli veya kenarlıksız SDR oyunu seçip FG X2 BASLAT düğmesine basın. Durdurmak için Ctrl+Shift+F11 kullanın. Bu alfa sürümünde FPS düşüşü ve ara kare üretiminde kesintiler görülebilir.'
-          gh release view v0.6.0-alpha.1 --repo "$GH_REPO" --json isPrerelease,assets --jq '.isPrerelease and any(.assets[]; .name == "LarpFG-Reborn-v0.6.0-alpha.1-Windows-x64.zip" and .size == 15398832)' | grep -x true
+          cat > notes.md <<'NOTES'
+          ## English
+          
+          Experimental frame generation for Windows x64. Extract the entire Windows ZIP into one folder and run `larpfg-reborn.exe`. Start your SDR game in windowed or borderless mode, select its window, and click **FG X2 BASLAT**. Press **Ctrl+Shift+F11** to stop.
+          
+          **Known issue:** FPS can drop and frame generation can pause briefly.
+          
+          ## Türkçe
+          
+          Windows x64 için deneysel kare üretimi. Windows ZIP’inin tamamını bir klasöre çıkarıp `larpfg-reborn.exe` dosyasını çalıştır. Oyunu SDR’de, pencereli veya kenarlıksız modda aç. Oyun penceresini seçip **FG X2 BASLAT** düğmesine bas. Durdurmak için **Ctrl+Shift+F11** tuşlarına bas.
+          
+          **Bilinen sorun:** FPS düşebilir ve ara kare üretimi kısa süreliğine durabilir.
+          NOTES
+          gh release edit v0.6.0-alpha.1 --notes-file notes.md
+          gh release view v0.6.0-alpha.1 --json body --jq .body > published.md
+          test "$(cat published.md)" = "$(cat notes.md)"
