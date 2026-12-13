@@ -33,6 +33,19 @@ vec3 sample_pixel(vec2 q,bool first) {
     return mix(mix(pixel(i,first),pixel(i+ivec2(1,0),first),f.x),
                mix(pixel(i+ivec2(0,1),first),pixel(i+ivec2(1,1),first),f.x),f.y);
 }
+// Preserve locally unchanged, high-contrast pixels. Not semantic HUD detection.
+bool same_pixel(ivec2 p) {
+    return all(lessThanEqual(abs(pixel(p,true)-pixel(p,false)),vec3(1.0)));
+}
+bool stable_edge(ivec2 p) {
+    vec3 center=pixel(p,false), gradient=vec3(0);
+    for(int k=0;k<4;++k) {
+        ivec2 d=k==0?ivec2(1,0):k==1?ivec2(-1,0):k==2?ivec2(0,1):ivec2(0,-1);
+        if(!same_pixel(p+d)) return false;
+        gradient=max(gradient,abs(center-pixel(p+d,false)));
+    }
+    return same_pixel(p) && max(gradient.r,max(gradient.g,gradient.b))>=40.0;
+}
 void main() {
     ivec2 i=ivec2(gl_GlobalInvocationID.xy);
     if(i.x>=p.w || i.y>=p.h) return;
@@ -42,7 +55,9 @@ void main() {
     vec2 f1=vec2(sample_flow(q,2),sample_flow(q,3))*ratio;
     float logit=sample_flow(q,4);
     vec3 v;
-    if(any(isnan(f0)) || any(isnan(f1)) || any(isinf(f0)) || any(isinf(f1)) || isnan(logit) || isinf(logit)) {
+    if(stable_edge(i)) {
+        v=pixel(i,false);
+    } else if(any(isnan(f0)) || any(isnan(f1)) || any(isinf(f0)) || any(isinf(f1)) || isnan(logit) || isinf(logit)) {
         v=pixel(i,false);
     } else {
         float m=1.0/(1.0+exp(-clamp(logit,-20.0,20.0)));

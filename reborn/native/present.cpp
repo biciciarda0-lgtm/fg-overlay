@@ -1,7 +1,9 @@
 // Independent, non-injecting window presenter for LarpFG.
 #include <windows.h>
 #include <d3d11.h>
-#include <dxgi1_2.h>
+#include <dxgi1_3.h>
+#include <dcomp.h>
+#include <cstdlib>
 #include <dwmapi.h>
 #include <wrl/client.h>
 #include <cstdint>
@@ -39,10 +41,50 @@ struct Presenter {
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
     ComPtr<IDXGISwapChain1> swap;
+    ComPtr<IDCompositionDevice> composition;
+    ComPtr<IDCompositionTarget> composition_target;
+    ComPtr<IDCompositionVisual> visual;
+    ComPtr<IDCompositionScaleTransform> scale;
+    HANDLE latency = nullptr;
+    UINT swap_flags = 0;
+    bool capture_excluded = false;
+    bool composition_active = false;
+    void release_composition() {
+        if (latency) { CloseHandle(latency); latency = nullptr; }
+        if (composition_target) composition_target->SetRoot(nullptr);
+        if (composition) composition->Commit();
+        scale.Reset(); visual.Reset(); composition_target.Reset(); composition.Reset();
+        swap.Reset(); swap_flags = 0; composition_active = false;
+    }
+    bool fit_visual() {
+        if (!composition_active) return true;
+        const float sx = float((std::max)(1L, position.right-position.left))/float(width);
+        const float sy = float((std::max)(1L, position.bottom-position.top))/float(height);
+        return SUCCEEDED(scale->SetScaleX(sx)) && SUCCEEDED(scale->SetScaleY(sy)) &&
+               SUCCEEDED(composition->Commit());
+    }
+    bool init_composition(IDXGIFactory2* factory, IDXGIDevice* dxgi, DXGI_SWAP_CHAIN_DESC1 desc) {
+        desc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+        desc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+        if (FAILED(factory->CreateSwapChainForComposition(device.Get(), &desc, nullptr, &swap))) return false;
+        ComPtr<IDXGISwapChain2> chain2;
+        if (FAILED(swap.As(&chain2)) || FAILED(chain2->SetMaximumFrameLatency(1))) return false;
+        latency = chain2->GetFrameLatencyWaitableObject();
+        if (!latency) return false;
+        if (FAILED(DCompositionCreateDevice(dxgi, IID_PPV_ARGS(&composition))) ||
+            FAILED(composition->CreateTargetForHwnd(window, TRUE, &composition_target)) ||
+            FAILED(composition->CreateVisual(&visual)) ||
+            FAILED(composition->CreateScaleTransform(&scale)) ||
+            FAILED(visual->SetContent(swap.Get())) ||
+            FAILED(visual->SetTransform(scale.Get())) ||
+            FAILED(composition_target->SetRoot(visual.Get()))) return false;
+        swap_flags = desc.Flags; composition_active = true;
+        return fit_visual();
+    }
     ~Presenter() {
         if (window) ShowWindow(window, SW_HIDE);
         if (context) { context->ClearState(); context->Flush(); }
-        swap.Reset();
+        release_composition();
         if (hotkey) UnregisterHotKey(window, stop_hotkey);
         if (window) DestroyWindow(window);
     }
@@ -75,6 +117,7 @@ struct Presenter {
             if (!SetWindowPos(window, HWND_TOPMOST, r.left, r.top, w, h,
                               SWP_NOACTIVATE | SWP_NOOWNERZORDER)) { hide(); return -2; }
             position = r;
+            if (!fit_visual()) { hide(); return -2; }
         }
         return 1;
     }
@@ -110,6 +153,8 @@ API void* lf_present_create(uintptr_t target, uint32_t pid, char* info, int capa
         message(info, capacity, "Ctrl+Shift+F11 hotkey is busy; overlay not started"); return nullptr;
     }
     p->hotkey = true;
+    // Exclude only this application's own overlay.
+    p->capture_excluded = SetWindowDisplayAffinity(p->window, WDA_EXCLUDEFROMCAPTURE) != FALSE;
 
     // Hardware D3D11 only. A software renderer is not adequate for live FG.
     HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
@@ -134,6 +179,17 @@ API void* lf_present_create(uintptr_t target, uint32_t pid, char* info, int capa
     desc.Scaling = DXGI_SCALING_STRETCH;
     desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
     desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+    RECT initial{};
+    if (GetWindowRect(p->target, &initial)) p->position = initial;
+    bool composition_ok = false;
+    if (!std::getenv("LARPFG_LEGACY_PRESENT")) composition_ok = p->init_composition(factory.Get(), dxgi.Get(), desc);
+    p->position = RECT{};
+    if (composition_ok) {
+        message(info, capacity, p->capture_excluded ? "DirectComposition + waitable DXGI | overlay excluded" :
+                                                   "DirectComposition + waitable DXGI | capture exclusion unavailable");
+        return p.release();
+    }
+    p->release_composition();
     hr = factory->CreateSwapChainForHwnd(p->device.Get(), p->window, &desc,
                                         nullptr, nullptr, &p->swap);
     if (FAILED(hr)) {
@@ -148,7 +204,7 @@ API void* lf_present_create(uintptr_t target, uint32_t pid, char* info, int capa
         message(info, capacity, err); return nullptr;
     }
     factory->MakeWindowAssociation(p->window, DXGI_MWA_NO_ALT_ENTER);
-    message(info, capacity, "D3D11 output ready");
+    message(info, capacity, p->capture_excluded ? "Legacy D3D11 | overlay excluded" : "Legacy D3D11 | capture exclusion unavailable");
     return p.release();
 }
 API int lf_present_poll(void* handle) {
@@ -165,10 +221,16 @@ API int lf_present_frame(void* handle, const uint8_t* rgba, int width, int heigh
     if (active <= 0) return active;
     if (p->width != static_cast<UINT>(width) || p->height != static_cast<UINT>(height)) {
         p->context->ClearState();
-        if (FAILED(p->swap->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0))) {
+        if (FAILED(p->swap->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, p->swap_flags))) {
             p->hide(); return -2;
         }
         p->width = width; p->height = height;
+        if (!p->fit_visual()) { p->hide(); return -2; }
+    }
+    if (p->latency) {
+        const DWORD ready = WaitForSingleObject(p->latency, 3);
+        if (ready == WAIT_TIMEOUT) return 3;
+        if (ready != WAIT_OBJECT_0) { p->hide(); return -2; }
     }
     ComPtr<ID3D11Texture2D> back;
     if (FAILED(p->swap->GetBuffer(0, IID_PPV_ARGS(&back)))) { p->hide(); return -2; }
@@ -181,7 +243,7 @@ API int lf_present_frame(void* handle, const uint8_t* rgba, int width, int heigh
         p->showing = true;
     }
     HRESULT hr = p->swap->Present(1, DXGI_PRESENT_DO_NOT_WAIT);
-    if (hr == DXGI_ERROR_WAS_STILL_DRAWING) { p->hide(); return 2; }
+    if (hr == DXGI_ERROR_WAS_STILL_DRAWING) { return 2; }
     if (hr == DXGI_STATUS_OCCLUDED) { p->hide(); return 0; }
     if (FAILED(hr)) { p->hide(); return -2; }
     return 1;

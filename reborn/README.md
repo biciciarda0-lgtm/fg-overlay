@@ -1,4 +1,4 @@
-# LarpFG Reborn v0.8.0 — fail-open live X2
+# LarpFG Reborn v0.9.0 — fail-open live X2
 Extract the full ZIP. The EXE, native DLLs and bundled RIFE model must stay together. No runtime downloads are initiated. A working Vulkan driver and Windows C++ runtime are required.
 
 ## Use
@@ -28,3 +28,6 @@ Live capture attempts D3D11 compute scaling and a reusable three-slot nonblockin
 
 ## 0.8.0 — experimental Flow Scale (Vulkan)
 Optional Flow Scale separates motion estimation from final image reconstruction with the SAME bundled RIFE v4.6 model. At the selected lower resolution, the Vulkan extractor obtains the accumulated motion (blob 327, not the final residual flow3) and pre-sigmoid mask (331). An independent FP32-coordinate Vulkan shader warps and blends the original captured frames at up to 1920x1080. The ordinary RIFE path is retained and is the default. Enable Flow Scale with 540p or 720p motion resolution for a comparison. Unsupported GPUs fail open with a clear message; switch the checkbox off for the previous path. The graph structure is verified in CI against the pinned model and flow dimensions have unit tests. GPU execution, visual quality, and latency are not validated by CI. CPU transfers remain; this is not zero-copy. TensorRT/CUDA is not included. Architecture inspired by the public Interpolate-it flow-only design (https://github.com/Erik84/Interpolate-it); no third-party implementation or new weights are bundled.
+
+## 0.9.0 — presentation architecture, first stage
+WGC remains the sole capture API. The presenter attempts DirectComposition with a waitable flip sequential swap chain, maximum queued latency one, and visual scaling for the target window. Legacy HWND presentation remains the fallback on initialization failure (or set LARPFG_LEGACY_PRESENT=1 before launch). Both paths retain click-through styles and attempt WDA_EXCLUDEFROMCAPTURE on the overlay only; success is logged. Transient queue backpressure receives bounded retries instead of immediate bypass. Experimental Flow Scale preserves locally unchanged high-contrast pixels; this is not semantic HUD recognition. No extra model or runtime. TensorRT, end-to-end zero-copy, full occlusion estimation and adaptive Flow Scale are not included. Physical GPU testing is required for visibility, click-through, quality and latency. FPS counters count successful Present calls, not physical display frames.

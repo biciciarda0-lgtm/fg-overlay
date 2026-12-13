@@ -43,6 +43,7 @@ struct State {
     overloads: u64,
     slow_pairs: u32,
     present_busy: u64,
+    present_wait_retries: u64,
     cooldown_skips: u64,
     capture_pending: u64,
     input_size: [usize;2],
@@ -212,6 +213,8 @@ impl Presenter {
                 let end = info.iter().position(|&b| b == 0).unwrap_or(info.len());
                 return Err(String::from_utf8_lossy(&info[..end]).into_owned());
             }
+            let end = info.iter().position(|&b| b == 0).unwrap_or(info.len());
+            crate::logging::write(&format!("presenter: {}",String::from_utf8_lossy(&info[..end])));
             Ok(Self { handle, poll_fn, draw_fn, hide_fn, destroy, _library: library })
         }
     }
@@ -296,12 +299,23 @@ fn output(sink: &Sink, hwnd: usize, pid: u32) -> Result<(), String> {
                             Step::RealB => (packet.pair.b.sample.size, &*packet.pair.b.sample.rgba, Some(packet.pair.b.id)),
                         };
                         let draw_start = Instant::now();
-                        let result = presenter.draw(size, rgba);
+                        let mut result = presenter.draw(size, rgba);
+                        let retry_budget = interval.mul_f64(0.65).min(Duration::from_millis(12));
+                        let mut retries = 0u64;
+                        while (result == 2 || result == 3) && draw_start.elapsed() < retry_budget && !sink.stopped() {
+                            if !sink.state.lock().map(|s| s.epoch == packet.pair.epoch && s.good_pairs >= 3 && s.retry_at.is_none()).unwrap_or(false)
+                                || packet.pair.b.sample.arrival.elapsed() > sink.max_age() { break; }
+                            retries += 1;
+                            thread::sleep(Duration::from_millis(1));
+                            result = presenter.draw(size, rgba);
+                        }
+                        if retries > 0 { if let Ok(mut s) = sink.state.lock() { s.present_wait_retries += retries; } }
+                        if sink.stopped() { return Ok(()); }
                         let draw_ms = draw_start.elapsed().as_secs_f64()*1000.0;
                         if result == -1 { sink.halt("FG durduruldu."); return Ok(()); }
                         if result < 0 { return Err("D3D11 Present basarisiz".into()); }
                         if result == 0 { sink.deactivate(); presenter.hide(); shown = false; last_real = None; break; }
-                        if result == 2 {
+                        if result == 2 || result == 3 {
                             presenter.hide(); shown = false; last_real = None;
                             if let Ok(mut s) = sink.state.lock() { s.present_busy += 1; sink.bypass(&mut s, "DXGI kuyrugu dolu"); }
                             break;
@@ -314,7 +328,7 @@ fn output(sink: &Sink, hwnd: usize, pid: u32) -> Result<(), String> {
                         }
                         if let Some(id) = real { last_real = Some(id); s.presented_real += 1; }
                         else { s.presented_mid += 1; }
-                        s.status = "X2 sunum aktif (D3D11)".into();
+                        s.status = "X2 sunum aktif (DXGI)".into();
                         delivered = true;
                         shown = true;
                         last_present = Instant::now();
@@ -366,7 +380,7 @@ impl Session {
     pub fn finished(&self) -> bool { self.inference.is_finished() && self.output.is_finished() }
     pub fn failed_thread(&self) -> bool { !self.sink.stopped() && (self.inference.is_finished() || self.output.is_finished()) }
     pub fn log_metrics(&self, capture_fps: f64, real: f64, mid: f64) {
-        let line = self.sink.state.lock().ok().map(|s| format!("capture_fps={capture_fps:.1} present_real_fps={real:.1} present_mid_fps={mid:.1} readback_resize_ms={:.2} rife_ms={:.2} present_ms={:.2} generated={} dropped={} busy_skips={} scene_skips={} age_skips={} stale_output={} fallback={} stalls={} foreground={} overloads={} good_pairs={} present_busy={} cooldown_skips={} capture_pending={} native_rife_ms={:.2} color_convert_ms={:.2} input_width={} input_height={} status={}", s.capture_ms,s.ms,s.present_ms,s.generated,s.dropped,s.skipped_busy,s.skipped_scene,s.skipped_age,s.stale_output,s.fallback,s.stalls,self.sink.wants_frame(),s.overloads,s.good_pairs,s.present_busy,s.cooldown_skips,s.capture_pending,s.native_ms,s.convert_ms,s.input_size[0],s.input_size[1],s.status));
+        let line = self.sink.state.lock().ok().map(|s| format!("capture_fps={capture_fps:.1} present_real_fps={real:.1} present_mid_fps={mid:.1} readback_resize_ms={:.2} rife_ms={:.2} present_ms={:.2} generated={} dropped={} busy_skips={} scene_skips={} age_skips={} stale_output={} fallback={} stalls={} foreground={} overloads={} good_pairs={} present_busy={} present_wait_retries={} cooldown_skips={} capture_pending={} native_rife_ms={:.2} color_convert_ms={:.2} input_width={} input_height={} status={}", s.capture_ms,s.ms,s.present_ms,s.generated,s.dropped,s.skipped_busy,s.skipped_scene,s.skipped_age,s.stale_output,s.fallback,s.stalls,self.sink.wants_frame(),s.overloads,s.good_pairs,s.present_busy,s.present_wait_retries,s.cooldown_skips,s.capture_pending,s.native_ms,s.convert_ms,s.input_size[0],s.input_size[1],s.status));
         if let Some(line) = line { crate::logging::write(&line); }
     }
     pub fn meter(&self) -> Option<Meter> {

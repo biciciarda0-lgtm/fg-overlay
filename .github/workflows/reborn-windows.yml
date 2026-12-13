@@ -85,6 +85,6 @@ jobs:
           Get-ChildItem dist -File -Recurse | Select-Object Name,Length
       - uses: actions/upload-artifact@v4
         with:
-          name: larpfg-reborn-v0.8.0-windows
+          name: larpfg-reborn-v0.9.0-windows
           path: reborn/dist/
           if-no-files-found: error
