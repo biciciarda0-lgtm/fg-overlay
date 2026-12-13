@@ -24,10 +24,10 @@ impl Native {
         let root = std::env::current_exe().map_err(|e| e.to_string())?
             .parent().ok_or("EXE klasoru bulunamadi")?.to_path_buf();
         let model = root.join("models").join("rife-v4.6");
-        for (name, length) in [("flownet.param", 16532), ("flownet.bin", 10614320)] {
+        for (name, length) in [("flownet.param", 16749), ("flownet.bin", 10614320)] {
             let path = model.join(name);
             if std::fs::metadata(&path).map(|m| m.len()).ok() != Some(length) {
-                return Err(format!("Model dosyasi eksik veya hatali: {}", path.display()));
+                return Err(format!("Model dosyasi eksik veya hatali: {} (beklenen {} bayt, mevcut {:?})", path.display(), length, std::fs::metadata(&path).ok().map(|m| m.len())));
             }
         }
         // Explicit absolute DLL path; no PATH search for the bridge itself.

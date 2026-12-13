@@ -75,10 +75,16 @@ jobs:
           Copy-Item "$model/flownet.bin","$model/flownet.param" dist/models/rife-v4.6/
           Copy-Item "$env:GITHUB_WORKSPACE/upstream-rife/LICENSE" dist/licenses/RIFE-MIT.txt
           Invoke-WebRequest -Uri "https://raw.githubusercontent.com/Tencent/ncnn/20220729/LICENSE.txt" -OutFile dist/licenses/ncnn-BSD.txt
+          $source = Get-Content src/rife.rs -Raw
+          foreach ($name in @("flownet.param", "flownet.bin")) {
+            $pattern = '\("' + [regex]::Escape($name) + '",\s*(\d+)\)'
+            $match = [regex]::Match($source, $pattern)
+            if (!$match.Success -or (Get-Item "dist/models/rife-v4.6/$name").Length -ne [long]$match.Groups[1].Value) { throw "Runtime model size mismatch: $name" }
+          }
           Copy-Item README.md dist/
           Get-ChildItem dist -File -Recurse | Select-Object Name,Length
       - uses: actions/upload-artifact@v4
         with:
-          name: larpfg-reborn-v0.4.0-windows
+          name: larpfg-reborn-v0.4.1-windows
           path: reborn/dist/
           if-no-files-found: error

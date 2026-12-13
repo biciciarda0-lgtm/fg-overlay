@@ -56,7 +56,7 @@ impl eframe::App for App {
         #[cfg(windows)]
         self.capture.poll(ctx);
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("LarpFG Reborn / 0.4.0");
+            ui.heading("LarpFG Reborn / 0.4.1");
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.live, false, "RIFE laboratuvari");
                 ui.selectable_value(&mut self.live, true, "FG X2");
