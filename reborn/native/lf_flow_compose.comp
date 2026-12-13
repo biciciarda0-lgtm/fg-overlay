@@ -1,0 +1,54 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+// Flow vectors are backward sampling offsets in the inference pixel grid.
+// Resample accumulated motion and mask, then warp full-resolution originals.
+// Coordinates and blend use FP32 even if the network uses FP16 arithmetic.
+layout(binding=0) readonly buffer InputA { uint8_t a[]; };
+layout(binding=1) readonly buffer InputB { uint8_t b[]; };
+layout(binding=2) readonly buffer Motion { sfp flow[]; };
+layout(binding=3) readonly buffer Mask { sfp logits[]; };
+layout(binding=4) writeonly buffer Output { uint8_t dst[]; };
+layout(push_constant) uniform Params {
+    int w; int h; int fw; int fh; int pw; int ph; int fs; int ms;
+} p;
+float at_flow(ivec2 q,int c) {
+    q=clamp(q,ivec2(0),ivec2(p.fw-1,p.fh-1));
+    return c==4 ? float(logits[q.y*p.pw+q.x]) : float(flow[c*p.fs+q.y*p.pw+q.x]);
+}
+float sample_flow(vec2 q,int c) {
+    ivec2 i=ivec2(floor(q)); vec2 f=fract(q);
+    return mix(mix(at_flow(i,c),at_flow(i+ivec2(1,0),c),f.x),
+               mix(at_flow(i+ivec2(0,1),c),at_flow(i+ivec2(1,1),c),f.x),f.y);
+}
+vec3 pixel(ivec2 q,bool first) {
+    q=clamp(q,ivec2(0),ivec2(p.w-1,p.h-1));
+    int k=(q.y*p.w+q.x)*3;
+    if(first) return vec3(float(uint(a[k])),float(uint(a[k+1])),float(uint(a[k+2])));
+    return vec3(float(uint(b[k])),float(uint(b[k+1])),float(uint(b[k+2])));
+}
+vec3 sample_pixel(vec2 q,bool first) {
+    q=clamp(q,vec2(0),vec2(p.w-1,p.h-1));
+    ivec2 i=ivec2(floor(q)); vec2 f=fract(q);
+    return mix(mix(pixel(i,first),pixel(i+ivec2(1,0),first),f.x),
+               mix(pixel(i+ivec2(0,1),first),pixel(i+ivec2(1,1),first),f.x),f.y);
+}
+void main() {
+    ivec2 i=ivec2(gl_GlobalInvocationID.xy);
+    if(i.x>=p.w || i.y>=p.h) return;
+    vec2 ratio=vec2(p.w,p.h)/vec2(p.fw,p.fh);
+    vec2 q=(vec2(i)+0.5)/ratio-0.5;
+    vec2 f0=vec2(sample_flow(q,0),sample_flow(q,1))*ratio;
+    vec2 f1=vec2(sample_flow(q,2),sample_flow(q,3))*ratio;
+    float logit=sample_flow(q,4);
+    vec3 v;
+    if(any(isnan(f0)) || any(isnan(f1)) || any(isinf(f0)) || any(isinf(f1)) || isnan(logit) || isinf(logit)) {
+        v=pixel(i,false);
+    } else {
+        float m=1.0/(1.0+exp(-clamp(logit,-20.0,20.0)));
+        v=m*sample_pixel(vec2(i)+f0,true)+(1.0-m)*sample_pixel(vec2(i)+f1,false);
+    }
+    int k=(i.y*p.w+i.x)*3;
+    uvec3 rgb=uvec3(clamp(floor(v+0.5),vec3(0),vec3(255)));
+    dst[k]=uint8_t(rgb.x); dst[k+1]=uint8_t(rgb.y); dst[k+2]=uint8_t(rgb.z);
+}

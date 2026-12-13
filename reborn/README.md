@@ -1,4 +1,4 @@
-# LarpFG Reborn v0.7.0 — fail-open live X2
+# LarpFG Reborn v0.8.0 — fail-open live X2
 Extract the full ZIP. The EXE, native DLLs and bundled RIFE model must stay together. No runtime downloads are initiated. A working Vulkan driver and Windows C++ runtime are required.
 
 ## Use
@@ -15,7 +15,7 @@ The diagnostic capture and original file-based lab are retained. GPU inference, 
 
 See the bundled third-party licenses for pinned nihui/rife-ncnn-vulkan and ncnn. The original code remains separate from the upstream implementations.
 
-Hotfix 0.6.0: correct the bundled parameter file length and verify runtime model sizes during packaging. Physical GPU and overlay behavior remain unverified.
+Hotfix 0.4.1: correct the bundled parameter file length and verify runtime model sizes during packaging. Physical GPU and overlay behavior remain unverified.
 
 ## 0.5.0
 Bounded readback under inference load, reused RGB conversion buffers, faster row copying and revised pacing deadlines. The local larpfg.log records sampled performance, GPU selection and failures; it rotates at 10 MB. No network logging. CPU readback and GPU uploads remain; no zero-copy or performance guarantee.
@@ -25,3 +25,6 @@ Fail-open overlay: no 10 FPS fallback replay. Slow inference or blocked DXGI tri
 
 ## 0.7.0 — experimental accelerated capture and arithmetic
 Live capture attempts D3D11 compute scaling and a reusable three-slot nonblocking staging ring; CPU capture remains the fallback when the native path fails. This removes full-resolution readback when processing at a lower resolution but is NOT end-to-end zero-copy. NVIDIA devices reporting FP16 arithmetic support request it in ncnn; other devices retain the prior arithmetic mode. To disable the experimental FP16 path, set environment variable LARPFG_DISABLE_FP16 before launching. Logs separate native RIFE and color conversion time and count pending capture copies. TensorRT/ONNX model conversion and GPU-memory Vulkan/D3D interop are not shipped. Actual speed, precision and driver compatibility require physical GPU testing.
+
+## 0.8.0 — experimental Flow Scale (Vulkan)
+Optional Flow Scale separates motion estimation from final image reconstruction with the SAME bundled RIFE v4.6 model. At the selected lower resolution, the Vulkan extractor obtains the accumulated motion (blob 327, not the final residual flow3) and pre-sigmoid mask (331). An independent FP32-coordinate Vulkan shader warps and blends the original captured frames at up to 1920x1080. The ordinary RIFE path is retained and is the default. Enable Flow Scale with 540p or 720p motion resolution for a comparison. Unsupported GPUs fail open with a clear message; switch the checkbox off for the previous path. The graph structure is verified in CI against the pinned model and flow dimensions have unit tests. GPU execution, visual quality, and latency are not validated by CI. CPU transfers remain; this is not zero-copy. TensorRT/CUDA is not included. Architecture inspired by the public Interpolate-it flow-only design (https://github.com/Erik84/Interpolate-it); no third-party implementation or new weights are bundled.

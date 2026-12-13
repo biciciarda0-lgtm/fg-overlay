@@ -1,0 +1,24 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+// Full-resolution packed BGR to lower-resolution padded planar RGB.
+layout(binding=0) readonly buffer Source { uint8_t pixels[]; };
+layout(binding=1) writeonly buffer Target { sfp values[]; };
+layout(push_constant) uniform Params {
+    int w; int h; int fw; int fh; int pw; int ph; int stride;
+} p;
+float src(int x,int y,int c) {
+    return float(uint(pixels[(clamp(y,0,p.h-1)*p.w+clamp(x,0,p.w-1))*3+2-c]));
+}
+void main() {
+    ivec3 i=ivec3(gl_GlobalInvocationID);
+    if(i.x>=p.pw || i.y>=p.ph || i.z>=3) return;
+    int k=i.z*p.stride+i.y*p.pw+i.x;
+    if(i.x>=p.fw || i.y>=p.fh) { values[k]=sfp(0.0); return; }
+    vec2 pos=(vec2(i.xy)+0.5)*vec2(p.w,p.h)/vec2(p.fw,p.fh)-0.5;
+    ivec2 j=ivec2(floor(pos));
+    vec2 f=fract(pos);
+    float a=mix(src(j.x,j.y,i.z),src(j.x+1,j.y,i.z),f.x);
+    float b=mix(src(j.x,j.y+1,i.z),src(j.x+1,j.y+1,i.z),f.x);
+    values[k]=sfp(mix(a,b,f.y)/255.0);
+}

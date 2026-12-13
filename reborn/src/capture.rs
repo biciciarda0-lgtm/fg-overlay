@@ -231,6 +231,7 @@ pub struct CaptureUi {
     fg: Option<crate::fg::Session>,
     fg_fps: u32,
     fg_resolution: u32,
+    fg_flow_scale: bool,
     fg_meter: Option<crate::fg::Meter>,
     fg_sample: Option<(Instant,u64,u64)>,
     fg_real_rate: f64,
@@ -278,7 +279,7 @@ impl CaptureUi {
         let Some(target) = self.selected.and_then(|i| self.targets.get(i)).cloned() else { return };
         if self.session.is_some() || self.fg.is_some() || self.rife.busy() { return; }
         let fps = if self.fg_fps == 0 { 30 } else { self.fg_fps };
-        match crate::fg::Session::start(target.window.as_raw_hwnd() as usize, target.pid, self.rife.gpu_index(), fps, match self.fg_resolution { 1 => [960,540], 2 => [1920,1080], _ => [1280,720] }) {
+        match crate::fg::Session::start(target.window.as_raw_hwnd() as usize, target.pid, self.rife.gpu_index(), fps, match self.fg_resolution { 1 => [960,540], 2 => [1920,1080], _ => [1280,720] }, self.fg_flow_scale) {
             Ok(fg) => {
                 let sink = fg.sink.clone();
                 self.fg = Some(fg);
@@ -460,6 +461,8 @@ impl CaptureUi {
                 ui.selectable_value(&mut self.fg_resolution, 0, "720p Dengeli");
                 ui.selectable_value(&mut self.fg_resolution, 2, "1080p Deneysel");
             });
+            ui.checkbox(&mut self.fg_flow_scale, "Flow Scale (deneysel): dusuk cozunurlukte hareket, 1080p ye kadar cikis");
+            if self.fg_flow_scale { ui.small("540p veya 720p hareket cozunurlugu onerilir. Tam kareler RAM uzerinden gecmeye devam eder."); }
             ui.horizontal(|ui| {
                 if ui.add_enabled(self.selected.is_some(), egui::Button::new("FG X2 BASLAT")).clicked() { self.start_fg(); }
                 if ui.add_enabled(self.selected.is_some(), egui::Button::new("Sadece yakalama testi")).clicked() { self.start(); }

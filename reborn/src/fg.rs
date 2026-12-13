@@ -45,6 +45,7 @@ struct State {
     present_busy: u64,
     cooldown_skips: u64,
     capture_pending: u64,
+    input_size: [usize;2],
     native_ms: f64,
     convert_ms: f64,
 }
@@ -56,6 +57,7 @@ pub struct Sink {
     foreground: AtomicBool,
     pub interval: Duration,
     pub max_size: [usize; 2],
+    flow_limit: Option<[usize;2]>,
 }
 impl Sink {
     fn new(source_fps: u32, max_size: [usize; 2]) -> Self {
@@ -63,7 +65,7 @@ impl Sink {
             state: Mutex::new(State { status: "GPU ve sunum hazirlaniyor...".into(), ..Default::default() }),
             wake: Condvar::new(), stop: AtomicBool::new(false), foreground: AtomicBool::new(false),
             // Tolerance prevents small timing jitter from halving the sampled FPS.
-            interval: Duration::from_secs_f64(0.9 / source_fps.max(1) as f64), max_size,
+            interval: Duration::from_secs_f64(0.9 / source_fps.max(1) as f64), max_size, flow_limit: None,
         }
     }
     pub fn stopped(&self) -> bool { self.stop.load(Ordering::Acquire) }
@@ -102,6 +104,7 @@ impl Sink {
             if s.retry_at.is_some_and(|t| t > Instant::now()) || !self.wants_frame() { return; }
             s.retry_at = None;
             s.capture_ms = capture_ms;
+            s.input_size = sample.size;
             s.sequence += 1;
             let current = Frame { id: s.sequence, sample };
             if let Some(a) = s.last.replace(current.clone()) {
@@ -135,7 +138,8 @@ fn scene_cut(a: &[u8], b: &[u8]) -> bool {
 }
 fn inference(sink: &Sink, gpu: i32) -> Result<(), String> {
     let (mut engine, name) = Native::new(gpu)?;
-    crate::logging::write(&format!("Vulkan device: {name}"));
+    crate::logging::write(&format!("Vulkan device: {name}; flow_scale_available={}",engine.has_flow_scale()));
+    if sink.flow_limit.is_some() && !engine.has_flow_scale() { return Err("Flow Scale GPU tarafinda desteklenmiyor; deneysel secenegi kapatip tekrar deneyin.".into()); }
     {
         let mut s = sink.state.lock().map_err(|_| "FG mailbox poisoned")?;
         s.gpu = name; s.ready = true;
@@ -158,7 +162,7 @@ fn inference(sink: &Sink, gpu: i32) -> Result<(), String> {
             continue;
         }
         let now = Instant::now();
-        let mid = engine.interpolate(&pair.a.sample, &pair.b.sample)?;
+        let mid = engine.interpolate_with_limit(&pair.a.sample, &pair.b.sample, sink.flow_limit)?;
         let ms = now.elapsed().as_secs_f64() * 1000.0;
         let mut s = sink.state.lock().map_err(|_| "FG mailbox poisoned")?;
         s.busy = false;
@@ -340,9 +344,11 @@ pub struct Session {
     output: JoinHandle<()>,
 }
 impl Session {
-    pub fn start(hwnd: usize, pid: u32, gpu: i32, fps: u32, size: [usize;2]) -> Result<Self, String> {
-        crate::logging::write(&format!("start source_cap={fps} resolution={}x{} gpu_index={gpu}",size[0],size[1]));
-        let sink = Arc::new(Sink::new(fps, size));
+    pub fn start(hwnd: usize, pid: u32, gpu: i32, fps: u32, size: [usize;2], flow_scale: bool) -> Result<Self, String> {
+        let mut config = Sink::new(fps, if flow_scale { [1920,1080] } else { size });
+        if flow_scale { config.flow_limit = Some(size); }
+        crate::logging::write(&format!("start source_cap={fps} inference={}x{} capture_limit={}x{} gpu_index={gpu} flow_scale={flow_scale}",size[0],size[1],config.max_size[0],config.max_size[1]));
+        let sink = Arc::new(config);
         let p = sink.clone();
         let output = thread::Builder::new().name("fg-present".into()).spawn(move || {
             if let Err(e) = output(&p, hwnd, pid) { p.halt(&format!("FG sunum: {e}")); }
@@ -360,7 +366,7 @@ impl Session {
     pub fn finished(&self) -> bool { self.inference.is_finished() && self.output.is_finished() }
     pub fn failed_thread(&self) -> bool { !self.sink.stopped() && (self.inference.is_finished() || self.output.is_finished()) }
     pub fn log_metrics(&self, capture_fps: f64, real: f64, mid: f64) {
-        let line = self.sink.state.lock().ok().map(|s| format!("capture_fps={capture_fps:.1} present_real_fps={real:.1} present_mid_fps={mid:.1} readback_resize_ms={:.2} rife_ms={:.2} present_ms={:.2} generated={} dropped={} busy_skips={} scene_skips={} age_skips={} stale_output={} fallback={} stalls={} foreground={} overloads={} good_pairs={} present_busy={} cooldown_skips={} capture_pending={} native_rife_ms={:.2} color_convert_ms={:.2} status={}", s.capture_ms,s.ms,s.present_ms,s.generated,s.dropped,s.skipped_busy,s.skipped_scene,s.skipped_age,s.stale_output,s.fallback,s.stalls,self.sink.wants_frame(),s.overloads,s.good_pairs,s.present_busy,s.cooldown_skips,s.capture_pending,s.native_ms,s.convert_ms,s.status));
+        let line = self.sink.state.lock().ok().map(|s| format!("capture_fps={capture_fps:.1} present_real_fps={real:.1} present_mid_fps={mid:.1} readback_resize_ms={:.2} rife_ms={:.2} present_ms={:.2} generated={} dropped={} busy_skips={} scene_skips={} age_skips={} stale_output={} fallback={} stalls={} foreground={} overloads={} good_pairs={} present_busy={} cooldown_skips={} capture_pending={} native_rife_ms={:.2} color_convert_ms={:.2} input_width={} input_height={} status={}", s.capture_ms,s.ms,s.present_ms,s.generated,s.dropped,s.skipped_busy,s.skipped_scene,s.skipped_age,s.stale_output,s.fallback,s.stalls,self.sink.wants_frame(),s.overloads,s.good_pairs,s.present_busy,s.cooldown_skips,s.capture_pending,s.native_ms,s.convert_ms,s.input_size[0],s.input_size[1],s.status));
         if let Some(line) = line { crate::logging::write(&line); }
     }
     pub fn meter(&self) -> Option<Meter> {

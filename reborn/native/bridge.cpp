@@ -77,4 +77,22 @@ API int lf_interpolate(void* session, const uint8_t* a, const uint8_t* b,
     } catch (...) { return -2; }
 }
 
+API int lf_flow_available(void* session) {
+    return session && static_cast<Session*>(session)->engine->flow_scale_ready() ? 1 : 0;
+}
+API int lf_interpolate_scaled(void* session, const uint8_t* a, const uint8_t* b,
+                              uint8_t* output, int width, int height, size_t bytes,
+                              int flow_width, int flow_height) {
+    if (!session || !a || !b || !output || width <= 0 || height <= 0 ||
+        width > 1920 || height > 1080 || flow_width <= 0 || flow_height <= 0 ||
+        flow_width > width || flow_height > height ||
+        bytes != static_cast<size_t>(width)*height*3) return -1;
+    try {
+        auto* s = static_cast<Session*>(session);
+        ncnn::Mat first(width,height,const_cast<uint8_t*>(a),size_t(3),3);
+        ncnn::Mat second(width,height,const_cast<uint8_t*>(b),size_t(3),3);
+        ncnn::Mat middle(width,height,output,size_t(3),3);
+        return s->engine->process_v4_scaled(first,second,0.5f,middle,flow_width,flow_height);
+    } catch (...) { return -2; }
+}
 API void lf_destroy(void* session) { delete static_cast<Session*>(session); }

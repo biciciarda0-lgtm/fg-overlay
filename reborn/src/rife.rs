@@ -10,11 +10,15 @@ use std::{
 
 type Create = unsafe extern "C" fn(*const u16, i32, *mut c_char, i32) -> *mut c_void;
 type Process = unsafe extern "C" fn(*mut c_void, *const u8, *const u8, *mut u8, i32, i32, usize) -> i32;
+type ScaledProcess = unsafe extern "C" fn(*mut c_void, *const u8, *const u8, *mut u8, i32, i32, usize, i32, i32) -> i32;
+type FlowAvailable = unsafe extern "C" fn(*mut c_void) -> i32;
 type Destroy = unsafe extern "C" fn(*mut c_void);
 
 pub(crate) struct Native {
     handle: *mut c_void,
     process: Process,
+    scaled_process: ScaledProcess,
+    flow_available: FlowAvailable,
     destroy: Destroy,
     _library: libloading::Library,
     input_a: Vec<u8>, input_b: Vec<u8>, output: Vec<u8>,
@@ -42,6 +46,8 @@ impl Native {
             if abi() != 1 { return Err("RIFE ABI uyumsuz".into()); }
             let create = *library.get::<Create>(b"lf_create\0").map_err(|e| e.to_string())?;
             let process = *library.get::<Process>(b"lf_interpolate\0").map_err(|e| e.to_string())?;
+            let scaled_process = *library.get::<ScaledProcess>(b"lf_interpolate_scaled\0").map_err(|e| e.to_string())?;
+            let flow_available = *library.get::<FlowAvailable>(b"lf_flow_available\0").map_err(|e| e.to_string())?;
             let destroy = *library.get::<Destroy>(b"lf_destroy\0").map_err(|e| e.to_string())?;
             let wide: Vec<u16> = model.as_os_str().encode_wide().chain(Some(0)).collect();
             let mut info = [0u8; 512];
@@ -49,11 +55,15 @@ impl Native {
             let end = info.iter().position(|&v| v == 0).unwrap_or(info.len());
             let text = String::from_utf8_lossy(&info[..end]).into_owned();
             if handle.is_null() { return Err(text); }
-            Ok((Self { handle, process, destroy, _library: library, input_a: Vec::new(), input_b: Vec::new(), output: Vec::new(), last_b: None, convert_ms: 0.0, native_ms: 0.0 }, text))
+            Ok((Self { handle, process, scaled_process, flow_available, destroy, _library: library, input_a: Vec::new(), input_b: Vec::new(), output: Vec::new(), last_b: None, convert_ms: 0.0, native_ms: 0.0 }, text))
         }
     }
 
+    pub(crate) fn has_flow_scale(&self) -> bool { unsafe { (self.flow_available)(self.handle) == 1 } }
     pub(crate) fn interpolate(&mut self, a: &Sample, b: &Sample) -> Result<Vec<u8>, String> {
+        self.interpolate_with_limit(a,b,None)
+    }
+    pub(crate) fn interpolate_with_limit(&mut self, a: &Sample, b: &Sample, limit: Option<[usize;2]>) -> Result<Vec<u8>, String> {
         if a.size != b.size { return Err("Kare boyutlari degisti".into()); }
         let [w, h] = a.size;
         if w == 0 || h == 0 || w > 1920 || h > 1080 { return Err("On izleme boyutu gecersiz".into()); }
@@ -67,7 +77,14 @@ impl Native {
         self.last_b = Some(b.rgba.clone());
         self.output.resize(length,0);
         let converted = Instant::now();
-        let status = unsafe { (self.process)(self.handle, self.input_a.as_ptr(), self.input_b.as_ptr(), self.output.as_mut_ptr(), w as i32, h as i32, length) };
+        let [fw,fh] = limit.map_or([w,h], |limit| flow_size([w,h],limit));
+        let status = unsafe {
+            if fw != w || fh != h {
+                (self.scaled_process)(self.handle,self.input_a.as_ptr(),self.input_b.as_ptr(),self.output.as_mut_ptr(),w as i32,h as i32,length,fw as i32,fh as i32)
+            } else {
+                (self.process)(self.handle,self.input_a.as_ptr(),self.input_b.as_ptr(),self.output.as_mut_ptr(),w as i32,h as i32,length)
+            }
+        };
         if status != 0 { return Err(format!("RIFE islem hatasi: {status}")); }
         self.native_ms = converted.elapsed().as_secs_f64()*1000.0;
         let after_native = Instant::now();
@@ -75,6 +92,10 @@ impl Native {
         self.convert_ms = (converted.duration_since(conversion_start) + after_native.elapsed()).as_secs_f64()*1000.0;
         Ok(rgba)
     }
+}
+pub(crate) fn flow_size([w,h]: [usize;2], [lw,lh]: [usize;2]) -> [usize;2] {
+    let scale = (lw as f64 / w.max(1) as f64).min(lh as f64 / h.max(1) as f64).min(1.0);
+    [((w as f64*scale).floor() as usize).max(1), ((h as f64*scale).floor() as usize).max(1)]
 }
 impl Drop for Native {
     fn drop(&mut self) { unsafe { (self.destroy)(self.handle) }; }
@@ -252,6 +273,13 @@ impl Drop for RifeUi { fn drop(&mut self) { self.stop(); } }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn flow_size_preserves_aspect_and_never_upscales() {
+        assert_eq!(flow_size([1920,1080],[960,540]),[960,540]);
+        assert_eq!(flow_size([1600,900],[1280,720]),[1280,720]);
+        assert_eq!(flow_size([640,480],[960,540]),[640,480]);
+        assert_eq!(flow_size([1920,800],[960,540]),[960,400]);
+    }
     #[test]
     fn color_order() {
         let rgba = [10, 20, 30, 0, 40, 50, 60, 1];
