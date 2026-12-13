@@ -35,6 +35,7 @@ struct Shared {
     source: [usize; 2],
     arrival: Option<Instant>,
     latest: Option<Preview>,
+    fg: Option<Arc<crate::fg::Sink>>,
 }
 
 type Mailbox = Arc<Mutex<Shared>>;
@@ -44,13 +45,19 @@ type Mailbox = Arc<Mutex<Shared>>;
 fn preview_rgba(raw: &[u8], width: usize, height: usize, pitch: usize)
     -> Result<([usize; 2], Vec<u8>), String>
 {
+    rgba_with_limit(raw, width, height, pitch, [MAX_WIDTH, MAX_HEIGHT])
+}
+
+fn rgba_with_limit(raw: &[u8], width: usize, height: usize, pitch: usize, limit: [usize;2])
+    -> Result<([usize; 2], Vec<u8>), String>
+{
     let row = width.checked_mul(4).ok_or("Invalid frame width")?;
     let required = pitch.checked_mul(height).ok_or("Invalid frame size")?;
     if width == 0 || height == 0 || pitch < row || raw.len() < required {
         return Err("Invalid capture buffer dimensions".into());
     }
-    let scale = (MAX_WIDTH as f64 / width as f64)
-        .min(MAX_HEIGHT as f64 / height as f64).min(1.0);
+    let scale = (limit[0] as f64 / width as f64)
+        .min(limit[1] as f64 / height as f64).min(1.0);
     let w = ((width as f64 * scale).floor() as usize).max(1);
     let h = ((height as f64 * scale).floor() as usize).max(1);
     let mut rgba = Vec::with_capacity(w * h * 4);
@@ -85,25 +92,35 @@ impl GraphicsCaptureApiHandler for Handler {
         let width = frame.width() as usize;
         let height = frame.height() as usize;
         // Count all delivered WGC frames, not just preview samples.
-        {
+        let fg = {
             let mut shared = self.shared.lock().map_err(|_| "Capture mailbox poisoned")?;
             shared.captured += 1;
             shared.source = [width, height];
             shared.arrival = Some(arrival);
-        }
+            shared.fg.clone()
+        };
         if width == 0 || height == 0 {
             return Ok(());
         }
-        if self.last_preview.is_some_and(|t| arrival.duration_since(t) < PREVIEW_INTERVAL) {
+        if fg.as_ref().is_some_and(|sink| !sink.wants_frame()) { self.last_preview = None; return Ok(()); }
+        let interval = fg.as_ref().map_or(PREVIEW_INTERVAL, |sink| sink.interval);
+        if self.last_preview.is_some_and(|t| arrival.duration_since(t) < interval) {
             return Ok(());
         }
         self.last_preview = Some(arrival);
         let mut buffer = frame.buffer().map_err(|e| e.to_string())?;
         let pitch = buffer.row_pitch() as usize;
-        let (size, rgba) = preview_rgba(buffer.as_raw_buffer(), width, height, pitch)?;
+        let limit = fg.as_ref().map_or([MAX_WIDTH, MAX_HEIGHT], |sink| sink.max_size);
+        let (size, rgba) = rgba_with_limit(buffer.as_raw_buffer(), width, height, pitch, limit)?;
         drop(buffer);
         let processing_ms = arrival.elapsed().as_secs_f64() * 1000.0;
 
+        // Live X2 bypasses egui and delivers directly to the inference/presenter mailbox.
+        if let Some(sink) = fg {
+            sink.offer(crate::rife::Sample { size, rgba: Arc::new(rgba), arrival });
+            if let Ok(mut shared) = self.shared.lock() { shared.produced += 1; }
+            return Ok(());
+        }
         // Single latest-frame slot: slow UI cannot grow an unbounded queue.
         let mut shared = self.shared.lock().map_err(|_| "Capture mailbox poisoned")?;
         if shared.latest.replace(Preview { size, rgba, processing_ms, arrival }).is_some() {
@@ -133,9 +150,10 @@ fn capture_worker(target: Target, shared: Mailbox, stop: mpsc::Receiver<()>,
         if !target.window.is_valid() || target.window.process_id().ok() != Some(target.pid) {
             return Err("Pencere artik kullanilabilir degil. Listeyi yenileyin.".into());
         }
+        let is_fg = shared.lock().map_err(|_| "Capture mailbox poisoned")?.fg.is_some();
         let settings = Settings::new(
             target.window,
-            CursorCaptureSettings::Default,
+            if is_fg { CursorCaptureSettings::WithoutCursor } else { CursorCaptureSettings::Default },
             DrawBorderSettings::Default,
             SecondaryWindowSettings::Default,
             MinimumUpdateIntervalSettings::Default,
@@ -170,6 +188,13 @@ struct Session {
 #[derive(Default)]
 pub struct CaptureUi {
     rife: crate::rife::RifeUi,
+    fg: Option<crate::fg::Session>,
+    fg_fps: u32,
+    fg_high: bool,
+    fg_meter: Option<crate::fg::Meter>,
+    fg_sample: Option<(Instant,u64,u64)>,
+    fg_real_rate: f64,
+    fg_mid_rate: f64,
     targets: Vec<Target>,
     selected: Option<usize>,
     session: Option<Session>,
@@ -206,11 +231,31 @@ impl CaptureUi {
         }
     }
 
-    fn start(&mut self) {
+    fn start(&mut self) { self.start_capture(None); }
+
+    fn start_fg(&mut self) {
+        let Some(target) = self.selected.and_then(|i| self.targets.get(i)).cloned() else { return };
+        if self.session.is_some() || self.fg.is_some() || self.rife.busy() { return; }
+        let fps = if self.fg_fps == 0 { 30 } else { self.fg_fps };
+        match crate::fg::Session::start(target.window.as_raw_hwnd() as usize, target.pid, self.rife.gpu_index(), fps, self.fg_high) {
+            Ok(fg) => {
+                let sink = fg.sink.clone();
+                self.fg = Some(fg);
+                self.fg_meter = None;
+                self.fg_sample = Some((Instant::now(), 0, 0));
+                self.fg_real_rate = 0.0; self.fg_mid_rate = 0.0;
+                self.start_capture(Some(sink));
+                if self.session.is_none() { if let Some(fg) = &self.fg { fg.stop(); } }
+            }
+            Err(e) => self.status = format!("FG baslatilamadi: {e}"),
+        }
+    }
+
+    fn start_capture(&mut self, fg: Option<Arc<crate::fg::Sink>>) {
         let Some(target) = self.selected.and_then(|i| self.targets.get(i)).cloned() else {
             return;
         };
-        let shared = Arc::new(Mutex::new(Shared::default()));
+        let shared = Arc::new(Mutex::new(Shared { fg, ..Default::default() }));
         let (stop, stop_rx) = mpsc::channel();
         let (event_tx, events) = mpsc::channel();
         let worker_shared = shared.clone();
@@ -236,6 +281,7 @@ impl CaptureUi {
     }
 
     pub fn stop(&mut self) {
+        if let Some(fg) = &self.fg { fg.stop(); }
         self.rife.stop();
         if let Some(session) = &mut self.session {
             if !session.stopping {
@@ -248,6 +294,27 @@ impl CaptureUi {
 
     pub fn poll(&mut self, ctx: &egui::Context) {
         self.rife.poll(ctx);
+        let mut fg_stopped = false;
+        let mut fg_finished = false;
+        if let Some(fg) = &self.fg {
+            if fg.failed_thread() { fg.stop(); }
+            if let Some(meter) = fg.meter() {
+                if let Some((then, real, mid)) = self.fg_sample {
+                    let elapsed = then.elapsed().as_secs_f64();
+                    if elapsed >= 0.5 {
+                        self.fg_real_rate = (meter.real.saturating_sub(real)) as f64 / elapsed;
+                        self.fg_mid_rate = (meter.mid.saturating_sub(mid)) as f64 / elapsed;
+                        self.fg_sample = Some((Instant::now(), meter.real, meter.mid));
+                    }
+                }
+                self.fg_meter = Some(meter);
+            }
+            fg_stopped = fg.sink.stopped();
+            fg_finished = fg.finished();
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+        if fg_stopped { self.stop(); }
+        if fg_finished { self.fg = None; self.fg_real_rate = 0.0; self.fg_mid_rate = 0.0; }
         let Some(session) = &self.session else { return };
         let mut finished = None;
         loop {
@@ -300,7 +367,7 @@ impl CaptureUi {
                 self.status = if arrival.is_some_and(|t| t.elapsed() > Duration::from_secs(1)) {
                     "Yeni kare gelmiyor; pencereyi acik tutun.".into()
                 } else {
-                    "Canli yakalama (FG kapali).".into()
+                    if self.fg.is_some() { "X2 yakalama acik".into() } else { "Canli yakalama (FG kapali).".into() }
                 };
             }
         }
@@ -310,6 +377,7 @@ impl CaptureUi {
                 Err(e) => format!("Yakalama hatasi: {e}"),
             };
             self.rife.stop();
+            if let Some(fg) = &self.fg { fg.stop(); }
             self.session = None;
             self.capture_fps = 0.0;
             self.preview_fps = 0.0;
@@ -322,9 +390,9 @@ impl CaptureUi {
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Canli pencere yakalama");
-        ui.label("Windows Graphics Capture | Sadece on izleme, frame generation yok.");
-        ui.add_enabled_ui(self.session.is_none(), |ui| {
+        ui.heading("LarpFG X2 - canli oyun cikisi");
+        ui.label("Oyunu kenarliksiz pencere modunda acin. FG baslatip oyuna gecin.");
+        ui.add_enabled_ui(self.session.is_none() && self.fg.is_none() && !self.rife.busy(), |ui| {
             if ui.button("Pencereleri yenile").clicked() { self.refresh(); }
             let label = self.selected.and_then(|i| self.targets.get(i))
                 .map_or("Pencere secin", |target| target.label.as_str());
@@ -334,15 +402,31 @@ impl CaptureUi {
                         ui.selectable_value(&mut self.selected, Some(i), &target.label);
                     }
                 });
-            if ui.add_enabled(self.selected.is_some(), egui::Button::new("Yakalamayi baslat")).clicked() {
-                self.start();
-            }
+            if self.fg_fps == 0 { self.fg_fps = 30; }
+            ui.horizontal(|ui| {
+                ui.label("Kaynak FPS siniri:");
+                for fps in [30, 45, 60, 72] { ui.selectable_value(&mut self.fg_fps, fps, fps.to_string()); }
+                ui.checkbox(&mut self.fg_high, "1080p (daha agir)");
+            });
+            ui.horizontal(|ui| {
+                if ui.add_enabled(self.selected.is_some(), egui::Button::new("FG X2 BASLAT")).clicked() { self.start_fg(); }
+                if ui.add_enabled(self.selected.is_some(), egui::Button::new("Sadece yakalama testi")).clicked() { self.start(); }
+            });
         });
-        if ui.add_enabled(self.session.as_ref().is_some_and(|s| !s.stopping),
+        if ui.add_enabled(self.fg.is_some() || self.session.as_ref().is_some_and(|s| !s.stopping),
                          egui::Button::new("Durdur")).clicked() {
             self.stop();
         }
         ui.label(&self.status);
+        ui.strong("Ctrl+Shift+F11: FG durdur");
+        if let Some(m) = &self.fg_meter {
+            ui.label(&m.status);
+            ui.label(format!("Vulkan GPU: {}", m.gpu));
+            ui.heading(format!("Sunulan FPS: {:.1} = {:.1} gercek + {:.1} ara", self.fg_real_rate + self.fg_mid_rate, self.fg_real_rate, self.fg_mid_rate));
+            ui.label(format!("Sunulan gercek: {} | Sunulan ara: {} | Uretilen ara: {}", m.real, m.mid, m.generated));
+            ui.label(format!("RIFE: {:.2} ms | Atlanan: {} | Orijinale donus: {}", m.ms, m.dropped, m.fallback));
+            ui.small("Sunulan FPS, basarili DXGI Present cagri hizidir; monitor olcumu veya oyunun render FPS degeri degildir.");
+        }
         ui.separator();
         ui.label(format!("WGC kaynak: {} x {} | Yakalama: {:.1} FPS | On izleme: {:.1} FPS",
             self.source[0], self.source[1], self.capture_fps, self.preview_fps));
@@ -355,7 +439,8 @@ impl CaptureUi {
             ui.label(format!("Son on izleme yasi: {:.0} ms (girdi gecikmesi degil)",
                 arrival.elapsed().as_secs_f64() * 1000.0));
         }
-        ui.small("WGC FPS, oyunun kendi render FPS olcumu degildir. On izleme 30 FPS / 720p ile sinirlidir.");
+        ui.small("WGC FPS, oyunun kendi render FPS olcumu degildir. FG kaynak siniri yukarida secilir.");
+        if self.fg.is_some() { return; }
         self.rife.controls(ui, self.session.as_ref().is_some_and(|s| !s.stopping));
         ui.columns(2, |columns| {
             columns[0].label("WGC kaynak (orijinal)");

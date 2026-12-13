@@ -62,7 +62,7 @@ API void* lf_create(const wchar_t* model, int gpu, char* info, int capacity) {
 API int lf_interpolate(void* session, const uint8_t* a, const uint8_t* b,
                        uint8_t* output, int width, int height, size_t bytes) {
     if (!session || !a || !b || !output || width <= 0 || height <= 0 ||
-        width > 1280 || height > 720 ||
+        width > 1920 || height > 1080 ||
         bytes != static_cast<size_t>(width) * height * 3) return -1;
     try {
         auto* s = static_cast<Session*>(session);

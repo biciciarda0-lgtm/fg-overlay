@@ -1,22 +1,16 @@
-# LarpFG Reborn v0.3.0
+# LarpFG Reborn v0.4.0 — experimental live X2
+Extract the full ZIP. The EXE, native DLLs and bundled RIFE model must stay together. No runtime downloads are initiated. A working Vulkan driver and Windows C++ runtime are required.
 
-Experimental Windows frame generation research application. **This version produces RIFE intermediate preview frames; it does not yet insert frames into the game's display stream or boost game FPS.**
+## Use
+1. Start an SDR game in borderless/windowed mode. For the first test, cap the actual game at 30 FPS.
+2. Open LarpFG, refresh the window list, select the game, and press **FG X2 BASLAT**. The source cap defaults to 30 FPS and the processing limit to 720p; native output is stretched to the window. 1080p and higher source caps are experimental.
+3. Switch to the game. A non-activating, click-through Win32 overlay uses a D3D11 swap chain to display actual original / RIFE-generated / original sequences over the selected window. It hides on Alt+Tab, minimization, or capture stalls, and the input is intended to remain with the game.
+4. Press **Ctrl+Shift+F11** to stop; if necessary Alt+Tab and click Stop. If the hotkey cannot be registered, the presenter refuses to start. Exclusive fullscreen, HDR, protected windows, unusual drivers, and multi-monitor configurations are not validated.
+5. The UI reports actual successful DXGI Present calls by real/generated counts; it is not a physical display FPS measurement. If inference misses the deadline, the presenter may show a fresh original or drop a stale pair. It does not claim a guaranteed 2x multiplier.
 
-## First run
-Extract the full Windows ZIP, keeping the EXE, native bridge DLL, ncnn DLL and models directory together. No downloads occur when the application starts. The GPU driver must provide a working Vulkan implementation; the Windows C++ runtime may be required if not already installed.
+## Architecture
+Windows Graphics Capture samples directly into a bounded paired-frame mailbox without routing through egui. The pinned RIFE/ncnn Vulkan worker processes frame pairs independently and keeps model weights loaded. The native D3D11 presenter schedules actual midpoint and original frames using half of the measured capture interval and vsync. Stale pairs cannot be displayed in reverse order; hard scene cuts skip interpolation. CPU readback/upload still occurs; zero-copy interop, optimal pacing and full resolution performance remain future work.
 
-1. Open a game in windowed or borderless mode.
-2. Run LarpFG Reborn and select **Canli yakalama**.
-3. Refresh the window list, select the game and start capture.
-4. Press **RIFE baslat**. The model initializes once per session. The Vulkan adapter name and index appear in the status. Automatic mode uses ncnn's default GPU; if that selects the wrong device, stop RIFE and try an explicit GPU index.
-5. Compare the captured source and latest intermediate preview. Observe the interpolation time and produced/dropped counters, especially during fast motion.
-6. Stop RIFE and capture before closing the game.
+The diagnostic capture and original file-based lab are retained. GPU inference, overlay click-through, window behavior and actual timing must be tested on physical Windows hardware. CI validates compilation and pure pixel/ordering logic, not game performance. No injection, process hooks or driver modifications.
 
-The native GPU worker uses a bounded latest-pair mailbox, and the bundled RIFE v4.6 model stays loaded between pairs. Inputs are sampled from the WGC diagnostic preview (up to 1280x720, approximately 30 FPS). Capture uses D3D11 CPU readback; inference uploads pixels to Vulkan and downloads the generated frame. **This is not zero-copy D3D11/Vulkan interop or frame pacing yet.** The displayed time includes pixel conversion and inference round-trip, not input-to-display latency. The preview frames are diagnostic, not full-quality game output. This software does not inject code into games.
-
-The offline RIFE laboratory from the initial prototype remains available and still requires a separately supplied compatible EXE/model. This is optional, and not required for the integrated live diagnostic.
-
-## Build
-GitHub Actions builds the Rust application and a C++ DLL using the pinned MIT-licensed upstream RIFE ncnn Vulkan implementation (nihui/rife-ncnn-vulkan, commit a7532fc3f9f8f008cd6eecd6f2ffe2a9698e0cf7), ncnn 20220729 Windows shared SDK, and pinned Vulkan-Headers. The bridge is loaded in-process. Upstream code and model are not claimed as original LarpFG work. Third-party notices are included in the package. CI compiles and unit-tests pixel conversion and buffer handling; it cannot validate hardware inference or visual quality.
-
-Next: full-size GPU capture surfaces, D3D11/Vulkan transfer synchronization, GPU output presentation and frame pacing.
+See the bundled third-party licenses for pinned nihui/rife-ncnn-vulkan and ncnn. The original code remains separate from the upstream implementations.

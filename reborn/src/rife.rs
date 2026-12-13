@@ -12,7 +12,7 @@ type Create = unsafe extern "C" fn(*const u16, i32, *mut c_char, i32) -> *mut c_
 type Process = unsafe extern "C" fn(*mut c_void, *const u8, *const u8, *mut u8, i32, i32, usize) -> i32;
 type Destroy = unsafe extern "C" fn(*mut c_void);
 
-struct Native {
+pub(crate) struct Native {
     handle: *mut c_void,
     process: Process,
     destroy: Destroy,
@@ -20,7 +20,7 @@ struct Native {
 }
 
 impl Native {
-    fn new(gpu: i32) -> Result<(Self, String), String> {
+    pub(crate) fn new(gpu: i32) -> Result<(Self, String), String> {
         let root = std::env::current_exe().map_err(|e| e.to_string())?
             .parent().ok_or("EXE klasoru bulunamadi")?.to_path_buf();
         let model = root.join("models").join("rife-v4.6");
@@ -49,10 +49,10 @@ impl Native {
         }
     }
 
-    fn interpolate(&mut self, a: &Sample, b: &Sample) -> Result<Vec<u8>, String> {
+    pub(crate) fn interpolate(&mut self, a: &Sample, b: &Sample) -> Result<Vec<u8>, String> {
         if a.size != b.size { return Err("Kare boyutlari degisti".into()); }
         let [w, h] = a.size;
-        if w == 0 || h == 0 || w > 1280 || h > 720 { return Err("On izleme boyutu gecersiz".into()); }
+        if w == 0 || h == 0 || w > 1920 || h > 1080 { return Err("On izleme boyutu gecersiz".into()); }
         let a = rgba_to_bgr(&a.rgba);
         let b = rgba_to_bgr(&b.rgba);
         let length = w * h * 3;
@@ -174,6 +174,8 @@ impl RifeUi {
             Err(e) => self.status = e.to_string(),
         }
     }
+    pub fn busy(&self) -> bool { self.worker.is_some() }
+    pub fn gpu_index(&self) -> i32 { if self.manual { self.gpu } else { -1 } }
     pub fn stop(&mut self) {
         if let Some(worker) = &self.worker { worker.stop(); }
         self.previous = None;

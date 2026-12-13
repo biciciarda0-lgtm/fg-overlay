@@ -4,10 +4,11 @@ use eframe::egui;
 mod capture;
 #[cfg(windows)]
 mod rife;
+#[cfg(windows)]
+mod fg;
 
 use std::{path::{Path, PathBuf}, process::Command, sync::mpsc, time::Instant};
 
-#[derive(Default)]
 struct App {
     #[cfg(windows)]
     capture: capture::CaptureUi,
@@ -15,6 +16,16 @@ struct App {
     engine: Option<PathBuf>, model: Option<PathBuf>, a: Option<PathBuf>, b: Option<PathBuf>,
     output: Option<PathBuf>, status: String, rx: Option<mpsc::Receiver<Result<String,String>>>,
     preview: Option<egui::TextureHandle>,
+}
+impl Default for App {
+    fn default() -> Self {
+        Self {
+            #[cfg(windows)]
+            capture: capture::CaptureUi::default(),
+            live: true, engine: None, model: None, a: None, b: None,
+            output: None, status: String::new(), rx: None, preview: None,
+        }
+    }
 }
 fn run(engine: &Path, model: &Path, a: &Path, b: &Path, output: &Path) -> Result<String,String> {
     let start = Instant::now();
@@ -45,10 +56,10 @@ impl eframe::App for App {
         #[cfg(windows)]
         self.capture.poll(ctx);
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("LarpFG Reborn / 0.3.0");
+            ui.heading("LarpFG Reborn / 0.4.0");
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.live, false, "RIFE laboratuvari");
-                ui.selectable_value(&mut self.live, true, "Canli yakalama");
+                ui.selectable_value(&mut self.live, true, "FG X2");
             });
             ui.separator();
             if self.live {
