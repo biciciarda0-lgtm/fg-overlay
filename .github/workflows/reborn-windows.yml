@@ -51,7 +51,7 @@ jobs:
           $source = Join-Path $env:GITHUB_WORKSPACE upstream-rife/src
           python native/prepare_rife.py $source
           if ($LASTEXITCODE -ne 0) { throw 'RIFE adaptation failed' }
-          cmake -S native -B native-build -G "Visual Studio 17 2022" -A x64 "-DRIFE_SOURCE=$source" "-DNCNN_ROOT=$env:NCNN_ROOT" "-DVULKAN_HEADERS=$env:GITHUB_WORKSPACE/upstream-vulkan-headers"
+          cmake -S native -B native-build -A x64 "-DRIFE_SOURCE=$source" "-DNCNN_ROOT=$env:NCNN_ROOT" "-DVULKAN_HEADERS=$env:GITHUB_WORKSPACE/upstream-vulkan-headers"
           if ($LASTEXITCODE -ne 0) { throw 'CMake configuration failed' }
           cmake --build native-build --config Release --parallel 2
           if ($LASTEXITCODE -ne 0) { throw 'Native compilation failed' }
