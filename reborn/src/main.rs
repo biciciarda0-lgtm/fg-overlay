@@ -1,9 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use eframe::egui;
+#[cfg(windows)]
+mod capture;
+
 use std::{path::{Path, PathBuf}, process::Command, sync::mpsc, time::Instant};
 
 #[derive(Default)]
 struct App {
+    #[cfg(windows)]
+    capture: capture::CaptureUi,
+    live: bool,
     engine: Option<PathBuf>, model: Option<PathBuf>, a: Option<PathBuf>, b: Option<PathBuf>,
     output: Option<PathBuf>, status: String, rx: Option<mpsc::Receiver<Result<String,String>>>,
     preview: Option<egui::TextureHandle>,
@@ -34,8 +40,25 @@ fn pick(ui: &mut egui::Ui, label: &str, path: &mut Option<PathBuf>, folder: bool
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         if let Some(rx) = &self.rx { match rx.try_recv() { Ok(r) => { self.rx = None; match r { Ok(s) => { self.status = s; if let Some(p) = &self.output { if let Ok(img) = image::open(p) { let img = img.to_rgba8(); self.preview = Some(ctx.load_texture("mid", egui::ColorImage::from_rgba_unmultiplied([img.width() as usize,img.height() as usize],img.as_raw()), Default::default())); } } }, Err(e) => self.status = e } }, Err(mpsc::TryRecvError::Disconnected) => { self.rx = None; self.status = "Islem sonlandi.".into(); }, _ => ctx.request_repaint_after(std::time::Duration::from_millis(100)) } }
+        #[cfg(windows)]
+        self.capture.poll(ctx);
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("LarpFG Reborn / 0.1.0"); ui.label("RIFE Vulkan - ara kare kalite laboratuvari"); ui.separator();
+            ui.heading("LarpFG Reborn / 0.2.0");
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.live, false, "RIFE laboratuvari");
+                ui.selectable_value(&mut self.live, true, "Canli yakalama");
+            });
+            ui.separator();
+            if self.live {
+                #[cfg(windows)]
+                self.capture.ui(ui);
+                #[cfg(not(windows))]
+                ui.label("Canli yakalama sadece Windows sisteminde kullanilabilir.");
+                return;
+            }
+            #[cfg(windows)]
+            self.capture.stop();
+            ui.label("RIFE Vulkan - ara kare kalite laboratuvari"); ui.separator();
             ui.add_enabled_ui(self.rx.is_none(), |ui| {
                 pick(ui,"RIFE EXE", &mut self.engine,false); pick(ui,"Model klasoru", &mut self.model,true); pick(ui,"Kare A", &mut self.a,false); pick(ui,"Kare B", &mut self.b,false);
                 if ui.button("Ara kare olustur (X2)").clicked() { if let (Some(e),Some(m),Some(a),Some(b)) = (self.engine.clone(),self.model.clone(),self.a.clone(),self.b.clone()) { if let Some(o) = rfd::FileDialog::new().set_file_name("mid.png").add_filter("PNG", &["png"]).save_file() { let o = o.with_extension("png"); if o == a || o == b { self.status = "Kaynak kareyi ezmeyin.".into(); return; } self.output = Some(o.clone()); self.preview = None; let (tx,rx) = mpsc::channel(); self.rx = Some(rx); self.status = "Isleniyor...".into(); std::thread::spawn(move || { let _ = tx.send(run(&e,&m,&a,&b,&o)); }); } } else { self.status = "Tum girdileri secin.".into(); } }
