@@ -1,0 +1,45 @@
+name: HLSL Alpha Windows
+on:
+  push:
+    branches: [larpfg-hlsl]
+    paths: ['hlsl/**', '.github/workflows/hlsl-windows.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: hlsl
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build DX11 engine
+        run: |
+          cmake -S native -B native-build -A x64
+          if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed' }
+          cmake --build native-build --config Release --parallel 2
+          if ($LASTEXITCODE -ne 0) { throw 'Native build failed' }
+      - name: Compile all HLSL shaders
+        run: |
+          & ./native-build/Release/shader_check.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Shader compilation failed' }
+      - run: rustup update stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: hlsl -> target
+      - run: cargo test
+      - run: cargo build --release
+      - name: Package independent alpha
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/larpfg-hlsl.exe,native-build/Release/larpfg_hlsl.dll,README.md dist/
+          Get-ChildItem dist | Select-Object Name,Length
+      - uses: actions/upload-artifact@v4
+        with:
+          name: larpfg-hlsl-v0.1.0-alpha-windows
+          path: hlsl/dist/
+          if-no-files-found: error

@@ -1,0 +1,4 @@
+#pragma once
+static const char flow_source[] = R"LF_SHADER(
+@FLOW_SOURCE@
+)LF_SHADER";
