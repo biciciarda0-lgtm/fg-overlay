@@ -1,4 +1,4 @@
-# LarpFG Reborn v0.4.1 — experimental live X2
+# LarpFG Reborn v0.5.0 — experimental live X2
 Extract the full ZIP. The EXE, native DLLs and bundled RIFE model must stay together. No runtime downloads are initiated. A working Vulkan driver and Windows C++ runtime are required.
 
 ## Use
@@ -15,4 +15,7 @@ The diagnostic capture and original file-based lab are retained. GPU inference, 
 
 See the bundled third-party licenses for pinned nihui/rife-ncnn-vulkan and ncnn. The original code remains separate from the upstream implementations.
 
-Hotfix 0.4.1: correct the bundled parameter file length and verify runtime model sizes during packaging. Physical GPU and overlay behavior remain unverified.
+Hotfix 0.5.0: correct the bundled parameter file length and verify runtime model sizes during packaging. Physical GPU and overlay behavior remain unverified.
+
+## 0.5.0
+Bounded readback under inference load, reused RGB conversion buffers, faster row copying and revised pacing deadlines. The local larpfg.log records sampled performance, GPU selection and failures; it rotates at 10 MB. No network logging. CPU readback and GPU uploads remain; no zero-copy or performance guarantee.

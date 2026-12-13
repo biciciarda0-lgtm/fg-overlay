@@ -17,6 +17,7 @@ pub(crate) struct Native {
     process: Process,
     destroy: Destroy,
     _library: libloading::Library,
+    input_a: Vec<u8>, input_b: Vec<u8>, output: Vec<u8>,
 }
 
 impl Native {
@@ -45,7 +46,7 @@ impl Native {
             let end = info.iter().position(|&v| v == 0).unwrap_or(info.len());
             let text = String::from_utf8_lossy(&info[..end]).into_owned();
             if handle.is_null() { return Err(text); }
-            Ok((Self { handle, process, destroy, _library: library }, text))
+            Ok((Self { handle, process, destroy, _library: library, input_a: Vec::new(), input_b: Vec::new(), output: Vec::new() }, text))
         }
     }
 
@@ -53,25 +54,26 @@ impl Native {
         if a.size != b.size { return Err("Kare boyutlari degisti".into()); }
         let [w, h] = a.size;
         if w == 0 || h == 0 || w > 1920 || h > 1080 { return Err("On izleme boyutu gecersiz".into()); }
-        let a = rgba_to_bgr(&a.rgba);
-        let b = rgba_to_bgr(&b.rgba);
         let length = w * h * 3;
-        if a.len() != length || b.len() != length { return Err("Kare tamponu gecersiz".into()); }
-        let mut out = vec![0; length];
-        let status = unsafe { (self.process)(self.handle, a.as_ptr(), b.as_ptr(), out.as_mut_ptr(), w as i32, h as i32, length) };
+        if a.rgba.len() != w*h*4 || b.rgba.len() != w*h*4 { return Err("Kare tamponu gecersiz".into()); }
+        rgba_to_bgr_into(&a.rgba, &mut self.input_a);
+        rgba_to_bgr_into(&b.rgba, &mut self.input_b);
+        self.output.resize(length,0);
+        let status = unsafe { (self.process)(self.handle, self.input_a.as_ptr(), self.input_b.as_ptr(), self.output.as_mut_ptr(), w as i32, h as i32, length) };
         if status != 0 { return Err(format!("RIFE islem hatasi: {status}")); }
-        Ok(bgr_to_rgba(&out))
+        Ok(bgr_to_rgba(&self.output))
     }
 }
 impl Drop for Native {
     fn drop(&mut self) { unsafe { (self.destroy)(self.handle) }; }
 }
 
-fn rgba_to_bgr(input: &[u8]) -> Vec<u8> {
-    let mut output = Vec::with_capacity(input.len() / 4 * 3);
-    for p in input.chunks_exact(4) { output.extend_from_slice(&[p[2], p[1], p[0]]); }
-    output
+fn rgba_to_bgr_into(input: &[u8], output: &mut Vec<u8>) {
+    output.resize(input.len()/4*3,0);
+    for (p,q) in input.chunks_exact(4).zip(output.chunks_exact_mut(3)) { q.copy_from_slice(&[p[2],p[1],p[0]]); }
 }
+#[cfg(test)]
+fn rgba_to_bgr(input: &[u8]) -> Vec<u8> { let mut out = Vec::new(); rgba_to_bgr_into(input,&mut out); out }
 fn bgr_to_rgba(input: &[u8]) -> Vec<u8> {
     let mut output = Vec::with_capacity(input.len() / 3 * 4);
     for p in input.chunks_exact(3) { output.extend_from_slice(&[p[2], p[1], p[0], 255]); }

@@ -61,11 +61,16 @@ fn rgba_with_limit(raw: &[u8], width: usize, height: usize, pitch: usize, limit:
     let w = ((width as f64 * scale).floor() as usize).max(1);
     let h = ((height as f64 * scale).floor() as usize).max(1);
     let mut rgba = Vec::with_capacity(w * h * 4);
+    if w == width && h == height {
+        for line in raw.chunks_exact(pitch).take(height) { rgba.extend_from_slice(&line[..row]); }
+        for alpha in rgba.iter_mut().skip(3).step_by(4) { *alpha = 255; }
+        return Ok(([w,h],rgba));
+    }
+    let offsets: Vec<usize> = (0..w).map(|x| (x * width / w)*4).collect();
     for y in 0..h {
         let src_y = y * height / h;
         let line = &raw[src_y * pitch..src_y * pitch + row];
-        for x in 0..w {
-            let i = (x * width / w) * 4;
+        for &i in &offsets {
             rgba.extend_from_slice(&[line[i], line[i + 1], line[i + 2], 255]);
         }
     }
@@ -107,6 +112,7 @@ impl GraphicsCaptureApiHandler for Handler {
         if self.last_preview.is_some_and(|t| arrival.duration_since(t) < interval) {
             return Ok(());
         }
+        if fg.as_ref().is_some_and(|sink| !sink.wants_readback()) { return Ok(()); }
         self.last_preview = Some(arrival);
         let mut buffer = frame.buffer().map_err(|e| e.to_string())?;
         let pitch = buffer.row_pitch() as usize;
@@ -117,7 +123,7 @@ impl GraphicsCaptureApiHandler for Handler {
 
         // Live X2 bypasses egui and delivers directly to the inference/presenter mailbox.
         if let Some(sink) = fg {
-            sink.offer(crate::rife::Sample { size, rgba: Arc::new(rgba), arrival });
+            sink.offer(crate::rife::Sample { size, rgba: Arc::new(rgba), arrival }, processing_ms);
             if let Ok(mut shared) = self.shared.lock() { shared.produced += 1; }
             return Ok(());
         }
@@ -195,6 +201,7 @@ pub struct CaptureUi {
     fg_sample: Option<(Instant,u64,u64)>,
     fg_real_rate: f64,
     fg_mid_rate: f64,
+    fg_log_at: Option<Instant>,
     targets: Vec<Target>,
     selected: Option<usize>,
     session: Option<Session>,
@@ -308,6 +315,10 @@ impl CaptureUi {
                     }
                 }
                 self.fg_meter = Some(meter);
+                if self.fg_log_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+                    fg.log_metrics(self.capture_fps,self.fg_real_rate,self.fg_mid_rate);
+                    self.fg_log_at = Some(Instant::now());
+                }
             }
             fg_stopped = fg.sink.stopped();
             fg_finished = fg.finished();
@@ -372,6 +383,7 @@ impl CaptureUi {
             }
         }
         if let Some(result) = finished {
+            if let Err(ref e) = result { crate::logging::write(&format!("capture error: {e}")); }
             self.status = match result {
                 Ok(()) => "Yakalama sona erdi.".into(),
                 Err(e) => format!("Yakalama hatasi: {e}"),
@@ -419,6 +431,7 @@ impl CaptureUi {
         }
         ui.label(&self.status);
         ui.strong("Ctrl+Shift+F11: FG durdur");
+        ui.small("Otomatik log: EXE yaninda larpfg.log");
         if let Some(m) = &self.fg_meter {
             ui.label(&m.status);
             ui.label(format!("Vulkan GPU: {}", m.gpu));

@@ -29,6 +29,14 @@ struct State {
     gpu: String,
     status: String,
     ready: bool,
+    capture_ms: f64,
+    present_ms: f64,
+    busy: bool,
+    skipped_busy: u64,
+    skipped_scene: u64,
+    skipped_age: u64,
+    stale_output: u64,
+    stalls: u64,
 }
 
 pub struct Sink {
@@ -52,15 +60,23 @@ impl Sink {
     fn halt(&self, reason: &str) {
         if !self.stop.swap(true, Ordering::AcqRel) {
             if let Ok(mut s) = self.state.lock() { s.status = reason.into(); }
+            crate::logging::write(&format!("stop: {reason}"));
         }
         self.wake.notify_all();
     }
     pub fn wants_frame(&self) -> bool {
         !self.stopped() && self.foreground.load(Ordering::Acquire)
     }
-    pub fn offer(&self, sample: Sample) {
+    pub fn wants_readback(&self) -> bool {
+        if !self.wants_frame() { return false; }
+        self.state.lock().map(|mut s| {
+            if !s.ready || (s.busy && s.pending.is_some()) { s.skipped_busy += 1; false } else { true }
+        }).unwrap_or(false)
+    }
+    pub fn offer(&self, sample: Sample, capture_ms: f64) {
         if !self.wants_frame() { return; }
         if let Ok(mut s) = self.state.lock() {
+            s.capture_ms = capture_ms;
             s.sequence += 1;
             let current = Frame { id: s.sequence, sample };
             if let Some(a) = s.last.replace(current.clone()) {
@@ -92,6 +108,7 @@ fn scene_cut(a: &[u8], b: &[u8]) -> bool {
 }
 fn inference(sink: &Sink, gpu: i32) -> Result<(), String> {
     let (mut engine, name) = Native::new(gpu)?;
+    crate::logging::write(&format!("Vulkan device: {name}"));
     {
         let mut s = sink.state.lock().map_err(|_| "FG mailbox poisoned")?;
         s.gpu = name; s.ready = true;
@@ -105,16 +122,19 @@ fn inference(sink: &Sink, gpu: i32) -> Result<(), String> {
         }
         if sink.stopped() { return Ok(()); }
         let Some(pair) = state.pending.take() else { continue };
+        state.busy = true;
         drop(state);
-        if !sink.wants_frame() || pair.b.sample.arrival.elapsed() > Duration::from_millis(120) ||
-           scene_cut(&pair.a.sample.rgba, &pair.b.sample.rgba) {
-            if let Ok(mut s) = sink.state.lock() { s.dropped += 1; }
+        let old = !sink.wants_frame() || pair.b.sample.arrival.elapsed() > Duration::from_millis(180);
+        let cut = !old && scene_cut(&pair.a.sample.rgba, &pair.b.sample.rgba);
+        if old || cut {
+            if let Ok(mut s) = sink.state.lock() { s.busy = false; s.dropped += 1; if cut { s.skipped_scene += 1; } else { s.skipped_age += 1; } }
             continue;
         }
         let now = Instant::now();
         let mid = engine.interpolate(&pair.a.sample, &pair.b.sample)?;
         let ms = now.elapsed().as_secs_f64() * 1000.0;
         let mut s = sink.state.lock().map_err(|_| "FG mailbox poisoned")?;
+        s.busy = false;
         if sink.stopped() { return Ok(()); }
         if !sink.wants_frame() { continue; }
         s.generated += 1;
@@ -177,6 +197,7 @@ fn output(sink: &Sink, hwnd: usize, pid: u32) -> Result<(), String> {
     let mut last_present = Instant::now();
     let mut shown = false;
     let mut next_due = Instant::now();
+    let mut stall = false;
     while !sink.stopped() {
         let active = presenter.poll();
         if active < 0 {
@@ -196,17 +217,19 @@ fn output(sink: &Sink, hwnd: usize, pid: u32) -> Result<(), String> {
         };
         if !ready { presenter.hide(); thread::sleep(Duration::from_millis(5)); continue; }
         let Some(latest) = latest else { presenter.hide(); shown = false; last_real = None; thread::sleep(Duration::from_millis(2)); continue; };
-        if latest.sample.arrival.elapsed() > Duration::from_millis(180) {
+        if latest.sample.arrival.elapsed() > Duration::from_millis(250) {
+            if !stall { if let Ok(mut s) = sink.state.lock() { s.stalls += 1; } stall = true; }
             presenter.hide(); shown = false; last_real = None;
             thread::sleep(Duration::from_millis(5)); continue;
         }
+        stall = false;
         let mut delivered = false;
         if let Some(packet) = packet {
-            if packet.pair.b.sample.arrival.elapsed() <= Duration::from_millis(120) {
+            if packet.pair.b.sample.arrival.elapsed() <= Duration::from_millis(200) {
                 let steps = plan(last_real, packet.pair.a.id, packet.pair.b.id);
                 let interval = half_interval(&packet.pair);
                 if !steps.is_empty() {
-                    next_due = next_due.max(Instant::now());
+                    if next_due + interval < Instant::now() { next_due = Instant::now(); }
                     for step in steps {
                         // Present at half the actual source-frame interval, aligned by DXGI vsync.
                         while Instant::now() < next_due && !sink.stopped() {
@@ -222,11 +245,14 @@ fn output(sink: &Sink, hwnd: usize, pid: u32) -> Result<(), String> {
                             Step::Mid => (packet.pair.b.sample.size, &*packet.mid, None),
                             Step::RealB => (packet.pair.b.sample.size, &*packet.pair.b.sample.rgba, Some(packet.pair.b.id)),
                         };
+                        let draw_start = Instant::now();
                         let result = presenter.draw(size, rgba);
+                        let draw_ms = draw_start.elapsed().as_secs_f64()*1000.0;
                         if result == -1 { sink.halt("FG durduruldu."); return Ok(()); }
                         if result < 0 { return Err("D3D11 Present basarisiz".into()); }
                         if result == 0 { sink.deactivate(); break; }
                         let mut s = sink.state.lock().map_err(|_| "FG mailbox poisoned")?;
+                        s.present_ms = draw_ms;
                         if let Some(id) = real { last_real = Some(id); s.presented_real += 1; }
                         else { s.presented_mid += 1; }
                         s.status = "X2 sunum aktif (D3D11)".into();
@@ -236,13 +262,13 @@ fn output(sink: &Sink, hwnd: usize, pid: u32) -> Result<(), String> {
                         next_due += interval;
                         if next_due + interval < last_present { next_due = last_present; }
                     }
-                }
-            }
+                } else { if let Ok(mut s) = sink.state.lock() { s.stale_output += 1; } }
+            } else { if let Ok(mut s) = sink.state.lock() { s.stale_output += 1; } }
         }
         // If inference misses its deadline, show a fresh original, never invent a
         // duplicate/generated count. Once fallback advances, stale pairs are rejected.
         if !delivered && shown && sink.wants_frame() &&
-           last_present.elapsed() >= Duration::from_millis(65) &&
+           last_present.elapsed() >= Duration::from_millis(100) &&
            last_real.is_none_or(|id| latest.id > id) {
             let result = presenter.draw(latest.sample.size, &latest.sample.rgba);
             if result == -1 { sink.halt("FG durduruldu."); return Ok(()); }
@@ -272,6 +298,7 @@ pub struct Session {
 }
 impl Session {
     pub fn start(hwnd: usize, pid: u32, gpu: i32, fps: u32, high: bool) -> Result<Self, String> {
+        crate::logging::write(&format!("start source_cap={fps} high_resolution={high} gpu_index={gpu}"));
         let sink = Arc::new(Sink::new(fps, if high { [1920,1080] } else { [1280,720] }));
         let p = sink.clone();
         let output = thread::Builder::new().name("fg-present".into()).spawn(move || {
@@ -289,6 +316,10 @@ impl Session {
     pub fn stop(&self) { self.sink.halt("FG durduruldu."); }
     pub fn finished(&self) -> bool { self.inference.is_finished() && self.output.is_finished() }
     pub fn failed_thread(&self) -> bool { !self.sink.stopped() && (self.inference.is_finished() || self.output.is_finished()) }
+    pub fn log_metrics(&self, capture_fps: f64, real: f64, mid: f64) {
+        let line = self.sink.state.lock().ok().map(|s| format!("capture_fps={capture_fps:.1} present_real_fps={real:.1} present_mid_fps={mid:.1} readback_resize_ms={:.2} rife_ms={:.2} present_ms={:.2} generated={} dropped={} busy_skips={} scene_skips={} age_skips={} stale_output={} fallback={} stalls={} foreground={} status={}", s.capture_ms,s.ms,s.present_ms,s.generated,s.dropped,s.skipped_busy,s.skipped_scene,s.skipped_age,s.stale_output,s.fallback,s.stalls,self.sink.wants_frame(),s.status));
+        if let Some(line) = line { crate::logging::write(&line); }
+    }
     pub fn meter(&self) -> Option<Meter> {
         self.sink.state.lock().ok().map(|s| Meter {
             status: s.status.clone(), gpu: s.gpu.clone(), generated: s.generated,
