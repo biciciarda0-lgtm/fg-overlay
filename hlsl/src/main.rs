@@ -168,7 +168,12 @@ fn output(s:&Shared,control_finished:impl Fn()->bool)->Result<(),String>{
         let mut success=true;
         for &step in steps{
             while Instant::now()<due&&!s.stopped(){
-                if e.poll()<=0{success=false;break;}
+                match e.poll(){
+                    -1=>return Ok(()),
+                    x if x<0=>return Err("Overlay poll failed during pacing".into()),
+                    0=>{success=false;break;},
+                    _=>{}
+                }
                 thread::sleep(Duration::from_millis(1));
             }
             if !success||s.stopped(){success=false;break;}
