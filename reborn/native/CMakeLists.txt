@@ -17,6 +17,7 @@ target_include_directories(larpfg_rife PRIVATE "${RIFE_SOURCE}" "${CMAKE_CURRENT
   "${NCNN_ROOT}/include/ncnn" "${VULKAN_HEADERS}/include")
 find_library(NCNN_LIBRARY NAMES ncnn PATHS "${NCNN_ROOT}/lib" NO_DEFAULT_PATH REQUIRED)
 target_link_libraries(larpfg_rife PRIVATE "${NCNN_LIBRARY}")
+target_compile_definitions(larpfg_rife PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 if(MSVC)
   target_compile_options(larpfg_rife PRIVATE /EHsc /O2)
 endif()
