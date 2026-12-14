@@ -17,7 +17,7 @@
 #include <utility>
 #include "compiled_shaders.h"
 #include "present_ticket.h"
-#include "gpu_timer.h"
+#include "compute_pipeline.h"
 using Microsoft::WRL::ComPtr;
 using Bytes=std::vector<uint8_t>;
 void check(HRESULT hr,const char* where){
@@ -101,6 +101,25 @@ struct Harness{
         Bytes out(size_t(t.w)*t.h*t.bpp);
         for(UINT y=0;y<t.h;++y)std::memcpy(out.data()+size_t(y)*t.w*t.bpp,static_cast<const uint8_t*>(m.pData)+size_t(y)*m.RowPitch,size_t(t.w)*t.bpp);
         ctx->Unmap(stage.Get(),0);return out;
+    }
+    // Run the exact overlay/benchmark dispatch against the independent
+    // per-pass bindings below. Only the offline harness reads this texture.
+    Bytes shared_output(UINT w,UINT h,const Bytes& a,const Bytes& b,UINT tier){
+        lf::ComputePipeline pipe;
+        pipe.w=w;pipe.h=h;pipe.dev=dev;pipe.ctx=ctx;
+        std::string error;
+        if(!pipe.init_compute(error))throw std::runtime_error(error);
+        auto input=[&](const Bytes& bytes){
+            auto f=lf::create_local(dev.Get(),w,h);
+            if(!f)throw std::runtime_error("shared input");
+            ctx->UpdateSubresource(f->texture.Get(),0,nullptr,bytes.data(),w*4,0);
+            return f;
+        };
+        pipe.previous=input(a);pipe.current=input(b);
+        lf::PairTimer unused;
+        pipe.dispatch(tier,0,unused);
+        Texture t;t.tex=pipe.mid.tex;t.w=w;t.h=h;t.bpp=4;
+        return read(t);
     }
     // Isolate Warp from flow estimation with a controlled, discontinuous
     // motion grid. This tests the actual compiled HLSL, not a CPU reimplementation.
@@ -376,6 +395,8 @@ int wmain(int argc,wchar_t** argv){
         // Frozen full-pipeline comparison. Includes both motion directions.
         auto parity=[&](const char* name,UINT w,UINT height,const Bytes& a,const Bytes& b,UINT tier,const Result& now){
             auto old=h.run(v021,w,height,a,b,tier);
+            auto shared=h.shared_output(w,height,a,b,tier);
+            if(shared!=now.output)throw std::runtime_error("shared dispatch output mismatch");
             int diff=max_delta(old.output,now.output);
             std::printf("v021 parity %s tier=%u max_delta=%d\n",name,tier,diff);
             if(diff>1||old.scene!=now.scene||!same_motion(old.raw,now.raw)||

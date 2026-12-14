@@ -26,3 +26,10 @@ add_dependencies(shader_test compile_shaders)
 target_include_directories(shader_test PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_compile_definitions(shader_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_link_libraries(shader_test PRIVATE d3d11 d3dcompiler)
+
+# Isolated compute only. No WGC, overlay window or frame readback.
+add_executable(larpfg-benchmark benchmark.cpp)
+add_dependencies(larpfg-benchmark compile_shaders)
+target_include_directories(larpfg-benchmark PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+target_compile_definitions(larpfg-benchmark PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_link_libraries(larpfg-benchmark PRIVATE d3d11 dxgi)

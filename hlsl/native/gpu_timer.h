@@ -68,8 +68,8 @@ public:
     UINT64 completed=0;
     UINT profile=~0u;
     double ms[7]={-1,-1,-1,-1,-1,-1,-1};
-    void begin(ID3D11Device* dev,ID3D11DeviceContext* ctx,UINT64 pair,UINT mode){
-        if(disabled||pending||(mode==tier&&(pair-1)%4!=0))return;
+    void begin(ID3D11Device* dev,ID3D11DeviceContext* ctx,UINT64 pair,UINT mode,bool every_pair=false){
+        if(disabled||pending||(!every_pair&&mode==tier&&(pair-1)%4!=0))return;
         if(!disjoint){
             D3D11_QUERY_DESC d{D3D11_QUERY_TIMESTAMP_DISJOINT,0};
             if(FAILED(dev->CreateQuery(&d,&disjoint))){disabled=true;return;}

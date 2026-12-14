@@ -37,7 +37,7 @@ mod tests {
 pub struct ComputeSample{pub id:u64,pub tier:u32,pub ms:[f64;7]}
 impl ComputeSample{
     pub fn totals(&self)->[f64;2]{
-        if self.id==0||self.tier>2||self.ms.iter().any(|v|!v.is_finite()||*v<0.0){return [-1.;2];}
+        if self.id==0||self.tier>2||self.ms.iter().all(|v|*v==0.)||self.ms.iter().any(|v|!v.is_finite()||*v<0.0){return [-1.;2];}
         // Include the entire timeline, even marker intervals for omitted passes.
         [self.ms[..3].iter().sum(),self.ms[3..].iter().sum()]
     }
@@ -62,4 +62,5 @@ fn stage_timing_is_atomic_and_skips_are_explicit(){
     assert!(s.describe().contains("detail_ms=unavailable hud_ms=skipped"));
     s.tier=0;s.ms[1]=2.;
     assert!(!s.describe().contains("skipped"));
+    s.ms=[0.;7];assert_eq!(s.totals(),[-1.;2]);
 }

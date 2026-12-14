@@ -21,10 +21,10 @@ impl SourceLimiter {
         true
     }
 }
-pub struct SourceClock { ticks:Option<i64>,last: Option<Instant>, estimate: Duration, nominal: Duration }
+pub struct SourceClock { ticks:Option<i64>,last: Option<Instant>, estimate: Duration, recent: Duration, nominal: Duration }
 impl SourceClock {
-    pub fn new(nominal: Duration)->Self {Self{ticks:None,last:None,estimate:nominal,nominal}}
-    pub fn reset(&mut self){self.ticks=None;self.last=None;self.estimate=self.nominal;}
+    pub fn new(nominal: Duration)->Self {Self{ticks:None,last:None,estimate:nominal,recent:nominal,nominal}}
+    pub fn reset(&mut self){self.ticks=None;self.last=None;self.estimate=self.nominal;self.recent=self.nominal;}
     pub fn pair_allowed(&mut self,when:Instant,ticks:Option<i64>,consecutive:bool,pending:bool)->bool {
         if !consecutive{self.reset();}
         let host=self.last.map(|t|when.saturating_duration_since(t));
@@ -37,14 +37,17 @@ impl SourceClock {
         let contiguous=host.is_some_and(valid)&&source.is_none_or(valid);
         if contiguous{
             let d=source.or(host).unwrap();
+            // A fast arrival tightens the current slot immediately. One slow
+            // interval may only lengthen it through the smoothed estimate.
+            self.recent=d;
             self.estimate=(self.estimate.mul_f64(0.8)+d.mul_f64(0.2))
                 .clamp(self.nominal.mul_f64(0.75),Duration::from_millis(100));
-        }else{self.estimate=self.nominal;}
+        }else{self.estimate=self.nominal;self.recent=self.nominal;}
         contiguous&&!pending
     }
     #[cfg(test)]
     fn observe(&mut self,when:Instant)->bool{self.pair_allowed(when,None,true,false)}
-    pub fn half(&self)->Duration {(self.estimate/2).clamp(Duration::from_millis(4),Duration::from_millis(45))}
+    pub fn half(&self)->Duration {(self.estimate/2).clamp(Duration::from_millis(4),Duration::from_millis(45)).min(self.recent/2)}
     pub fn age_limit(&self)->Duration {self.estimate.mul_f64(3.0).clamp(Duration::from_millis(60),Duration::from_millis(150))}
 }
 pub fn real_due(arrival:Instant,half:Duration,has_midpoint:bool)->Instant {
@@ -71,6 +74,20 @@ mod tests {
             (48,Some(10),false),(64,Some(900010),false),(160,Some(1060010),false),(176,None,true)]{
             assert_eq!(c.pair_allowed(t+Duration::from_millis(ms),ticks,true,false),ok);
         }
+    }
+    #[test] fn irregular_wgc_cadence_limits_the_next_host_deadline(){
+        let t=Instant::now();
+        let mut c=SourceClock::new(Duration::from_millis(16));
+        assert!(!c.pair_allowed(t,Some(0),true,false));
+        assert!(c.pair_allowed(t+Duration::from_millis(28),Some(280000),true,false));
+        assert!(c.half()<Duration::from_millis(14));
+        let arrival=t+Duration::from_millis(39);
+        assert!(c.pair_allowed(arrival,Some(360000),true,false));
+        assert_eq!(real_due(arrival,c.half(),true),arrival+Duration::from_millis(4));
+        assert!(c.pair_allowed(t+Duration::from_millis(42),None,true,false));
+        assert_eq!(c.half(),Duration::from_micros(1500));
+        assert!(!c.pair_allowed(t+Duration::from_secs(1),None,true,false));
+        assert_eq!(c.half(),Duration::from_millis(8));
     }
     #[test] fn no_midpoint_does_not_delay_real_frame(){
         let t=Instant::now();let half=Duration::from_millis(8);

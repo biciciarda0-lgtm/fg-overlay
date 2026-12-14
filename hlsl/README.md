@@ -1,16 +1,40 @@
-# LarpFG HLSL 0.2.2 Alpha — GPU Optimization Update
+# LarpFG HLSL 0.2.3 Alpha — Adaptive Compute & GPU Benchmark Update
 
 Independent experimental Windows X2 frame interpolation. Reborn/RIFE and main are unchanged. No AI model downloads, Vulkan, ncnn, CUDA or TensorRT dependencies. Windows 10/11, WGC and DX11 feature level 11 hardware required. Extract the whole ZIP and run larpfg-hlsl.exe next to the DLL.
 
-Install the [Microsoft Visual C++ v14 Redistributable for x64](https://aka.ms/vs/17/release/vc_redist.x64.exe) for the native DLL. Keep the matching EXE and DLL together.
+Install the [Microsoft Visual C++ v14 Redistributable for x64](https://aka.ms/vs/17/release/vc_redist.x64.exe) for the native DLL and benchmark. Keep the matching 0.2.3 EXE and DLL together.
 
-## 0.2.2 Alpha
+## Measure your GPU offline
+
+Extract the entire ZIP into a writable folder. Double-click **larpfg-benchmark.exe** for 1920×1080. The console may close on completion. Each run appends a UTC-stamped report to **larpfg-benchmark.log** beside the executable. No game, display capture, network connection or model download is needed. For 2560×1440 open PowerShell in the extracted folder and run:
+
+```powershell
+.\larpfg-benchmark.exe --1440p
+```
+
+The benchmark requests a hardware D3D11 device with feature level 11.0, prints the actual DXGI adapter and fails if hardware creation fails. WGC may choose a different device. The separate `--warp-smoke` command explicitly uses the software rasterizer at 128×96 with four warmup and four measured pairs per tier. These software timings cannot predict hardware performance.
+
+**How to compare runs.** Keep resolution, reported adapter, driver and power mode the same, close heavy background work, then run the same command three times. Compare the Total median and p95 for each tier together with the valid-pair count. Preserve the log if comparing versions. This is one synthetic workload. It excludes WGC, capture and presentation copies, Present, game contention, display scanout and input latency. Lower compute time alone cannot establish a change in game FPS.
+
+- Eight pre-uploaded RGBA frames loop through camera motion, a moving patch and a fixed reticle. Every tier starts at the same phase with cleared history. Each hardware run uses eight warmup pairs then 64 measured pairs per tier. Auto selects a tier in the live scheduler and has no separate shader pipeline.
+- The benchmark and DLL share shader bytecode, resource setup, cached Census, ping-pong history, dispatch order and timestamp boundaries. Four independent asynchronous query sets cover four consecutive pairs. A bounded batch drain happens outside the measured region. No pixels are read back. The live application continues to use nonblocking polls and a single in-flight compute pair.
+- Each valid batch of timestamps covers Census, Global, Match, Median + Scene, Detail, HUD and Warp. Total is calculated per pair from all seven intervals before computing statistics. Marker overhead is included. Median averages the two central values for even counts and p95 uses nearest rank. Disabled stages say `skipped`. Disjoint, incomplete or zero-total samples are excluded. Fewer than 75% valid pairs yields `unavailable`, with no CPU timing substitute.
+
+## 0.2.3 scheduling and diagnostics
+
+- All profiles use a separate per-tier average (50% newest sample) and decaying peak (75% retention), taking the larger for admission. Unique pair IDs are counted once. Old-tier and invalid results cannot promote a tier. Estimates expire after two unsampled one-second windows while active or three while inactive. A rebuild resets pair IDs and history.
+- Auto can step down after three consecutive missed opportunities before the next log update. Retries do not count as separate misses. The same window cannot cause a second downgrade. Promotion still requires three low-pressure windows with fresh timing and avoids a recently overloaded target. Manual tiers stay fixed.
+- A shorter observed source interval can immediately shorten the slot. A longer interval changes the estimate gradually. Host deadlines keep the guard and 0.75 ms minimum remaining-time check. Estimated overload allows at most one trial per eight denied opportunities with at least 2 ms remaining. A pending compute event or unavailable swap-chain slot still blocks dispatch. Real frames with no midpoint are due immediately.
+- `real_slots` and `mid_slots` count scheduled real frames and eligible midpoint opportunities. Seeds, pending-real reseeds and superseded inputs never enter midpoint admission. `mid_dispatches` includes `probe_dispatches`. `gpu_busy` counts unfinished prior compute, `output_slot_busy` counts unavailable presentation slots, and `budget_skips` counts estimated overload. `deadline_skips` includes `mid_expired_after_dispatch`. `mid_gpu_wait` and `present_busy` count retry responses, not dropped frames. Only successful Present calls count as output, including possible duplicates. A missing estimate is -1.
+- Constants are uploaded three times per pair (two Census levels and one shared block). The HLSL is unchanged from 0.2.2. The offline WARP harness compares the shared dispatch output byte-for-byte to the independent per-pass bindings on all 45 cases and retains the v0.2.1, temporal, scene-cut and HUD regressions. No physical GPU claims.
+
+## 0.2.2 Alpha (historical)
 
 - The independent forward/backward RGB search and Detail reject candidates when the center residual alone exceeds five times the best mean plus rounding slack. Repeated winning Detail vectors cannot win a strict tie. Warp can reject the two-tap context test after one tap. Search radii, validation thresholds and tier features are unchanged. Branch divergence and driver optimization can change the cost. Hardware FPS impact remains unmeasured.
 - The WARP suite compares 15 synthetic scenes across three tiers with the frozen v0.2.1 shader from 4472d25. It checks motion, confidence, scene decisions and output (at most one channel step). Rotation, zoom and fast sprite occlusion test parity, not absolute quality. Existing ground-truth and temporal tests remain.
 - The once-per-second log and UI show the latest sampled compute pair. Census, Global (predict + resolve), Match, Median + Scene, Detail, HUD and Warp share eight timestamp boundaries in one disjoint query. Tier codes 0/1/2 mean Quality/Balanced/Performance. A skipped stage was disabled by tier. Unavailable indicates no valid batch. Pair 0 means no completed batch. IDs restart on engine rebuild. The budget includes all intervals from first to last marker, excluding capture and presentation. Sampling targets every fourth submitted pair and tier changes, with one outstanding batch and non-flushing polls. GPU timings exclude queue delay before the first marker.
 - Admission tracks spikes immediately and decays the peak by 25% per cheaper sample between diagnostic updates. Existing guards and bounded probes remain. Frame::timestamp() in windows-capture 2.0.1 exposes SystemRelativeTime. Only deltas inform cadence. Repeated, reversed or widely separated timestamps reseed history. Missing samples fall back to host intervals. Host gaps independently invalidate pairs and host deadlines still apply.
-- The executable requires the matching 0.2.2 DLL. The live path reads timestamp metadata only, never pixels. Real GPU frame loss, scanout timing and game compatibility require hardware testing.
+- The 0.2.2 executable required the matching 0.2.2 DLL. The live path reads timestamp metadata only, never pixels. Real GPU frame loss, scanout timing and game compatibility require hardware testing.
 
 ## 0.2.1 Alpha
 

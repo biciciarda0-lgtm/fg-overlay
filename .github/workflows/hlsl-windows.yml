@@ -1,4 +1,4 @@
-name: HLSL 0.2.2 Alpha Windows
+name: HLSL 0.2.3 Alpha Windows
 on:
   push:
     branches: [larpfg-hlsl]
@@ -25,7 +25,7 @@ jobs:
           $line = Get-Content Cargo.toml | Where-Object { $_ -match '^version\s*=\s*"([^"]+)"' } | Select-Object -First 1
           if (!$line -or $line -notmatch '^version\s*=\s*"([^"]+)"') { throw 'Missing package version' }
           "version=$($Matches[1])" >> $env:GITHUB_OUTPUT
-      - name: Build DX11 engine
+      - name: Build DX11 engine and standalone GPU benchmark
         run: |
           cmake -S native -B native-build -A x64
           if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed' }
@@ -39,6 +39,22 @@ jobs:
         run: |
           & ./native-build/Release/shader_test.exe native/tests/flow_v014_reference.hlsl native/tests/flow_v015_reference.hlsl native/tests/flow_v016_reference.hlsl native/tests/flow_v017_reference.hlsl native/tests/flow_v0181_reference.hlsl native/tests/flow_v019_reference.hlsl native/tests/flow_v021_reference.hlsl
           if ($LASTEXITCODE -ne 0) { throw 'Shader regression failed' }
+      - name: Smoke test standalone benchmark on software D3D11
+        timeout-minutes: 3
+        run: |
+          & ./native-build/Release/larpfg-benchmark.exe --warp-smoke
+          if ($LASTEXITCODE -ne 0) { throw 'Benchmark failed' }
+          $lines = Get-Content ./native-build/Release/larpfg-benchmark.log
+          if (!($lines -match 'driver=WARP software smoke') -or !($lines -match 'dimensions=128x96 warmup=4 measured=4')) { throw 'Expected WARP smoke only' }
+          foreach ($tierName in 'Quality','Balanced','Performance') {
+            if (!($lines -match "^profile=$tierName valid_pairs=[0-4]/4$")) { throw "Missing $tierName benchmark result" }
+          }
+          foreach ($stage in 'Census','Global','Match','MedianScene','Detail','HUD','Warp','Total') {
+            $rows = @($lines -match "^  $stage (median_ms=[0-9.]+ p95_ms=[0-9.]+|unavailable|skipped)$")
+            if ($rows.Count -ne 3) { throw "Missing $stage results" }
+            $skips = if ($stage -eq 'Detail') { 1 } elseif ($stage -eq 'HUD') { 2 } else { 0 }
+            if (@($rows -match ' skipped$').Count -ne $skips) { throw "Incorrect $stage skip count" }
+          }
       - run: rustup update stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -48,23 +64,35 @@ jobs:
       - name: Package independent alpha
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target/release/larpfg-hlsl.exe,native-build/Release/larpfg_hlsl.dll,README.md,LICENSE dist/
+          Copy-Item target/release/larpfg-hlsl.exe,native-build/Release/larpfg_hlsl.dll,native-build/Release/larpfg-benchmark.exe,README.md,LICENSE dist/
+          $expected = 'larpfg-hlsl.exe','larpfg_hlsl.dll','larpfg-benchmark.exe','README.md','LICENSE'
+          $files = Get-ChildItem dist -File
+          if (Compare-Object $expected $files.Name) { throw 'Unexpected ZIP contents' }
+          if ($files | Where-Object Length -eq 0) { throw 'Empty file in package' }
+          $dll = [System.Runtime.InteropServices.NativeLibrary]::Load((Resolve-Path dist/larpfg_hlsl.dll).Path)
+          try {
+            $symbols = [regex]::Matches((Get-Content src/main.rs -Raw), 'symbol!\("([^"]+)"\)')
+            if ($symbols.Count -ne 20) { throw 'Verify the native API manifest' }
+            foreach ($symbol in $symbols) {
+              [void][System.Runtime.InteropServices.NativeLibrary]::GetExport($dll, $symbol.Groups[1].Value)
+            }
+          } finally { [System.Runtime.InteropServices.NativeLibrary]::Free($dll) }
           Get-ChildItem dist | Select-Object Name,Length
       - uses: actions/upload-artifact@v4
         with:
-          name: larpfg-hlsl-v0.2.2-alpha-windows
+          name: larpfg-hlsl-v0.2.3-alpha-windows
           path: hlsl/dist/
           if-no-files-found: error
   publish-alpha:
     needs: build
-    if: github.event_name == 'push' && github.ref == 'refs/heads/larpfg-hlsl' && needs.build.outputs.version == '0.2.2'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/larpfg-hlsl' && needs.build.outputs.version == '0.2.3'
     runs-on: windows-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: larpfg-hlsl-v0.2.2-alpha-windows
+          name: larpfg-hlsl-v0.2.3-alpha-windows
           path: package
       - name: Publish tested Windows ZIP as prerelease
         shell: pwsh
@@ -72,16 +100,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          $tag = 'larpfg-hlsl-v0.2.2-alpha'
+          $tag = 'larpfg-hlsl-v0.2.3-alpha'
           gh release view $tag --repo $env:GH_REPO *> $null
           if ($LASTEXITCODE -eq 0) { Write-Host "Release already exists; leaving it unchanged."; exit 0 }
-          Compress-Archive -Path package/* -DestinationPath LarpFG-HLSL-v0.2.2-alpha.zip
+          Compress-Archive -Path package/* -DestinationPath LarpFG-HLSL-v0.2.3-alpha.zip
           $notes = @'
           Experimental independent Windows X2 alpha (DX11 / HLSL / Rust).
-          GPU Optimization Update. Bounded candidate rejection, per-stage GPU timestamps, WGC cadence handling and v0.2.1 WARP comparisons. Requires Microsoft Visual C++ v14 Redistributable (x64).
-          Windows build and software WARP regression passed. Real GPU performance and game compatibility are not verified.
+          Adaptive Compute & GPU Benchmark Update. Per-tier GPU history, faster Auto response and separate slot diagnostics. Requires Microsoft Visual C++ v14 Redistributable (x64).
+          Run larpfg-benchmark.exe for isolated 1080p compute or add --1440p. Results append to larpfg-benchmark.log. No game or network needed. Benchmark results do not measure game FPS, scanout or input latency. The selected adapter can differ from WGC.
+          Windows build, Rust tests, WARP regressions and software benchmark smoke passed. Real GPU performance and game compatibility are not verified.
           Extract the full archive and run larpfg-hlsl.exe. X3 and dual-GPU are not included.
           '@
           $notes | Set-Content release-notes.md -Encoding utf8
-          gh release create $tag LarpFG-HLSL-v0.2.2-alpha.zip --repo $env:GH_REPO --target $env:GITHUB_SHA --title 'LarpFG HLSL v0.2.2 Alpha' --notes-file release-notes.md --prerelease --latest=false
+          gh release create $tag LarpFG-HLSL-v0.2.3-alpha.zip --repo $env:GH_REPO --target $env:GITHUB_SHA --title 'LarpFG HLSL v0.2.3 Alpha' --notes-file release-notes.md --prerelease --latest=false
           if ($LASTEXITCODE -ne 0) { throw 'GitHub prerelease publication failed; the build artifact remains available' }
