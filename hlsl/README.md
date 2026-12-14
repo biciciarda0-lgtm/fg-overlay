@@ -1,4 +1,4 @@
-# LarpFG HLSL 0.1.5.1 alpha
+# LarpFG HLSL 0.1.6 alpha
 
 Independent experimental Windows X2 frame interpolation. Reborn/RIFE and main are unchanged. No AI model downloads, Vulkan, ncnn, CUDA or TensorRT dependencies. Windows 10/11, WGC and DX11 feature level 11 hardware required. Extract the whole ZIP and run larpfg-hlsl.exe next to the DLL.
 
@@ -12,6 +12,12 @@ Use a borderless game cap of 60 FPS (or 72 FPS on a 144-Hz display if the game c
 4. X2 FG: full interpolation. Ctrl+Shift+F11 stops this mode.
 
 Send larpfg-hlsl.log plus game FPS/visible smoothness in those modes. Present counters only count successful DXGI calls, not confirmed scanout refresh or game-render FPS. Timing is sampled; -1 denotes unavailable. No guarantee of increased FPS until physical GPU testing.
+
+## 0.1.6 pixel-precision camera motion and thin static HUD protection
+
+GlobalPredict now caches 36 staggered, full-resolution RGB samples in group-shared memory and searches the same +/-64 pixel range on a 4-pixel grid. Four independent 64-lane reductions retain distinct candidate neighborhoods; 196 bounded pixel-level candidates refine the camera hint. The hint remains in quarter-grid units but can represent integer full-resolution pixel motion, including non-multiple-of-four displacements. With high global confidence, a five-point RGB cross verifies a candidate against its local tile and against zero motion before a fast path can bypass the existing Census search. Other tiles keep the bidirectional Census/local refinement and median/confidence/scene logic. Static screen-space pixels on sharp edges can preserve their current color when unchanged at both endpoints even if their coarse flow tile moves. This heuristic is not semantic HUD detection; it can miss dynamic/translucent HUD or preserve coincidentally identical edge pixels.
+
+No new live dispatches, textures, CPU pixel access or dependencies. Fixed global workload: at most 1285 candidate evaluations of 36 cached-source samples (46,260 destination samples, plus the baseline score). Tile validation adds bounded samples and can avoid expensive local searches on coherent motion; overall physical GPU timing is not yet known. Local independent-motion accuracy and adaptive blocks remain open. WARP tests compare the frozen v0.1.4 and v0.1.5 shader references, require actual improvement on non-multiple-of-four camera shifts, preserve previous regression gates and exercise a one-pixel static crosshair over moving background. These tests are not actual game performance measurements.
 
 ## 0.1.5.1 review fixes
 

@@ -1,6 +1,6 @@
 [package]
 name = "larpfg-hlsl"
-version = "0.1.5+fix.1"
+version = "0.1.6"
 edition = "2021"
 license = "MIT"
 [dependencies]

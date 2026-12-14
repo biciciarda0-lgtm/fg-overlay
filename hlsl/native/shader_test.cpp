@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cmath>
 #include <string>
+#include <utility>
 #include "compiled_shaders.h"
 #include "present_ticket.h"
 using Microsoft::WRL::ComPtr;
@@ -57,15 +58,16 @@ struct Harness{
         return {shader(shader_Census,sizeof(shader_Census)),shader(shader_GlobalPredict,sizeof(shader_GlobalPredict)),shader(shader_Match,sizeof(shader_Match)),
                 shader(shader_Median,sizeof(shader_Median)),shader(shader_SceneGate,sizeof(shader_SceneGate)),shader(shader_Warp,sizeof(shader_Warp))};
     }
-    Shaders reference(const wchar_t* path){
+    Shaders reference(const wchar_t* path,bool global){
         Shaders shaders;
-        const char* entries[]={"Census","Match","Median","SceneGate","Warp"};
-        for(size_t i=0;i<5;++i){
+        const char* entries[]={"Census","GlobalPredict","Match","Median","SceneGate","Warp"};
+        for(size_t i=0;i<6;++i){
+            if(i==1&&!global)continue;
             ComPtr<ID3DBlob> code,errors;
             HRESULT hr=D3DCompileFromFile(path,nullptr,nullptr,entries[i],"cs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,&errors);
             if(FAILED(hr)&&errors)std::fprintf(stderr,"%s\n",static_cast<const char*>(errors->GetBufferPointer()));
             check(hr,"reference compile");
-            shaders[i==0?0:i+1]=shader(code->GetBufferPointer(),code->GetBufferSize());
+            shaders[i]=shader(code->GetBufferPointer(),code->GetBufferSize());
         }
         return shaders;
     }
@@ -121,12 +123,12 @@ struct Harness{
         }
         Params p{w,h,gw,gh,0,0,0,0};
         if(has_global){
-            ID3D11ShaderResourceView* srvs[10]={nullptr,nullptr,nullptr,nullptr,fa.srv.Get(),fb.srv.Get()};
+            ID3D11ShaderResourceView* srvs[10]={A.srv.Get(),B.srv.Get(),nullptr,nullptr,fa.srv.Get(),fb.srv.Get()};
             ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,global.uav.Get()};
             pass(sh[1].Get(),1,1,p,srvs,uavs);
         }
         {
-            ID3D11ShaderResourceView* srvs[10]={nullptr,nullptr,ca.srv.Get(),cb.srv.Get(),fa.srv.Get(),fb.srv.Get(),nullptr,nullptr,nullptr,has_global?global.srv.Get():nullptr};
+            ID3D11ShaderResourceView* srvs[10]={A.srv.Get(),B.srv.Get(),ca.srv.Get(),cb.srv.Get(),fa.srv.Get(),fb.srv.Get(),nullptr,nullptr,nullptr,has_global?global.srv.Get():nullptr};
             ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,raw.uav.Get(),nullptr,quality?raw_conf.uav.Get():nullptr};
             pass(sh[2].Get(),gw,gh,p,srvs,uavs);
         }
@@ -221,13 +223,13 @@ int wmain(int argc,wchar_t** argv){
     ticket.invalidate();
     if(!ticket.needs_copy(1))return 1; // terminal Present, focus loss, or reset
     std::puts("Present ticket regression passed (pure state, not native DXGI timing).");
-    if(argc!=2){std::fprintf(stderr,"usage: shader_test <reference.hlsl>\n");return 2;}
+    if(argc!=3){std::fprintf(stderr,"usage: shader_test <v014.hlsl> <v015.hlsl>\n");return 2;}
     try{
-        Harness h;auto ref=h.reference(argv[1]),opt=h.optimized();
+        Harness h;auto ref=h.reference(argv[1],false),prior=h.reference(argv[2],true),opt=h.optimized();
         struct Case{const char* name;UINT w,h;int dx,dy;int kind;};
         Case cases[]={{"static-odd",97,71,0,0,0},{"translation",128,96,16,8,0},
-                      {"negative-odd",131,91,-12,4,0},{"fast-camera",192,144,40,8,0},{"subpixel-refine",160,112,14,6,0},{"scene-cut",103,79,0,0,1},
-                      {"flat-cut",105,77,0,0,2},{"local-change",128,96,0,0,3}};
+                      {"negative-odd",131,91,-12,4,0},{"fast-camera",192,144,40,8,0},{"subpixel-refine",160,112,14,6,0},{"subpixel-negative",168,120,18,-10,0},{"scene-cut",103,79,0,0,1},
+                      {"flat-cut",105,77,0,0,2},{"local-change",128,96,0,0,3},{"moving-hud",160,112,16,8,4}};
         for(const auto& c:cases){
             auto a=pattern(c.w,c.h),b=shifted(a,c.w,c.h,c.dx,c.dy);
             if(c.kind==1)for(size_t i=0;i<b.size();++i)if(i%4!=3)b[i]=255-b[i];
@@ -235,8 +237,20 @@ int wmain(int argc,wchar_t** argv){
             if(c.kind==3)for(UINT y=40;y<56;++y)for(UINT x=56;x<72;++x){
                 auto i=(size_t(y)*c.w+x)*4;b[i]=255;b[i+1]=0;b[i+2]=255;
             }
-            auto r=h.run(ref,c.w,c.h,a,b),o=h.run(opt,c.w,c.h,a,b);
-            const bool desc=r.descriptors==o.descriptors,raw=same_motion(r.raw,o.raw);
+            // Fixed one-pixel crosshair over independently translating background.
+            std::vector<size_t> hud;
+            if(c.kind==4){
+                UINT cx=c.w/2,cy=c.h/2;
+                for(int k=-9;k<=9;++k){
+                    for(auto xy:{std::pair<int,int>{int(cx)+k,int(cy)},std::pair<int,int>{int(cx),int(cy)+k}}){
+                        size_t i=(size_t(xy.second)*c.w+xy.first)*4;
+                        if(std::find(hud.begin(),hud.end(),i)==hud.end())hud.push_back(i);
+                        for(int ch=0;ch<3;++ch)a[i+ch]=b[i+ch]=255;
+                    }
+                }
+            }
+            auto r=h.run(ref,c.w,c.h,a,b),p=h.run(prior,c.w,c.h,a,b),o=h.run(opt,c.w,c.h,a,b);
+            const bool desc=r.descriptors==o.descriptors&&p.descriptors==o.descriptors,raw=same_motion(r.raw,o.raw);
             const bool med=same_motion(r.median,o.median);
             const int delta=max_delta(r.output,o.output);
             bool ok=desc&&valid_confidence(o.confidence)&&o.scene<=1&&std::isfinite(o.hint[0])&&std::isfinite(o.hint[1])&&o.hint[2]>=0&&o.hint[2]<=1;
@@ -246,15 +260,17 @@ int wmain(int argc,wchar_t** argv){
                 auto expected=shifted(a,c.w,c.h,c.dx/2,c.dy/2);
                 UINT margin=(std::abs(c.dx)>24)?48:24;
                 double old_err=mae(r.output,expected,c.w,c.h,margin),new_err=mae(o.output,expected,c.w,c.h,margin);
-                double real_err=mae(b,expected,c.w,c.h,margin);
-                std::printf("%s: midpoint MAE old=%.3f new=%.3f real-only=%.3f hint=(%.1f,%.1f) confidence=%.3f fractional=%d\n",c.name,old_err,new_err,real_err,o.hint[0]*4,o.hint[1]*4,o.hint[2],int(fractional_motion(o.raw)));
-                ok=ok&&o.scene==0&&new_err<=old_err+1.0&&new_err<real_err;
+                double real_err=mae(b,expected,c.w,c.h,margin),prior_err=mae(p.output,expected,c.w,c.h,margin);
+                std::printf("%s: midpoint MAE v014=%.3f v015=%.3f new=%.3f real-only=%.3f hint=(%.1f,%.1f) confidence=%.3f fractional=%d\n",c.name,old_err,prior_err,new_err,real_err,o.hint[0]*4,o.hint[1]*4,o.hint[2],int(fractional_motion(o.raw)));
+                ok=ok&&o.scene==0&&new_err<=old_err+1.0&&new_err<=prior_err+1.0&&new_err<real_err;
                 if(c.dx%4==0&&c.dy%4==0){
                     ok=ok&&std::abs(o.hint[0]*4-c.dx)<=4.0&&std::abs(o.hint[1]*4-c.dy)<=4.0&&o.hint[2]>=0.3f;
                     // Strong improvement on the deliberately difficult exact translations.
                     ok=ok&&new_err<=old_err*0.80&&new_err<=real_err*0.80;
                 }else{
-                    ok=ok&&fractional_motion(o.raw);
+                    // Require genuine improvement, not merely a fractional-valued vector.
+                    ok=ok&&fractional_motion(o.raw)&&o.hint[2]>=0.7f&&std::abs(o.hint[0]*4-c.dx)<=1.0&&std::abs(o.hint[1]*4-c.dy)<=1.0;
+                    ok=ok&&new_err<=prior_err*0.70&&new_err<=real_err*0.70;
                 }
             }
             if(c.kind==1){
@@ -274,6 +290,18 @@ int wmain(int argc,wchar_t** argv){
                     size_t i=(size_t(y)*c.w+x)*4;
                     for(int k=0;k<4;++k)ok=ok&&o.output[i+k]==a[i+k];
                 }
+            }
+            if(c.kind==4){
+                size_t old_good=0,new_good=0;
+                for(size_t i:hud){
+                    old_good+=std::memcmp(p.output.data()+i,b.data()+i,4)==0;
+                    new_good+=std::memcmp(o.output.data()+i,b.data()+i,4)==0;
+                }
+                auto expected=shifted(pattern(c.w,c.h),c.w,c.h,c.dx/2,c.dy/2);
+                for(size_t i:hud)for(int ch=0;ch<3;++ch)expected[i+ch]=255;
+                double prior_err=mae(p.output,expected,c.w,c.h,24),new_err=mae(o.output,expected,c.w,c.h,24);
+                std::printf("%s: preserved HUD %zu/%zu -> %zu/%zu, whole interior MAE %.3f -> %.3f\n",c.name,old_good,hud.size(),new_good,hud.size(),prior_err,new_err);
+                ok=ok&&o.scene==0&&new_good==hud.size()&&new_good>=old_good&&new_err<=prior_err+2.0;
             }
             std::printf("%s: descriptor=%d raw=%d median_same=%d max_rgba_delta=%d gate=%u ok=%d\n",
                         c.name,int(desc),int(raw),int(med),delta,o.scene,int(ok));

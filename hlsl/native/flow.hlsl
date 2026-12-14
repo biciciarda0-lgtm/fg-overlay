@@ -94,55 +94,109 @@ float cost(Patch source,int2 p,int2 delta,bool fine,bool forward) {
     sum+=descriptor_cost(source.last,target.last);
     return sum+0.035*float(abs(delta.x)+abs(delta.y));
 }
-// GPU-only coarse camera predictor at the existing 1/4 descriptor resolution.
-// Search +/-16 fine cells (64 full pixels) using 36 distributed samples.
-// One 256-lane group; local moving objects still compete with this hint below.
+// GPU-only global camera predictor. A sparse full-resolution RGB search
+// prevents 1/4 descriptor-grid aliasing for non-multiple-of-four motion.
+// 36 cached source samples; 1089 coarse candidates, then at most 196
+// pixel-precision candidates in four independently selected neighborhoods.
+// One 256-lane group, no new texture allocations or dispatches.
 groupshared float GlobalScore[256];
 groupshared uint GlobalIndex[256];
-float global_cost(int2 d) {
-    int2 sz=(int2(dims.xy)+3)/4;
+groupshared float3 GlobalColors[36];
+groupshared int2 GlobalPoints[36];
+float rgb_error(float3 a,float3 b) {
+    return dot(abs(a-b),float3(0.33333333,0.33333333,0.33333333));
+}
+float global_cost_px(int2 d) {
+    int2 sz=int2(dims.xy);
     float sum=0;uint count=0;
-    [loop] for(int y=0;y<6;++y) [loop] for(int x=0;x<6;++x) {
-        int2 p=min(int2((2*x+1)*sz.x/12,(2*y+1)*sz.y/12),sz-1);
-        int2 q=p+d;
+    [loop] for(uint k=0;k<36;++k) {
+        int2 q=GlobalPoints[k]+d;
         if(any(q<0)||any(q>=sz)) continue;
-        sum+=descriptor_cost(FineA.Load(int3(p,0)),FineB.Load(int3(q,0)));
+        sum+=rgb_error(GlobalColors[k],B.Load(int3(q,0)).rgb);
         ++count;
     }
     if(count<18) return 1e6;
-    // Normalize for overlap. Slightly prefer larger overlap and smaller motion.
-    return sum/float(count)+0.025*float(36-count)+0.0125*float(abs(d.x)+abs(d.y));
+    return sum/float(count)+0.001*float(36-count)+0.00015*float(abs(d.x)+abs(d.y));
 }
-int2 global_delta(uint k) {
-    return int2(int(k%33)-16,int(k/33)-16);
-}
+int2 coarse_delta(uint k) {return (int2(int(k%33),int(k/33))-16)*4;}
+int2 pixel_delta(uint k) {return int2(int(k%129),int(k/129))-64;}
+uint pixel_index(int2 d) {return uint((d.y+64)*129+d.x+64);}
 bool prefer_global(float a,uint ai,float b,uint bi) {
     if(a!=b) return a<b;
-    int2 da=global_delta(ai),db=global_delta(bi);
+    int2 da=pixel_delta(ai),db=pixel_delta(bi);
     int la=abs(da.x)+abs(da.y),lb=abs(db.x)+abs(db.y);
     return la!=lb?la<lb:ai<bi;
 }
 [numthreads(16,16,1)]
 void GlobalPredict(uint lane:SV_GroupIndex) {
-    float best=1e6;uint index=544u; // zero displacement
+    if(lane<36) {
+        int x=int(lane%6),y=int(lane/6);
+        int2 p=int2((2*x+1)*int(dims.x)/12,(2*y+1)*int(dims.y)/12);
+        // Stagger the subcell sampling phase to avoid one repeated texel phase.
+        p=clamp(p+int2((x+2*y)%4-1,(2*x+y)%4-1),int2(0,0),int2(dims.xy)-1);
+        GlobalPoints[lane]=p;GlobalColors[lane]=A.Load(int3(p,0)).rgb;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    float best=1e6;uint index=pixel_index(int2(0,0));
     [loop] for(uint k=lane;k<1089u;k+=256u) {
-        float cost=global_cost(global_delta(k));
-        if(prefer_global(cost,k,best,index)){best=cost;index=k;}
+        int2 d=coarse_delta(k);float s=global_cost_px(d);uint id=pixel_index(d);
+        if(prefer_global(s,id,best,index)){best=s;index=id;}
     }
     GlobalScore[lane]=best;GlobalIndex[lane]=index;
     GroupMemoryBarrierWithGroupSync();
+    // Four separate 64-lane reductions retain alternatives, not just the
+    // single possibly aliased coarse winner.
+    [unroll] for(uint stride=32;stride>0;stride>>=1) {
+        if(lane%64<stride) {
+            if(prefer_global(GlobalScore[lane+stride],GlobalIndex[lane+stride],GlobalScore[lane],GlobalIndex[lane])){
+                GlobalScore[lane]=GlobalScore[lane+stride];GlobalIndex[lane]=GlobalIndex[lane+stride];
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    int2 candidate=int2(0,0);bool inside=false;
+    if(lane<196) {
+        uint k=lane%49;
+        candidate=pixel_delta(GlobalIndex[(lane/49)*64])+int2(int(k%7)-3,int(k/7)-3);
+        inside=all(abs(candidate)<=64);
+    }
+    // All lanes must finish reading the four seeds before overwriting them.
+    GroupMemoryBarrierWithGroupSync();
+    GlobalScore[lane]=inside?global_cost_px(candidate):1e6;
+    GlobalIndex[lane]=inside?pixel_index(candidate):pixel_index(int2(0,0));
+    GroupMemoryBarrierWithGroupSync();
     [unroll] for(uint stride=128;stride>0;stride>>=1) {
-        if(lane<stride&&prefer_global(GlobalScore[lane+stride],GlobalIndex[lane+stride],GlobalScore[lane],GlobalIndex[lane])){
-            GlobalScore[lane]=GlobalScore[lane+stride];GlobalIndex[lane]=GlobalIndex[lane+stride];
+        if(lane<stride) {
+            if(prefer_global(GlobalScore[lane+stride],GlobalIndex[lane+stride],GlobalScore[lane],GlobalIndex[lane])){
+                GlobalScore[lane]=GlobalScore[lane+stride];GlobalIndex[lane]=GlobalIndex[lane+stride];
+            }
         }
         GroupMemoryBarrierWithGroupSync();
     }
     if(lane==0) {
-        int2 d=global_delta(GlobalIndex[0]);
-        float score=GlobalScore[0],zero=global_cost(int2(0,0));
-        float trust=(1.0-smoothstep(1.4,4.0,score))*smoothstep(0.4,2.5,zero-score);
-        GlobalOut[uint2(0,0)]=float4(float2(d),trust,score);
+        int2 d=pixel_delta(GlobalIndex[0]);
+        float score=GlobalScore[0],zero=global_cost_px(int2(0,0));
+        float trust=(1.0-smoothstep(0.06,0.20,score))*smoothstep(0.025,0.13,zero-score);
+        // Preserve the existing quarter-grid units, now with fractional cells.
+        GlobalOut[uint2(0,0)]=float4(float2(d)/4.0,trust,score);
     }
+}
+// Five full-resolution samples check that a trusted camera shift also
+// explains this local tile. An exact independent/static region wins over it.
+float local_rgb_cost(int2 center,int2 delta,bool forward) {
+    int2 sz=int2(dims.xy);
+    if(any(center+delta<0)||any(center+delta>=sz))return 1e6;
+    float sum=0;uint count=0;
+    [unroll] for(uint k=0;k<5;++k) {
+        int2 offset=k==0?int2(0,0):k==1?int2(-5,0):k==2?int2(5,0):k==3?int2(0,-5):int2(0,5);
+        int2 p=center+offset,q=p+delta;
+        if(all(p>=0)&&all(p<sz)&&all(q>=0)&&all(q<sz)){
+            float3 a=forward?A.Load(int3(p,0)).rgb:B.Load(int3(p,0)).rgb;
+            float3 b=forward?B.Load(int3(q,0)).rgb:A.Load(int3(q,0)).rgb;
+            sum+=rgb_error(a,b);++count;
+        }
+    }
+    return count>=3?sum/float(count):1e6;
 }
 float subpixel_offset(float minus,float center,float plus) {
     float denom=minus+plus-2.0*center;
@@ -158,6 +212,20 @@ float3 match_tile(int2 center,bool forward) {
     int2 fq=center/4;
     Patch fine=patch_at(fq,true,forward);
     if(score<0.10 && cost(fine,fq,int2(0,0),true,forward)<0.10) return float3(0,0,1);
+    float4 hint=GlobalHint.Load(int3(0,0,0));
+    // A locally verified, high-confidence camera translation can bypass
+    // the costly block search. Low confidence/independent motion keeps it.
+    if(hint.z>=0.70) {
+        int2 pixel=int2(round(hint.xy*4.0))*(forward?1:-1);
+        if(any(pixel!=0)) {
+            float camera=local_rgb_cost(center,pixel,forward);
+            if(camera<=0.018) {
+                float still=local_rgb_cost(center,int2(0,0),forward);
+                if(still>camera+0.025) return float3(float2(pixel),hint.z);
+                if(still<=0.008) return float3(0,0,1);
+            }
+        }
+    }
     [loop] for(int y=-2;y<=2;++y) [loop] for(int x=-2;x<=2;++x) {
         if(x==0&&y==0) continue; // already evaluated
         int2 d=int2(x,y)*2;
@@ -183,9 +251,8 @@ float3 match_tile(int2 center,bool forward) {
     }
     // Compare the coherent camera prediction against the local fine cost.
     // A global hint can recover a displacement missed by the sparse coarse search.
-    float4 hint=GlobalHint.Load(int3(0,0,0));
     if(hint.z>=0.3) {
-        int2 d=int2(hint.xy)*(forward?1:-1);
+        int2 d=int2(round(hint.xy))*(forward?1:-1);
         float s=cost(fine,fq,d,true,forward);
         if(s<score||(hint.z>0.8&&s<=score+0.10)){score=s;best=d;}
         // A small local neighborhood accommodates independently moving objects.
@@ -319,6 +386,23 @@ void Warp(uint3 id:SV_DispatchThreadID) {
         Image[id.xy]=float4(saturate(diff<0.015||diff>0.55||max(trust.x,trust.y)<0.35?b:lerp(a,b,0.5)),1);
         return;
     }
+    // A thin static HUD glyph may be smaller than a 16-pixel motion tile.
+    // Preserve pixels that are unchanged in both endpoints AND lie on a
+    // sharp edge. This is a conservative screen-space heuristic, not HUD
+    // detection; only nonzero-flow pixels enter this path.
+    float3 originalA=A.Load(int3(id.xy,0)).rgb,originalB=B.Load(int3(id.xy,0)).rgb;
+    float3 stationary=abs(originalA-originalB);
+    [branch] if(max(stationary.r,max(stationary.g,stationary.b))<=0.004) {
+        int2 q=clamp(int2(id.xy)+int2(1,1),int2(0,0),int2(dims.xy)-1);
+        float3 edge=abs(originalB-B.Load(int3(q,0)).rgb);
+        if(max(edge.r,max(edge.g,edge.b))<=0.12) {
+            q=clamp(int2(id.xy)-int2(1,1),int2(0,0),int2(dims.xy)-1);
+            edge=max(edge,abs(originalB-B.Load(int3(q,0)).rgb));
+        }
+        [branch] if(max(edge.r,max(edge.g,edge.b))>0.12) {
+            Image[id.xy]=float4(originalB,1);return;
+        }
+    }
     float2 pa=p-0.5*m.xy,pb=p-0.5*m.zw;
     float2 f=motion_at(pa).xy,b=motion_at(pb).zw;
     pa=p-0.5*f;pb=p-0.5*b;
@@ -341,7 +425,6 @@ void Warp(uint3 id:SV_DispatchThreadID) {
     }
     float3 outColor=validA&&validB?lerp(a,c,0.5):validA?a:c;
     [branch] if(fl+bl<3.0) {
-        float3 originalA=color_at(p,true),originalB=color_at(p,false);
         if(length(originalA-originalB)<0.015) outColor=originalB;
     }
     Image[id.xy]=float4(saturate(outColor),1);

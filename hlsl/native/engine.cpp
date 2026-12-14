@@ -275,12 +275,12 @@ struct Engine{
         }
         Params p{w,h,gw,gh,0,0,0,0};
         {
-            ID3D11ShaderResourceView* srvs[10]={nullptr,nullptr,nullptr,nullptr,fineA.srv.Get(),fineB.srv.Get()};
+            ID3D11ShaderResourceView* srvs[10]={previous->srv.Get(),current->srv.Get(),nullptr,nullptr,fineA.srv.Get(),fineB.srv.Get()};
             ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,global_hint.uav.Get()};
             pass(global_predict.Get(),1,1,p,srvs,uavs); // one 256-lane group, no CPU readback
         }
         {
-            ID3D11ShaderResourceView* srvs[10]={nullptr,nullptr,coarseA.srv.Get(),coarseB.srv.Get(),fineA.srv.Get(),fineB.srv.Get(),nullptr,nullptr,nullptr,global_hint.srv.Get()};
+            ID3D11ShaderResourceView* srvs[10]={previous->srv.Get(),current->srv.Get(),coarseA.srv.Get(),coarseB.srv.Get(),fineA.srv.Get(),fineB.srv.Get(),nullptr,nullptr,nullptr,global_hint.srv.Get()};
             ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,raw.uav.Get(),nullptr,raw_conf.uav.Get()};
             pass(match.Get(),gw,gh,p,srvs,uavs);
         }
