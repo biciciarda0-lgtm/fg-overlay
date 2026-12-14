@@ -1,4 +1,4 @@
-# LarpFG HLSL 0.1.2 alpha
+# LarpFG HLSL 0.1.3 alpha
 
 Independent experimental Windows X2 frame interpolation. Reborn/RIFE and main are unchanged. No AI model downloads, Vulkan, ncnn, CUDA or TensorRT dependencies. Windows 10/11, WGC and DX11 feature level 11 hardware required. Extract the whole ZIP and run larpfg-hlsl.exe next to the DLL.
 
@@ -13,6 +13,18 @@ Use a borderless game cap of 60 FPS (or 72 FPS on a 144-Hz display if the game c
 
 Send larpfg-hlsl.log plus game FPS/visible smoothness in those modes. Present counters only count successful DXGI calls, not confirmed scanout refresh or game-render FPS. Timing is sampled; -1 denotes unavailable. No guarantee of increased FPS until physical GPU testing.
 
+## 0.1.3 shader optimizations
+
+The live capture/presentation architecture and scheduler are unchanged from 0.1.2. The four shader stages and their output formats are also unchanged. The aim is lower GPU work without intentionally changing motion quality:
+
+- Census: cooperative 10x10 luma tile in groupshared memory for each 8x8 output group; 100 source samples per full group instead of 576, per computed frame/level. All lanes reach the group barrier, including partial edge groups.
+- Match: cache the five source descriptors per pyramid level/direction and skip already-evaluated candidates; retain the original search, cost and tie-breaking order.
+- Median: 19-comparator componentwise median-of-nine network replacing 36 bubble exchanges.
+- Warp: exact-zero-motion shortcut and deferred original-frame samples; same fallback rules.
+- A standalone CI regression compares precompiled optimized shaders with the 0.1.2 reference on synthetic static, translated and cut frames, including odd-sized inputs and cached descriptors, via the D3D11 software renderer (WARP). Its readback applies only to synthetic test textures in a separate executable, never to captured gameplay and never linked into the release. This is not a discrete GPU benchmark.
+
+No measured RTX/AMD/Intel speedup or gameplay quality improvement is claimed until hardware testing. The previous 0.1.2 artifact remains available in Actions.
+
 ## 0.1.2 performance changes
 
 - Absolute capture-rate limiter, not time since last accepted frame. A 40-Hz source capped at 30 must not automatically fall to 20 Hz.
@@ -21,7 +33,7 @@ Send larpfg-hlsl.log plus game FPS/visible smoothness in those modes. Present co
 - Bounded latest-frame mailbox and at most one pending real frame/associated midpoint. Real presentation no longer checks the optical-flow completion query. A busy compute pipeline reseeds from the newest real frame; no stale backlog.
 - Do not hide/reset the overlay on each missed midpoint. Hide on focus loss or sustained presentation outage. DirectComposition flip swapchain uses three buffers with maximum frame latency 1; Present and composition/window calls are outside the explicit D3D11 multithread lock. Driver-internal synchronization may still occur.
 - Separate capture-only and real-only diagnostics; real-only does not allocate interpolation shaders/textures or dispatch compute. Log accepted rate, limiter skips, capture drops, mailbox replacements, skipped mid/real frames, busy submit/mid GPU query/Present retry counts, per-second peak host time, input arrival-to-Present age and maximum gap. Disk logging outside stats lock.
-- 72 FPS source-cap choice for 144-Hz testing. Shader algorithm/quality unchanged from 0.1.1.
+- 72 FPS source-cap choice for 144-Hz testing. Shader algorithm/quality unchanged between 0.1.1 and 0.1.2.
 
 ## GPU pipeline
 
@@ -29,4 +41,4 @@ WGC texture -> bounded owned D3D11 textures (one GPU capture copy) -> same adapt
 
 ## Build
 
-CMake DLL, Rust frontend. CI compiles all actual HLSL entry points into embedded bytecode, runs host-clock scheduler tests, and builds the release EXE and DLL. No third-party model weights shipped.
+CMake DLL, Rust frontend. CI compiles all actual HLSL entry points into embedded bytecode, runs standalone WARP shader regression and host-clock scheduler tests, and builds the release EXE and DLL. No third-party model weights shipped.

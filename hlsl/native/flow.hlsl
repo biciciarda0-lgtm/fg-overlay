@@ -22,21 +22,37 @@ float luminance(int2 p,bool first) {
     float3 c=first?A.SampleLevel(LinearClamp,uv,0).rgb:B.SampleLevel(LinearClamp,uv,0).rgb;
     return dot(c,float3(0.2126,0.7152,0.0722));
 }
-uint census(int2 p,bool first) {
-    float c=luminance(p,first);
+// One 10x10 shared luma tile per 8x8 descriptor group (1-pixel halo).
+// All 64 lanes participate, even at partial image edges, before any early return.
+groupshared float TileA[100];
+groupshared float TileB[100];
+uint census_shared(uint2 local,bool first) {
+    uint base=(local.y+1)*10+local.x+1;
+    float c=first?TileA[base]:TileB[base];
     uint code=0,bit=0;
     [unroll] for(int y=-1;y<=1;++y) {
         [unroll] for(int x=-1;x<=1;++x) {
-            if(x!=0 || y!=0) {code|=(luminance(p+int2(x,y),first)>c?1u:0u)<<bit; ++bit;}
+            if(x!=0 || y!=0) {
+                uint neighbor=uint(int(base)+y*10+x);
+                float v=first?TileA[neighbor]:TileB[neighbor];
+                code|=(v>c?1u:0u)<<bit; ++bit;
+            }
         }
     }
     return code|(uint(round(saturate(c)*255.0))<<8);
 }
 [numthreads(8,8,1)]
-void Census(uint3 id:SV_DispatchThreadID) {
+void Census(uint3 id:SV_DispatchThreadID,uint3 group:SV_GroupID,uint3 local:SV_GroupThreadID,uint lane:SV_GroupIndex) {
+    int2 origin=int2(group.xy)*8-1;
+    for(uint k=lane;k<100;k+=64) {
+        int2 p=origin+int2(k%10,k/10);
+        if(level.w==0) TileA[k]=luminance(p,true);
+        TileB[k]=luminance(p,false);
+    }
+    GroupMemoryBarrierWithGroupSync();
     if(any(id.xy>=level.xy)) return;
-    if(level.w==0) CA[id.xy]=census(int2(id.xy),true);
-    CB[id.xy]=census(int2(id.xy),false);
+    if(level.w==0) CA[id.xy]=census_shared(local.xy,true);
+    CB[id.xy]=census_shared(local.xy,false);
 }
 uint descriptor(int2 p,bool fine,bool first) {
     int divisor=fine?4:8;
@@ -45,45 +61,62 @@ uint descriptor(int2 p,bool fine,bool first) {
     if(fine) return first?FineA.Load(int3(p,0)):FineB.Load(int3(p,0));
     return first?CoarseA.Load(int3(p,0)):CoarseB.Load(int3(p,0));
 }
-float cost(int2 p,int2 delta,bool fine,bool forward) {
+// The source cross is invariant during a tile's search. Load it once per
+// level and direction, then compare only destination descriptors per candidate.
+struct Patch { uint4 v; uint last; };
+Patch patch_at(int2 p,bool fine,bool first) {
+    Patch a;
+    a.v=uint4(descriptor(p,fine,first),descriptor(p+int2(-1,0),fine,first),
+        descriptor(p+int2(1,0),fine,first),descriptor(p+int2(0,-1),fine,first));
+    a.last=descriptor(p+int2(0,1),fine,first);
+    return a;
+}
+float descriptor_cost(uint a,uint b) {
+    return float(countbits((a^b)&255u))+0.025*abs(float(a>>8)-float(b>>8));
+}
+float cost(Patch source,int2 p,int2 delta,bool fine,bool forward) {
     int divisor=fine?4:8;
     int2 sz=(int2(dims.xy)+divisor-1)/divisor;
     if(any(p+delta<0)||any(p+delta>=sz)) return 1e6;
+    Patch target=patch_at(p+delta,fine,!forward);
+    // Match the old component order and distance penalty to preserve behavior.
     float sum=0;
-    // A cross-shaped five-sample patch. Census Hamming + weak luma tie-break.
-    [unroll] for(int k=0;k<5;++k) {
-        int2 offset=k==0?int2(0,0):k==1?int2(-1,0):k==2?int2(1,0):k==3?int2(0,-1):int2(0,1);
-        uint a=descriptor(p+offset,fine,forward);
-        uint b=descriptor(p+offset+delta,fine,!forward);
-        sum+=float(countbits((a^b)&255u))+0.025*abs(float(a>>8)-float(b>>8));
-    }
+    sum+=descriptor_cost(source.v.x,target.v.x);
+    sum+=descriptor_cost(source.v.y,target.v.y);
+    sum+=descriptor_cost(source.v.z,target.v.z);
+    sum+=descriptor_cost(source.v.w,target.v.w);
+    sum+=descriptor_cost(source.last,target.last);
     return sum+0.035*float(abs(delta.x)+abs(delta.y));
 }
 int2 match_tile(int2 center,bool forward) {
     int2 q=center/8;
+    Patch coarse=patch_at(q,false,forward);
     int2 best=int2(0,0);
-    float score=cost(q,best,false,forward);
-    // Exact/near-exact local agreement: avoid costly search on static tiles.
-    if(score<0.10 && cost(center/4,int2(0,0),true,forward)<0.10) return int2(0,0);
+    float score=cost(coarse,q,best,false,forward);
+    int2 fq=center/4;
+    Patch fine=patch_at(fq,true,forward);
+    if(score<0.10 && cost(fine,fq,int2(0,0),true,forward)<0.10) return int2(0,0);
     [loop] for(int y=-2;y<=2;++y) [loop] for(int x=-2;x<=2;++x) {
+        if(x==0&&y==0) continue; // already evaluated
         int2 d=int2(x,y)*2;
-        float s=cost(q,d,false,forward);
+        float s=cost(coarse,q,d,false,forward);
         if(s<score){score=s;best=d;}
     }
     int2 origin=best;
     [loop] for(int y=-1;y<=1;++y) [loop] for(int x=-1;x<=1;++x) {
+        if(x==0&&y==0) continue;
         int2 d=origin+int2(x,y);
-        float s=cost(q,d,false,forward);
+        float s=cost(coarse,q,d,false,forward);
         if(s<score){score=s;best=d;}
     }
-    q=center/4; origin=best*2; best=origin;
-    score=cost(q,best,true,forward);
-    // Include zero explicitly to avoid inventing motion on repeated texture.
-    float zero=cost(q,int2(0,0),true,forward);
+    origin=best*2; best=origin;
+    score=cost(fine,fq,best,true,forward);
+    float zero=cost(fine,fq,int2(0,0),true,forward);
     if(zero<score){score=zero;best=int2(0,0);}
     [loop] for(int y=-1;y<=1;++y) [loop] for(int x=-1;x<=1;++x) {
         int2 d=origin+int2(x,y);
-        float s=cost(q,d,true,forward);
+        if((x==0&&y==0)||all(d==0)) continue;
+        float s=cost(fine,fq,d,true,forward);
         if(s<score){score=s;best=d;}
     }
     return best*4;
@@ -96,19 +129,25 @@ void Match(uint3 id:SV_DispatchThreadID) {
     int2 backward=match_tile(p,false);
     Flow[id.xy]=float4(float2(forward),float2(backward));
 }
+void compare_exchange(inout float4 a,inout float4 b) {
+    float4 lo=min(a,b),hi=max(a,b);a=lo;b=hi;
+}
 [numthreads(8,8,1)]
 void Median(uint3 id:SV_DispatchThreadID) {
     if(any(id.xy>=dims.zw)) return;
-    float4 values[9];
+    float4 v[9];
     [unroll] for(int y=0;y<3;++y) [unroll] for(int x=0;x<3;++x) {
         int2 p=clamp(int2(id.xy)+int2(x-1,y-1),int2(0,0),int2(dims.zw)-1);
-        values[y*3+x]=Motion.Load(int3(p,0));
+        v[y*3+x]=Motion.Load(int3(p,0));
     }
-    // Componentwise median via fixed sorting network-like bubble passes.
-    [unroll] for(int i=0;i<8;++i) [unroll] for(int j=0;j<8-i;++j) {
-        float4 a=values[j],b=values[j+1]; values[j]=min(a,b); values[j+1]=max(a,b);
-    }
-    Flow[id.xy]=values[4];
+    // Median-of-nine selection network: 19 pair comparisons instead of 36.
+    compare_exchange(v[1],v[2]);compare_exchange(v[4],v[5]);compare_exchange(v[7],v[8]);
+    compare_exchange(v[0],v[1]);compare_exchange(v[3],v[4]);compare_exchange(v[6],v[7]);
+    compare_exchange(v[1],v[2]);compare_exchange(v[4],v[5]);compare_exchange(v[7],v[8]);
+    compare_exchange(v[0],v[3]);compare_exchange(v[5],v[8]);compare_exchange(v[4],v[7]);
+    compare_exchange(v[3],v[6]);compare_exchange(v[1],v[4]);compare_exchange(v[2],v[5]);
+    compare_exchange(v[4],v[7]);compare_exchange(v[4],v[2]);compare_exchange(v[6],v[4]);compare_exchange(v[4],v[2]);
+    Flow[id.xy]=v[4];
 }
 float4 motion_at(float2 p) {
     float2 uv=((p+0.5)/16.0)/float2(dims.zw);
@@ -123,19 +162,32 @@ void Warp(uint3 id:SV_DispatchThreadID) {
     if(any(id.xy>=dims.xy)) return;
     float2 p=float2(id.xy);
     float4 m=motion_at(p);
+    // Exactly zero motion is a common case in UI, menus, and static scenery.
+    // It reduces the existing warp formula to two color samples.
+    [branch] if(all(m==0.0)) {
+        float3 a=color_at(p,true),b=color_at(p,false);
+        float diff=length(a-b);
+        Image[id.xy]=float4(saturate(diff<0.015||diff>0.55?b:lerp(a,b,0.5)),1);
+        return;
+    }
     float2 pa=p-0.5*m.xy,pb=p-0.5*m.zw;
     float2 f=motion_at(pa).xy,b=motion_at(pb).zw;
     pa=p-0.5*f;pb=p-0.5*b;
     float2 back=motion_at(pa+f).zw;
     float2 ahead=motion_at(pb+b).xy;
     float3 a=color_at(pa,true),c=color_at(pb,false);
-    float3 originalA=color_at(p,true),originalB=color_at(p,false);
-    bool validA=all(pa>=0)&&all(pa<float2(dims.xy))&&length(f+back)<=4.0+0.20*length(f);
-    bool validB=all(pb>=0)&&all(pb<float2(dims.xy))&&length(b+ahead)<=4.0+0.20*length(b);
-    float3 outColor=validA&&validB?lerp(a,c,0.5):validA?a:validB?c:originalB;
-    // Only unchanged low-motion pixels are clamped; not semantic HUD detection.
-    if(length(f)+length(b)<3.0 && length(originalA-originalB)<0.015) outColor=originalB;
-    // Conservative fallback for high-disagreement matches / cuts.
-    if(length(a-c)>0.55) outColor=originalB;
+    float fl=length(f),bl=length(b);
+    bool validA=all(pa>=0)&&all(pa<float2(dims.xy))&&length(f+back)<=4.0+0.20*fl;
+    bool validB=all(pb>=0)&&all(pb<float2(dims.xy))&&length(b+ahead)<=4.0+0.20*bl;
+    // Only fetch unwarped colors when the old fallback actually needs them.
+    [branch] if((!validA&&!validB)||length(a-c)>0.55) {
+        Image[id.xy]=float4(saturate(color_at(p,false)),1);
+        return;
+    }
+    float3 outColor=validA&&validB?lerp(a,c,0.5):validA?a:c;
+    [branch] if(fl+bl<3.0) {
+        float3 originalA=color_at(p,true),originalB=color_at(p,false);
+        if(length(originalA-originalB)<0.015) outColor=originalB;
+    }
     Image[id.xy]=float4(saturate(outColor),1);
 }
