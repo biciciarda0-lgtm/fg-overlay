@@ -43,6 +43,9 @@ impl SourceClock {
     pub fn half(&self)->Duration {(self.estimate/2).clamp(Duration::from_millis(4),Duration::from_millis(45))}
     pub fn age_limit(&self)->Duration {self.estimate.mul_f64(3.0).clamp(Duration::from_millis(60),Duration::from_millis(150))}
 }
+pub fn real_due(arrival:Instant,half:Duration,has_midpoint:bool)->Instant {
+    if has_midpoint {arrival+half} else {arrival}
+}
 pub fn retry_delay(due:Instant,now:Instant)->Duration {
     due.saturating_duration_since(now).clamp(Duration::from_micros(250),Duration::from_millis(8))
 }
@@ -58,6 +61,12 @@ pub fn slot_action(now:Instant, mid:bool, real_due:Instant, mid_deadline:Instant
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn no_midpoint_does_not_delay_real_frame(){
+        let t=Instant::now();let half=Duration::from_millis(8);
+        assert_eq!(real_due(t,half,false),t);
+        assert_eq!(real_due(t,half,true),t+half);
+        assert_eq!(slot_action(t,false,real_due(t,half,false),t,t+Duration::from_millis(60)),SlotAction::Real);
+    }
     #[test] fn deadline_never_shifts_and_real_survives_late_mid(){
         let t=Instant::now();let due=t+Duration::from_millis(10);
         let mid=t+Duration::from_millis(8);let expiry=t+Duration::from_millis(60);

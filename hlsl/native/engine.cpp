@@ -257,7 +257,7 @@ struct Engine{
         if(FAILED(hr))return -2;
         query_pending=false;return 1;
     }
-    int submit(const lf::LocalRef& f){
+    int submit(const lf::LocalRef& f,UINT tier=0){
         ComPtr<ID3D11Device> source;f->texture->GetDevice(&source);
         if(source.Get()!=dev.Get()||f->width!=w||f->height!=h)return -3;
         Guard guard(multi.Get());
@@ -265,7 +265,7 @@ struct Engine{
         if(!seeded){previous=f;seeded=true;cached=false;return 1;}
         int r=ready();if(r<=0)return r==0?3:r;
         current=f;
-        int q=flow_timer.begin(dev.Get(),ctx.Get());
+        int q=flow_timer.begin(dev.Get(),ctx.Get(),tier);
         for(UINT divisor:{8u,4u}){
             UINT lw=(w+divisor-1)/divisor,lh=(h+divisor-1)/divisor;
             Params p{w,h,gw,gh,lw,lh,divisor,cached?1u:0u};
@@ -273,7 +273,7 @@ struct Engine{
             ID3D11UnorderedAccessView* uavs[7]={cached?nullptr:(divisor==8?coarseA.uav.Get():fineA.uav.Get()),divisor==8?coarseB.uav.Get():fineB.uav.Get()};
             pass(census.Get(),lw,lh,p,srvs,uavs);
         }
-        Params p{w,h,gw,gh,0,0,0,0};
+        Params p{w,h,gw,gh,0,0,0,(std::min)(tier,2u)};
         {
             ID3D11ShaderResourceView* srvs[10]={previous->srv.Get(),current->srv.Get(),nullptr,nullptr,fineA.srv.Get(),fineB.srv.Get()};
             ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,global_hint.uav.Get()};
@@ -285,7 +285,7 @@ struct Engine{
             pass(match.Get(),gw,gh,p,srvs,uavs);
         }
         flow_timer.end(ctx.Get(),q);
-        q=warp_timer.begin(dev.Get(),ctx.Get());
+        q=warp_timer.begin(dev.Get(),ctx.Get(),tier);
         {
             ID3D11ShaderResourceView* srvs[10]={nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,raw.srv.Get(),raw_conf.srv.Get()};
             ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,filtered.uav.Get(),nullptr,filtered_conf.uav.Get()};
@@ -376,6 +376,14 @@ API void* lf_engine_create(void* frame,uintptr_t hwnd,uint32_t pid,UINT enable_f
     }catch(...){msg(info,cap,"Native initialization exception");return nullptr;}
 }
 API int lf_engine_submit(void* e,void* frame){if(!e||!frame)return -2;return static_cast<Engine*>(e)->submit(*static_cast<lf::LocalRef*>(frame));}
+API int lf_engine_submit_tier(void* e,void* frame,UINT tier){if(!e||!frame)return -2;return static_cast<Engine*>(e)->submit(*static_cast<lf::LocalRef*>(frame),tier);}
+API int lf_engine_compatible(void* e,void* frame){
+    if(!e||!frame)return 0;
+    auto* p=static_cast<Engine*>(e);const auto& f=*static_cast<lf::LocalRef*>(frame);
+    if(!f||f->width!=p->w||f->height!=p->h)return 0;
+    ComPtr<ID3D11Device> source;f->texture->GetDevice(&source);
+    return source.Get()==p->dev.Get()?1:0;
+}
 API int lf_engine_poll(void* e){return e?static_cast<Engine*>(e)->poll():-2;}
 API int lf_engine_draw_mid(void* e,uint64_t token,double* gpu_ms){return e&&gpu_ms?static_cast<Engine*>(e)->draw_mid(token,gpu_ms):-2;}
 API int lf_engine_draw_real(void* e,void* frame,uint64_t token,double* gpu_ms){return e&&frame&&gpu_ms?static_cast<Engine*>(e)->draw_real(*static_cast<lf::LocalRef*>(frame),token,gpu_ms):-2;}
@@ -388,5 +396,13 @@ API void lf_engine_advance(void* e){if(e)static_cast<Engine*>(e)->advance();}
 API void lf_engine_reset(void* e){if(e)static_cast<Engine*>(e)->reset();}
 API void lf_engine_metrics(void* e,double* flow,double* warp){
     if(e&&flow&&warp){auto* p=static_cast<Engine*>(e);Guard guard(p->multi.Get());*flow=p->flow_timer.poll(p->ctx.Get());*warp=p->warp_timer.poll(p->ctx.Get());}
+}
+API void lf_engine_metrics_fresh(void* e,double* flow,double* warp,uint64_t* flow_id,uint64_t* warp_id,UINT* sample_tier){
+    if(e&&flow&&warp&&flow_id&&warp_id&&sample_tier){
+        auto* p=static_cast<Engine*>(e);Guard guard(p->multi.Get());
+        *flow=p->flow_timer.poll(p->ctx.Get());*warp=p->warp_timer.poll(p->ctx.Get());
+        *flow_id=p->flow_timer.sample_sequence();*warp_id=p->warp_timer.sample_sequence();
+        *sample_tier=p->flow_timer.sample_tag()==p->warp_timer.sample_tag()?p->flow_timer.sample_tag():~0u;
+    }
 }
 API void lf_engine_destroy(void* e){delete static_cast<Engine*>(e);}

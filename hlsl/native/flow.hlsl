@@ -20,7 +20,7 @@ RWTexture2D<float4> GlobalOut : register(u6);
 SamplerState LinearClamp : register(s0);
 cbuffer Params : register(b0) {
     uint4 dims; // output w,h; motion grid w,h
-    uint4 level; // census w,h, divisor, reserved
+    uint4 level; // Census: w,h,divisor,cache; other passes: w=quality tier
 };
 float luminance(int2 p,bool first) {
     p=clamp(p,int2(0,0),int2(level.xy)-1);
@@ -109,14 +109,18 @@ float rgb_error(float3 a,float3 b) {
 float global_cost_px(int2 d) {
     int2 sz=int2(dims.xy);
     float sum=0;uint count=0;
-    [loop] for(uint k=0;k<36;++k) {
+    // Performance tier retains the full displacement range but samples
+    // half the cached points. Quality/Balanced retain all 36.
+    uint step=level.w>=2u?2u:1u;
+    uint expected=36u/step;
+    [loop] for(uint k=0;k<36;k+=step) {
         int2 q=GlobalPoints[k]+d;
         if(any(q<0)||any(q>=sz)) continue;
         sum+=rgb_error(GlobalColors[k],B.Load(int3(q,0)).rgb);
         ++count;
     }
-    if(count<18) return 1e6;
-    return sum/float(count)+0.001*float(36-count)+0.00015*float(abs(d.x)+abs(d.y));
+    if(count<expected/2u) return 1e6;
+    return sum/float(count)+0.001*float(expected-count)+0.00015*float(abs(d.x)+abs(d.y));
 }
 int2 coarse_delta(uint k) {return (int2(int(k%33),int(k/33))-16)*4;}
 int2 pixel_delta(uint k) {return int2(int(k%129),int(k/129))-64;}
@@ -235,7 +239,9 @@ bool stationary_hint(float4 hint) {
 // Only an exact/near-exact cross AND a separate diagonal check may set
 // the verified flag. Failure is a normal fall-through to Census.
 float4 independent_match(int2 center,bool forward) {
-    if(any(center<13)||any(center>=int2(dims.xy)-13))return 0.0;
+    int radius=level.w==0u?8:level.w==1u?6:4;
+    int margin=radius+5;
+    if(any(center<margin)||any(center>=int2(dims.xy)-margin))return 0.0;
     LocalRGBPatch source=local_rgb_patch(center,forward);
     float still=cached_rgb_cost(source,center,!forward);
     if(still<=0.006) {
@@ -247,7 +253,7 @@ float4 independent_match(int2 center,bool forward) {
     float best=still;int2 delta=int2(0,0);
     // Expanding square rings cover +/-8 pixels in steps of two, at most
     // 80 candidates. Stop at a verified near-exact candidate.
-    [loop] for(int ring=2;ring<=8;ring+=2) {
+    [loop] for(int ring=2;ring<=radius;ring+=2) {
         [loop] for(int y=-ring;y<=ring;y+=2) [loop] for(int x=-ring;x<=ring;x+=2) {
             if(max(abs(x),abs(y))!=ring)continue;
             int2 d=int2(x,y);
@@ -262,7 +268,7 @@ float4 independent_match(int2 center,bool forward) {
         [unroll] for(int y=-1;y<=1;++y) [unroll] for(int x=-1;x<=1;++x) {
             if(x==0&&y==0)continue;
             int2 d=origin+int2(x,y);
-            if(any(abs(d)>8))continue;
+            if(any(abs(d)>radius))continue;
             float v=cached_rgb_cost(source,center+d,!forward);
             if(v<best){best=v;delta=d;}
         }
@@ -305,7 +311,8 @@ float4 match_tile(int2 center,bool forward) {
             }
         }
     }
-    [loop] for(int y=-2;y<=2;++y) [loop] for(int x=-2;x<=2;++x) {
+    int search=level.w>=2u?1:2;
+    [loop] for(int y=-search;y<=search;++y) [loop] for(int x=-search;x<=search;++x) {
         if(x==0&&y==0) continue; // already evaluated
         int2 d=int2(x,y)*2;
         float s=cost(coarse,q,d,false,forward);
@@ -349,7 +356,7 @@ float4 match_tile(int2 center,bool forward) {
     float2 refined=float2(best);
     // Quadratic interpolation of the fine-cost minimum (up to +/-2 full pixels).
     // Preserve exact matches and zero-motion UI; reject poorly constrained minima.
-    if(any(best!=0)&&trust>=0.55&&score>1.0) {
+    if(level.w<2u&&any(best!=0)&&trust>=0.55&&score>1.0) {
         float l=cost(fine,fq,best+int2(-1,0),true,forward);
         float r=cost(fine,fq,best+int2(1,0),true,forward);
         float u=cost(fine,fq,best+int2(0,-1),true,forward);

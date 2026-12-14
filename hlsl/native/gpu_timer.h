@@ -6,12 +6,14 @@ namespace lf {
 // Fixed-size timestamp ring. Never wait for GPU results or flush to read them.
 class GpuTimer {
     using Query=Microsoft::WRL::ComPtr<ID3D11Query>;
-    struct Slot { Query disjoint,start,end; bool pending=false; unsigned long long sequence=0; };
+    struct Slot { Query disjoint,start,end; bool pending=false; unsigned long long sequence=0; unsigned tag=0; };
     std::array<Slot,4> slots;
     bool initialized=false,disabled=false;
     unsigned long long seq=0,last_seq=0;
-    double last=-1;
+    double last=-1; unsigned last_tag=0;
 public:
+    unsigned long long sample_sequence() const {return last_seq;}
+    unsigned sample_tag() const {return last_tag;}
     double poll(ID3D11DeviceContext* ctx) {
         for(auto& s:slots) if(s.pending) {
             D3D11_QUERY_DATA_TIMESTAMP_DISJOINT d{};
@@ -23,11 +25,11 @@ public:
             if(FAILED(rd)||FAILED(ra)||FAILED(rb)){s.pending=false;continue;}
             if(rd!=S_OK||ra!=S_OK||rb!=S_OK) continue;
             s.pending=false;
-            if(s.sequence>last_seq){last_seq=s.sequence;last=(!d.Disjoint&&d.Frequency&&b>=a)?1000.0*double(b-a)/double(d.Frequency):-1;}
+            if(s.sequence>last_seq){last_seq=s.sequence;last_tag=s.tag;last=(!d.Disjoint&&d.Frequency&&b>=a)?1000.0*double(b-a)/double(d.Frequency):-1;}
         }
         return last;
     }
-    int begin(ID3D11Device* dev,ID3D11DeviceContext* ctx) {
+    int begin(ID3D11Device* dev,ID3D11DeviceContext* ctx,unsigned tag=0) {
         if(disabled) return -1;
         if(!initialized){
             for(auto& s:slots){
@@ -40,7 +42,7 @@ public:
         }
         poll(ctx);
         for(int i=0;i<int(slots.size());++i)if(!slots[i].pending){
-            auto& s=slots[i];s.sequence=++seq;
+            auto& s=slots[i];s.sequence=++seq;s.tag=tag;
             ctx->Begin(s.disjoint.Get());ctx->End(s.start.Get());return i;
         }
         return -1;

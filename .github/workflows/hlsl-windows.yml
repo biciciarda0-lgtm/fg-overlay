@@ -29,7 +29,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Shader compilation failed' }
       - name: Compare shaders on software D3D11 (WARP)
         run: |
-          & ./native-build/Release/shader_test.exe native/tests/flow_v014_reference.hlsl native/tests/flow_v015_reference.hlsl native/tests/flow_v016_reference.hlsl
+          & ./native-build/Release/shader_test.exe native/tests/flow_v014_reference.hlsl native/tests/flow_v015_reference.hlsl native/tests/flow_v016_reference.hlsl native/tests/flow_v017_reference.hlsl
           if ($LASTEXITCODE -ne 0) { throw 'Shader regression failed' }
       - run: rustup update stable
       - uses: Swatinem/rust-cache@v2
@@ -44,6 +44,6 @@ jobs:
           Get-ChildItem dist | Select-Object Name,Length
       - uses: actions/upload-artifact@v4
         with:
-          name: larpfg-hlsl-v0.1.7-alpha-windows
+          name: larpfg-hlsl-v0.1.8-alpha-windows
           path: hlsl/dist/
           if-no-files-found: error

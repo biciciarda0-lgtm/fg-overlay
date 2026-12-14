@@ -1,4 +1,4 @@
-# LarpFG HLSL 0.1.7 alpha
+# LarpFG HLSL 0.1.8 alpha
 
 Independent experimental Windows X2 frame interpolation. Reborn/RIFE and main are unchanged. No AI model downloads, Vulkan, ncnn, CUDA or TensorRT dependencies. Windows 10/11, WGC and DX11 feature level 11 hardware required. Extract the whole ZIP and run larpfg-hlsl.exe next to the DLL.
 
@@ -12,6 +12,16 @@ Use a borderless game cap of 60 FPS (or 72 FPS on a 144-Hz display if the game c
 4. X2 FG: full interpolation. Ctrl+Shift+F11 stops this mode.
 
 Send larpfg-hlsl.log plus game FPS/visible smoothness in those modes. Present counters only count successful DXGI calls, not confirmed scanout refresh or game-render FPS. Timing is sampled; -1 denotes unavailable. No guarantee of increased FPS until physical GPU testing.
+
+## 0.1.8 adaptive compute budget and real-frame priority
+
+The default Auto profile starts at Balanced. Quality preserves the v0.1.7 shader algorithms. Balanced caps the independent RGB search at +/-6 pixels (48 even candidates plus at most eight odd refinements); Performance caps it at +/-4 pixels (24 even plus eight odd), samples 18 rather than 36 global RGB points, narrows the initial coarse Census search and skips the quadratic local refinement. All three preserve the same full-resolution warp, scene-cut/HUD checks and GPU-only frame path. They are bounded work profiles, not speed guarantees. Select Quality/Balanced/Performance manually to keep a fixed tier.
+
+Auto uses fresh, tier-tagged asynchronous GPU timestamps (flow plus warp sampled durations) and the last diagnostic window's missed midpoint ratio to lower the tier under pressure; three good windows are required to raise it. The available compute deadline is the estimated half-source period minus a guard. A frame already too late is never submitted for midpoint compute; Auto also skips an estimated-over-budget submission and permits a bounded periodic probe instead of permanently disabling FG. No fresh samples for two windows clears the estimate. Skipped/seed-only/busy real frames are due immediately, not forced to wait an extra half period; if a pending midpoint expires, the real frame gets the earliest remaining slot. A successfully presented midpoint retains the intended paired real deadline. This does not prove actual display refresh or physical latency.
+
+A capture device/size mismatch triggers a fresh native engine rather than submitting an incompatible pair; this is a compatibility recovery path, not claimed physical multi-GPU verification. The UI/log reports chosen profile, active tier, fresh timing, compute budget, estimated bypasses, deadline misses, tier switches and engine rebuilds. Asynchronous diagnostics and bounded mailbox remain. No new AI models, CPU readback or runtime dependencies.
+
+The WARP harness retains frozen v0.1.4–0.1.7 references, verifies Quality's output matches v0.1.7, exercises all three tiers on 12 cases and checks per-tier static, camera, HUD, scene-cut and independent-motion results. Rust tests cover automatic downgrade, slow upgrade, fixed manual profiles, deadline admission, periodic probes, stale estimates and immediate unpaired real frames.
 
 ## 0.1.7 independently moving objects
 

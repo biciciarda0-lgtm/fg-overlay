@@ -101,7 +101,7 @@ struct Harness{
         for(UINT y=0;y<t.h;++y)std::memcpy(out.data()+size_t(y)*t.w*t.bpp,static_cast<const uint8_t*>(m.pData)+size_t(y)*m.RowPitch,size_t(t.w)*t.bpp);
         ctx->Unmap(stage.Get(),0);return out;
     }
-    Result run(const Shaders& sh,UINT w,UINT h,const Bytes& a,const Bytes& b){
+    Result run(const Shaders& sh,UINT w,UINT h,const Bytes& a,const Bytes& b,UINT tier=0){
         const auto rgba=DXGI_FORMAT_R8G8B8A8_UNORM,desc=DXGI_FORMAT_R32_UINT,mv=DXGI_FORMAT_R32G32B32A32_FLOAT;
         const UINT gw=(w+15)/16,gh=(h+15)/16,cw=(w+7)/8,ch=(h+7)/8,fw=(w+3)/4,fh=(h+3)/4;
         auto A=make(w,h,rgba,4,false,&a),B=make(w,h,rgba,4,false,&b);
@@ -121,7 +121,7 @@ struct Harness{
             // Exercise the normal cached-previous path too (slot u0 is null).
             p.cached=1;uavs[0]=nullptr;pass(sh[0].Get(),lw,lh,p,srvs,uavs);
         }
-        Params p{w,h,gw,gh,0,0,0,0};
+        Params p{w,h,gw,gh,0,0,0,tier};
         if(has_global){
             ID3D11ShaderResourceView* srvs[10]={A.srv.Get(),B.srv.Get(),nullptr,nullptr,fa.srv.Get(),fb.srv.Get()};
             ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,global.uav.Get()};
@@ -237,9 +237,9 @@ int wmain(int argc,wchar_t** argv){
     ticket.invalidate();
     if(!ticket.needs_copy(1))return 1; // terminal Present, focus loss, or reset
     std::puts("Present ticket regression passed (pure state, not native DXGI timing).");
-    if(argc!=4){std::fprintf(stderr,"usage: shader_test <v014.hlsl> <v015.hlsl> <v016.hlsl>\n");return 2;}
+    if(argc!=5){std::fprintf(stderr,"usage: shader_test <v014.hlsl> <v015.hlsl> <v016.hlsl> <v017.hlsl>\n");return 2;}
     try{
-        Harness h;auto ref=h.reference(argv[1],false),prior=h.reference(argv[2],true),latest=h.reference(argv[3],true),opt=h.optimized();
+        Harness h;auto ref=h.reference(argv[1],false),prior=h.reference(argv[2],true),latest=h.reference(argv[3],true),v017=h.reference(argv[4],true),opt=h.optimized();
         struct Case{const char* name;UINT w,h;int dx,dy;int kind;};
         Case cases[]={{"static-odd",97,71,0,0,0},{"translation",128,96,16,8,0},
                       {"negative-odd",131,91,-12,4,0},{"fast-camera",192,144,40,8,0},{"subpixel-refine",160,112,14,6,0},{"subpixel-negative",168,120,18,-10,0},{"scene-cut",103,79,0,0,1},
@@ -278,13 +278,19 @@ int wmain(int argc,wchar_t** argv){
                 stamp(b,c.w,sprite,side,ox+c.dx,oy+c.dy);
                 stamp(ground,c.w,sprite,side,ox+c.dx/2,oy+c.dy/2);
             }
-            auto r=h.run(ref,c.w,c.h,a,b),p=h.run(prior,c.w,c.h,a,b),l=h.run(latest,c.w,c.h,a,b),o=h.run(opt,c.w,c.h,a,b);
+            auto r=h.run(ref,c.w,c.h,a,b),p=h.run(prior,c.w,c.h,a,b),l=h.run(latest,c.w,c.h,a,b),q=h.run(v017,c.w,c.h,a,b),o=h.run(opt,c.w,c.h,a,b);
+            auto balanced=h.run(opt,c.w,c.h,a,b,1),fast=h.run(opt,c.w,c.h,a,b,2);
             const bool desc=r.descriptors==o.descriptors&&p.descriptors==o.descriptors&&l.descriptors==o.descriptors,raw=same_motion(r.raw,o.raw);
             const bool med=same_motion(r.median,o.median);
             const int delta=max_delta(r.output,o.output);
-            bool ok=desc&&valid_confidence(o.confidence)&&o.scene<=1&&std::isfinite(o.hint[0])&&std::isfinite(o.hint[1])&&o.hint[2]>=0&&o.hint[2]<=1;
+            bool ok=desc&&q.descriptors==o.descriptors&&balanced.descriptors==o.descriptors&&fast.descriptors==o.descriptors
+                &&max_delta(q.output,o.output)<=1&&q.scene==o.scene
+                &&valid_confidence(balanced.confidence)&&valid_confidence(fast.confidence)&&balanced.scene<=1&&fast.scene<=1
+                &&valid_confidence(o.confidence)&&o.scene<=1&&std::isfinite(o.hint[0])&&std::isfinite(o.hint[1])&&o.hint[2]>=0&&o.hint[2]<=1;
             // Descriptors remain invariant; the new camera predictor deliberately changes raw motion.
-            if(c.kind==0&&!c.dx&&!c.dy){ok=ok&&o.scene==0&&raw&&med&&max_delta(a,o.output)==0;}
+            if(c.kind==0&&!c.dx&&!c.dy){
+                ok=ok&&o.scene==0&&raw&&med&&max_delta(a,o.output)==0&&max_delta(a,balanced.output)==0&&max_delta(a,fast.output)==0;
+            }
             if(c.kind==0&&(c.dx||c.dy)){
                 auto expected=shifted(a,c.w,c.h,c.dx/2,c.dy/2);
                 UINT margin=(std::abs(c.dx)>24)?48:24;
@@ -292,6 +298,13 @@ int wmain(int argc,wchar_t** argv){
                 double real_err=mae(b,expected,c.w,c.h,margin),prior_err=mae(p.output,expected,c.w,c.h,margin);
                 std::printf("%s: midpoint MAE v014=%.3f v015=%.3f new=%.3f real-only=%.3f hint=(%.1f,%.1f) confidence=%.3f fractional=%d\n",c.name,old_err,prior_err,new_err,real_err,o.hint[0]*4,o.hint[1]*4,o.hint[2],int(fractional_motion(o.raw)));
                 double latest_err=mae(l.output,expected,c.w,c.h,margin);
+                double balanced_err=mae(balanced.output,expected,c.w,c.h,margin),fast_err=mae(fast.output,expected,c.w,c.h,margin);
+                std::printf("%s: tier MAE quality=%.3f balanced=%.3f performance=%.3f, performance hint=(%.1f,%.1f)\n",c.name,new_err,balanced_err,fast_err,fast.hint[0]*4,fast.hint[1]*4);
+                ok=ok&&balanced.scene==0&&balanced_err<=new_err+0.5;
+                // Performance keeps coherent full-grid translations, but
+                // sparse sampling can trade precision on fractional cells.
+                if(c.dx%4==0&&c.dy%4==0)ok=ok&&fast.scene==0&&fast_err<=real_err*0.20;
+                else ok=ok&&fast_err<=real_err+1.0;
                 ok=ok&&o.scene==0&&new_err<=old_err+1.0&&new_err<=prior_err+1.0&&new_err<=latest_err+0.5&&new_err<real_err;
                 if(c.dx%4==0&&c.dy%4==0){
                     ok=ok&&std::abs(o.hint[0]*4-c.dx)<=4.0&&std::abs(o.hint[1]*4-c.dy)<=4.0&&o.hint[2]>=0.3f;
@@ -306,32 +319,37 @@ int wmain(int argc,wchar_t** argv){
             if(c.kind==1){
                 double old_err=mae(r.output,b,c.w,c.h),new_err=mae(o.output,b,c.w,c.h);
                 std::printf("%s: cut error old=%.3f new=%.3f\n",c.name,old_err,new_err);
-                ok=ok&&new_err<=old_err+0.5&&o.scene==1&&max_delta(b,o.output)==0;
+                ok=ok&&new_err<=old_err+0.5&&o.scene==1&&max_delta(b,o.output)==0
+                    &&balanced.scene==1&&fast.scene==1&&max_delta(b,balanced.output)==0&&max_delta(b,fast.output)==0;
             }
             if(c.kind==2){
                 // A medium flat luminance jump used to blend; conservative
                 // whole-scene fallback must give exactly the current real frame.
-                ok=ok&&o.scene==1&&max_delta(b,o.output)==0;
+                ok=ok&&o.scene==1&&max_delta(b,o.output)==0
+                    &&balanced.scene==1&&fast.scene==1&&max_delta(b,balanced.output)==0&&max_delta(b,fast.output)==0;
             }
             if(c.kind==3){
                 // Local changes must not trip the global gate or alter distant pixels.
                 ok=ok&&o.scene==0;
                 for(UINT y=0;y<16;++y)for(UINT x=0;x<16;++x){
                     size_t i=(size_t(y)*c.w+x)*4;
-                    for(int k=0;k<4;++k)ok=ok&&o.output[i+k]==a[i+k];
+                    for(int k=0;k<4;++k)ok=ok&&o.output[i+k]==a[i+k]&&balanced.output[i+k]==a[i+k]&&fast.output[i+k]==a[i+k];
                 }
             }
             if(c.kind==4){
-                size_t old_good=0,new_good=0;
+                size_t old_good=0,new_good=0,balanced_good=0,fast_good=0;
                 for(size_t i:hud){
                     old_good+=std::memcmp(p.output.data()+i,b.data()+i,4)==0;
                     new_good+=std::memcmp(o.output.data()+i,b.data()+i,4)==0;
+                    balanced_good+=std::memcmp(balanced.output.data()+i,b.data()+i,4)==0;
+                    fast_good+=std::memcmp(fast.output.data()+i,b.data()+i,4)==0;
                 }
                 auto expected=shifted(pattern(c.w,c.h),c.w,c.h,c.dx/2,c.dy/2);
                 for(size_t i:hud)for(int ch=0;ch<3;++ch)expected[i+ch]=255;
                 double prior_err=mae(p.output,expected,c.w,c.h,24),new_err=mae(o.output,expected,c.w,c.h,24);
                 std::printf("%s: preserved HUD %zu/%zu -> %zu/%zu, whole interior MAE %.3f -> %.3f\n",c.name,old_good,hud.size(),new_good,hud.size(),prior_err,new_err);
-                ok=ok&&o.scene==0&&new_good==hud.size()&&new_good>=old_good&&new_err<=prior_err+2.0;
+                std::printf("%s: tier HUD quality=%zu balanced=%zu performance=%zu / %zu\n",c.name,new_good,balanced_good,fast_good,hud.size());
+                ok=ok&&o.scene==0&&new_good==hud.size()&&new_good>=old_good&&new_err<=prior_err+2.0&&balanced_good==hud.size()&&fast_good==hud.size();
             }
             if(c.kind==5||c.kind==6){
                 const int mx=ox+c.dx/2,my=oy+c.dy/2;
@@ -354,14 +372,24 @@ int wmain(int argc,wchar_t** argv){
                 std::printf("%s: core MAE v016=%.3f new=%.3f, boundary-inclusive MAE %.3f -> %.3f, verified object tiles=%zu hint=(%.1f,%.1f) score=%.3f\n",
                     c.name,old_core,new_core,old_region,new_region,verified,o.hint[0]*4,o.hint[1]*4,o.hint[3]);
                 ok=ok&&o.scene==0&&verified>=1&&new_core<=old_core*0.80&&new_region<=old_region+0.5;
+                double bal_core=region_mae(balanced.output,ground,c.w,mx+10,my+10,mx+side-10,my+side-10);
+                double fast_core=region_mae(fast.output,ground,c.w,mx+10,my+10,mx+side-10,my+side-10);
+                double bal_roi=region_mae(balanced.output,ground,c.w,x0,y0,x1,y1);
+                double fast_roi=region_mae(fast.output,ground,c.w,x0,y0,x1,y1);
+                std::printf("%s: tier core MAE quality=%.3f balanced=%.3f performance=%.3f; ROI %.3f / %.3f / %.3f\n",c.name,new_core,bal_core,fast_core,new_region,bal_roi,fast_roi);
+                ok=ok&&balanced.scene==0&&bal_core<=old_core*0.80&&bal_roi<=old_region+0.5;
+                // Fast deliberately limits the independent RGB radius. Ensure
+                // the fallback remains comparable to the pre-object engine.
+                ok=ok&&fast.scene==0&&fast_core<=old_core+5.0&&fast_roi<=old_region+5.0;
                 // Pixels well outside the object's swept region are unchanged.
-                ok=ok&&region_mae(o.output,ground,c.w,0,0,32,32)==0.0;
+                ok=ok&&region_mae(o.output,ground,c.w,0,0,32,32)==0.0
+                    &&region_mae(balanced.output,ground,c.w,0,0,32,32)==0.0&&region_mae(fast.output,ground,c.w,0,0,32,32)==0.0;
             }
             std::printf("%s: descriptor=%d raw=%d median_same=%d max_rgba_delta=%d gate=%u ok=%d\n",
                         c.name,int(desc),int(raw),int(med),delta,o.scene,int(ok));
             if(!ok)return 1;
         }
-        std::puts("WARP shader quality regression cases passed; no physical GPU performance test.");
+        std::puts("WARP shader quality regression cases passed (all three profiles); no physical GPU performance test.");
         return 0;
     }catch(const std::exception& e){std::fprintf(stderr,"%s\n",e.what());return 1;}
 }
