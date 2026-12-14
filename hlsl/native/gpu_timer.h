@@ -53,3 +53,52 @@ public:
     }
 };
 }
+
+namespace lf {
+// One outstanding sample. Eight boundaries share one frequency and pair ID.
+// Never overwrite an unread batch or wait for the driver to return it.
+class PairTimer {
+    using Query=Microsoft::WRL::ComPtr<ID3D11Query>;
+    Query disjoint;
+    std::array<Query,8> ticks;
+    bool disabled=false,pending=false,recording=false;
+    UINT64 id=0;
+    UINT tier=0;
+public:
+    UINT64 completed=0;
+    UINT profile=~0u;
+    double ms[7]={-1,-1,-1,-1,-1,-1,-1};
+    void begin(ID3D11Device* dev,ID3D11DeviceContext* ctx,UINT64 pair,UINT mode){
+        if(disabled||pending||(mode==tier&&(pair-1)%4!=0))return;
+        if(!disjoint){
+            D3D11_QUERY_DESC d{D3D11_QUERY_TIMESTAMP_DISJOINT,0};
+            if(FAILED(dev->CreateQuery(&d,&disjoint))){disabled=true;return;}
+            d.Query=D3D11_QUERY_TIMESTAMP;
+            for(auto& t:ticks)if(FAILED(dev->CreateQuery(&d,&t))){disabled=true;return;}
+        }
+        tier=mode;id=pair;recording=true;
+        ctx->Begin(disjoint.Get());mark(ctx,0);
+    }
+    void mark(ID3D11DeviceContext* ctx,UINT i){
+        if(!recording)return;
+        ctx->End(ticks[i].Get());
+        if(i==7){ctx->End(disjoint.Get());pending=true;recording=false;}
+    }
+    void poll(ID3D11DeviceContext* ctx){
+        if(!pending)return;
+        constexpr UINT flags=D3D11_ASYNC_GETDATA_DONOTFLUSH;
+        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT d{};
+        HRESULT hr=ctx->GetData(disjoint.Get(),&d,sizeof(d),flags);
+        if(hr==S_FALSE)return;
+        UINT64 t[8]{};
+        bool valid=hr==S_OK&&!d.Disjoint&&d.Frequency;
+        for(UINT i=0;valid&&i<8;++i){
+            hr=ctx->GetData(ticks[i].Get(),&t[i],sizeof(t[i]),flags);
+            if(hr==S_FALSE)return;
+            valid=hr==S_OK&&(!i||t[i]>=t[i-1]);
+        }
+        for(UINT i=0;i<7;++i)ms[i]=valid?1000.0*double(t[i+1]-t[i])/d.Frequency:-1;
+        profile=tier;completed=id;pending=false;
+    }
+};
+}

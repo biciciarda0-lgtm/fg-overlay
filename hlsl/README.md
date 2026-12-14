@@ -1,8 +1,16 @@
-# LarpFG HLSL 0.2.1 alpha
+# LarpFG HLSL 0.2.2 Alpha — GPU Optimization Update
 
 Independent experimental Windows X2 frame interpolation. Reborn/RIFE and main are unchanged. No AI model downloads, Vulkan, ncnn, CUDA or TensorRT dependencies. Windows 10/11, WGC and DX11 feature level 11 hardware required. Extract the whole ZIP and run larpfg-hlsl.exe next to the DLL.
 
 Install the [Microsoft Visual C++ v14 Redistributable for x64](https://aka.ms/vs/17/release/vc_redist.x64.exe) for the native DLL. Keep the matching EXE and DLL together.
+
+## 0.2.2 Alpha
+
+- The independent forward/backward RGB search and Detail reject candidates when the center residual alone exceeds five times the best mean plus rounding slack. Repeated winning Detail vectors cannot win a strict tie. Warp can reject the two-tap context test after one tap. Search radii, validation thresholds and tier features are unchanged. Branch divergence and driver optimization can change the cost. Hardware FPS impact remains unmeasured.
+- The WARP suite compares 15 synthetic scenes across three tiers with the frozen v0.2.1 shader from 4472d25. It checks motion, confidence, scene decisions and output (at most one channel step). Rotation, zoom and fast sprite occlusion test parity, not absolute quality. Existing ground-truth and temporal tests remain.
+- The once-per-second log and UI show the latest sampled compute pair. Census, Global (predict + resolve), Match, Median + Scene, Detail, HUD and Warp share eight timestamp boundaries in one disjoint query. Tier codes 0/1/2 mean Quality/Balanced/Performance. A skipped stage was disabled by tier. Unavailable indicates no valid batch. Pair 0 means no completed batch. IDs restart on engine rebuild. The budget includes all intervals from first to last marker, excluding capture and presentation. Sampling targets every fourth submitted pair and tier changes, with one outstanding batch and non-flushing polls. GPU timings exclude queue delay before the first marker.
+- Admission tracks spikes immediately and decays the peak by 25% per cheaper sample between diagnostic updates. Existing guards and bounded probes remain. Frame::timestamp() in windows-capture 2.0.1 exposes SystemRelativeTime. Only deltas inform cadence. Repeated, reversed or widely separated timestamps reseed history. Missing samples fall back to host intervals. Host gaps independently invalidate pairs and host deadlines still apply.
+- The executable requires the matching 0.2.2 DLL. The live path reads timestamp metadata only, never pixels. Real GPU frame loss, scanout timing and game compatibility require hardware testing.
 
 ## 0.2.1 Alpha
 
@@ -108,7 +116,7 @@ No measured RTX/AMD/Intel speedup or gameplay quality improvement is claimed unt
 
 ## GPU pipeline
 
-WGC texture -> bounded owned D3D11 textures (one GPU capture copy) -> same adapter and immediate context -> cached 1/8 and 1/4 Census descriptors -> coarse-to-fine bidirectional matching -> median -> consistency-gated full-resolution backward warp -> GPU copy to waitable DirectComposition swapchain. No live frame staging, Map, CPU pixel readback or CPU image arrays. GPU copies and metadata updates remain. This is not independent hardware async compute; capture and compute/present share an ordered immediate context with multithread protection. Capture exclusion is best effort; source timestamps are host callback arrival times rather than source render/scanout timestamps. Native driver or compositor delays may remain. Windows chooses the capture adapter; the overlay logs it. No physical GPU validation in CI.
+WGC texture -> bounded owned D3D11 textures (one GPU capture copy) -> same adapter and immediate context -> cached 1/8 and 1/4 Census descriptors -> coarse-to-fine bidirectional matching -> median -> consistency-gated full-resolution backward warp -> GPU copy to waitable DirectComposition swapchain. No live frame staging, Map, CPU pixel readback or CPU image arrays. GPU copies and metadata updates remain. This is not independent hardware async compute; capture and compute/present share an ordered immediate context with multithread protection. Capture exclusion is best effort; host callback times govern deadlines and ages, WGC timestamps inform cadence. Native driver or compositor delays may remain. Windows chooses the capture adapter; the overlay logs it. No physical GPU validation in CI.
 
 ## Build
 

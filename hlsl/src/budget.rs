@@ -32,7 +32,9 @@ impl BudgetController {
     pub fn sample(&mut self,ids:[u64;2],tier:u32,ms:[f64;2])->bool {
         if ids[0]==0||ids[0]!=ids[1]||tier!=self.tier as u32||
             !ms.iter().all(|v|v.is_finite()&&*v>=0.0){return false;}
-        self.estimate=Some(ms[0]+ms[1]);true
+        // React immediately to spikes. One cheap sample cannot erase a peak.
+        let total=ms[0]+ms[1];
+        self.estimate=Some(total.max(self.estimate.unwrap_or(0.0)*0.75));true
     }
     pub fn tier(&self)->Tier {self.tier}
     pub fn reset_timing(&mut self){self.good_windows=0;self.estimate=None;self.stale=0;self.denied=0;}
@@ -126,6 +128,14 @@ mod tests {
             assert_eq!(c.admit(Duration::from_millis(5),HALF),Admission::EstimatedOverload);
             assert_eq!(c.admit(Duration::from_millis(6),HALF),Admission::Deadline);
         }
+    }
+    #[test] fn peak_recovers_over_multiple_pairs(){
+        let mut c=BudgetController::new(Profile::Balanced);
+        assert!(c.sample([1,1],1,[6.,2.]));
+        assert!(c.sample([5,5],1,[1.,1.]));
+        assert_eq!(c.admit(Duration::ZERO,HALF),Admission::EstimatedOverload);
+        assert!(c.sample([9,9],1,[1.,1.]));
+        assert_eq!(c.admit(Duration::ZERO,HALF),Admission::Allow);
     }
     #[test] fn no_probe_can_override_a_deadline(){
         let mut c=BudgetController::new(Profile::Auto);

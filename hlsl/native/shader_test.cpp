@@ -17,6 +17,7 @@
 #include <utility>
 #include "compiled_shaders.h"
 #include "present_ticket.h"
+#include "gpu_timer.h"
 using Microsoft::WRL::ComPtr;
 using Bytes=std::vector<uint8_t>;
 void check(HRESULT hr,const char* where){
@@ -58,10 +59,10 @@ struct Harness{
         return {shader(shader_Census,sizeof(shader_Census)),shader(shader_GlobalPredict,sizeof(shader_GlobalPredict)),shader(shader_Match,sizeof(shader_Match)),
                 shader(shader_Median,sizeof(shader_Median)),shader(shader_SceneGate,sizeof(shader_SceneGate)),shader(shader_Warp,sizeof(shader_Warp)),shader(shader_GlobalResolve,sizeof(shader_GlobalResolve)),shader(shader_Detail,sizeof(shader_Detail)),shader(shader_HudAge,sizeof(shader_HudAge))};
     }
-    Shaders reference(const wchar_t* path,bool global,bool parallel=false){
+    Shaders reference(const wchar_t* path,bool global,bool parallel=false,bool temporal=false){
         Shaders shaders;
-        const char* entries[]={"Census","GlobalPredict","Match","Median","SceneGate","Warp","GlobalResolve"};
-        for(size_t i=0;i<(parallel?7u:6u);++i){
+        const char* entries[]={"Census","GlobalPredict","Match","Median","SceneGate","Warp","GlobalResolve","Detail","HudAge"};
+        for(size_t i=0;i<(temporal?9u:parallel?7u:6u);++i){
             if(i==1&&!global)continue;
             ComPtr<ID3DBlob> code,errors;
             HRESULT hr=D3DCompileFromFile(path,nullptr,nullptr,entries[i],"cs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,&errors);
@@ -296,9 +297,15 @@ int wmain(int argc,wchar_t** argv){
     ticket.invalidate();
     if(!ticket.needs_copy(1))return 1; // terminal Present, focus loss, or reset
     std::puts("Present ticket regression passed (pure state, not native DXGI timing).");
-    if(argc!=7){std::fprintf(stderr,"usage: shader_test <v014.hlsl> <v015.hlsl> <v016.hlsl> <v017.hlsl> <v0181.hlsl> <v019.hlsl>\n");return 2;}
+    if(argc!=8){std::fprintf(stderr,"usage: shader_test <v014.hlsl> <v015.hlsl> <v016.hlsl> <v017.hlsl> <v0181.hlsl> <v019.hlsl> <v021.hlsl>\n");return 2;}
     try{
-        Harness h;auto ref=h.reference(argv[1],false),prior=h.reference(argv[2],true),latest=h.reference(argv[3],true),v017=h.reference(argv[4],true),v0181=h.reference(argv[5],true),v019=h.reference(argv[6],true,true),opt=h.optimized();
+        Harness h;auto ref=h.reference(argv[1],false),prior=h.reference(argv[2],true),latest=h.reference(argv[3],true),v017=h.reference(argv[4],true),v0181=h.reference(argv[5],true),v019=h.reference(argv[6],true,true),v021=h.reference(argv[7],true,true,true),opt=h.optimized();
+        // Offline smoke test only. WARP may report disjoint timestamps.
+        lf::PairTimer timer;
+        timer.begin(h.dev.Get(),h.ctx.Get(),1,1);
+        for(UINT i=1;i<=7;++i)timer.mark(h.ctx.Get(),i);
+        timer.begin(h.dev.Get(),h.ctx.Get(),2,0); // must not replace pending batch
+        h.ctx->Flush();
         // GPU-only temporal detail path: deliberately unreliable current
         // flow (4px or zero) versus correct prior 8px. Revalidation must recover
         // the known midpoint; a scene cut must suppress all prior evidence.
@@ -315,6 +322,8 @@ int wmain(int argc,wchar_t** argv){
             auto old=h.warp_only(v019,w,hg,a,b,vectors,conf,0);
             auto improved=h.warp_only(opt,w,hg,a,b,vectors,conf,0,&prior,&priorConf,false,&detail);
             auto rejected=h.warp_only(opt,w,hg,a,b,vectors,conf,0,&prior,&priorConf,true,&cutDetail);
+            auto baseline=h.warp_only(v021,w,hg,a,b,vectors,conf,0,&prior,&priorConf,false);
+            if(max_delta(baseline,improved)>1)return 1;
             size_t matches=0;
             for(size_t i=0;i<detail.size();i+=16){float v[4];std::memcpy(v,detail.data()+i,16);matches+=v[2]>0.55f&&std::abs(v[0]-8.0f)<0.01f;}
             double before=mae(old,expected,w,hg,12),after=mae(improved,expected,w,hg,12);
@@ -364,6 +373,36 @@ int wmain(int argc,wchar_t** argv){
             if(before<=0.5||after>=before*0.95||bal>=before*0.95||max_delta(old,fast)>1)return 1;
         }
 
+        // Frozen full-pipeline comparison. Includes both motion directions.
+        auto parity=[&](const char* name,UINT w,UINT height,const Bytes& a,const Bytes& b,UINT tier,const Result& now){
+            auto old=h.run(v021,w,height,a,b,tier);
+            int diff=max_delta(old.output,now.output);
+            std::printf("v021 parity %s tier=%u max_delta=%d\n",name,tier,diff);
+            if(diff>1||old.scene!=now.scene||!same_motion(old.raw,now.raw)||
+               !same_motion(old.median,now.median)||!same_motion(old.confidence,now.confidence))
+                throw std::runtime_error("v021 regression");
+        };
+        for(int kind=0;kind<3;++kind){
+            const UINT w=161,height=113;
+            auto a=pattern(w,height),b=a;
+            if(kind==2){
+                auto sprite=pattern(20,20);
+                stamp(a,w,sprite,20,32,42);stamp(b,w,sprite,20,80,42);
+            }else{
+                double angle=kind==0?0.12:0,scale=kind==1?0.89:1;
+                for(int y=0;y<int(height);++y)for(int x=0;x<int(w);++x){
+                    int u=int(std::lround(80+scale*((x-80)*std::cos(angle)-(y-56)*std::sin(angle))));
+                    int v=int(std::lround(56+scale*((x-80)*std::sin(angle)+(y-56)*std::cos(angle))));
+                    u=std::clamp(u,0,160);v=std::clamp(v,0,112);
+                    std::memcpy(&b[(y*w+x)*4],&a[(v*w+u)*4],4);
+                }
+            }
+            for(UINT tier=0;tier<3;++tier)
+                parity(kind==0?"rotation":kind==1?"zoom":"fast-occlusion",w,height,a,b,tier,h.run(opt,w,height,a,b,tier));
+        }
+        timer.poll(h.ctx.Get());
+        if(timer.completed&&(timer.completed!=1||timer.profile!=1))return 1;
+        std::printf("WARP timestamp batch id=%llu (0 if unavailable)\n",timer.completed);
         struct Case{const char* name;UINT w,h;int dx,dy;int kind;};
         Case cases[]={{"static-odd",97,71,0,0,0},{"translation",128,96,16,8,0},
                       {"negative-odd",131,91,-12,4,0},{"fast-camera",192,144,40,8,0},{"subpixel-refine",160,112,14,6,0},{"subpixel-negative",168,120,18,-10,0},{"scene-cut",103,79,0,0,1},
@@ -404,6 +443,9 @@ int wmain(int argc,wchar_t** argv){
             }
             auto r=h.run(ref,c.w,c.h,a,b),p=h.run(prior,c.w,c.h,a,b),l=h.run(latest,c.w,c.h,a,b),q=h.run(v017,c.w,c.h,a,b),o=h.run(opt,c.w,c.h,a,b);
             auto balanced=h.run(opt,c.w,c.h,a,b,1),fast=h.run(opt,c.w,c.h,a,b,2);
+            parity(c.name,c.w,c.h,a,b,0,o);
+            parity(c.name,c.w,c.h,a,b,1,balanced);
+            parity(c.name,c.w,c.h,a,b,2,fast);
             auto oldQ=h.run(v0181,c.w,c.h,a,b,0),oldB=h.run(v0181,c.w,c.h,a,b,1),oldP=h.run(v0181,c.w,c.h,a,b,2);
             auto same_flow=[](const Result& old,const Result& now){
                 return old.scene==now.scene&&same_motion(old.raw,now.raw)&&same_motion(old.median,now.median)

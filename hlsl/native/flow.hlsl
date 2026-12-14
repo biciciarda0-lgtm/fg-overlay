@@ -226,8 +226,12 @@ LocalRGBPatch local_rgb_patch(int2 p,bool first) {
     a.d=full_rgb(p+int2(0,5),first);
     return a;
 }
-float cached_rgb_cost(LocalRGBPatch a,int2 p,bool first) {
-    return (rgb_error(a.c,full_rgb(p,first))+
+float cached_rgb_cost(LocalRGBPatch a,int2 p,bool first,float limit) {
+    // Nonnegative residuals. Leave slack for float reassociation and keep
+    // the full score for ties and every potential winner in both directions.
+    float centerError=rgb_error(a.c,full_rgb(p,first));
+    [branch] if(centerError>5.0*limit+0.00001)return limit;
+    return (centerError+
             rgb_error(a.l,full_rgb(p+int2(-5,0),first))+
             rgb_error(a.r,full_rgb(p+int2(5,0),first))+
             rgb_error(a.u,full_rgb(p+int2(0,-5),first))+
@@ -251,7 +255,7 @@ float4 independent_match(int2 center,bool forward) {
     int margin=radius+5;
     if(any(center<margin)||any(center>=int2(dims.xy)-margin))return 0.0;
     LocalRGBPatch source=local_rgb_patch(center,forward);
-    float still=cached_rgb_cost(source,center,!forward);
+    float still=cached_rgb_cost(source,center,!forward,1e6);
     if(still<=0.006) {
         if(diagonal_cost(center,int2(0,0),forward)<=0.012)return float4(0,0,1,1);
         return 0.0;
@@ -265,7 +269,7 @@ float4 independent_match(int2 center,bool forward) {
         [loop] for(int y=-ring;y<=ring;y+=2) [loop] for(int x=-ring;x<=ring;x+=2) {
             if(max(abs(x),abs(y))!=ring)continue;
             int2 d=int2(x,y);
-            float v=cached_rgb_cost(source,center+d,!forward);
+            float v=cached_rgb_cost(source,center+d,!forward,best);
             if(v<best){best=v;delta=d;}
         }
         if(best<=0.006&&diagonal_cost(center,delta,forward)<=0.012)break;
@@ -277,7 +281,7 @@ float4 independent_match(int2 center,bool forward) {
             if(x==0&&y==0)continue;
             int2 d=origin+int2(x,y);
             if(any(abs(d)>radius))continue;
-            float v=cached_rgb_cost(source,center+d,!forward);
+            float v=cached_rgb_cost(source,center+d,!forward,best);
             if(v<best){best=v;delta=d;}
         }
     }
@@ -335,7 +339,7 @@ float4 match_tile(int2 center,bool forward) {
     }
     origin=best*2; best=origin;
     score=cost(fine,fq,best,true,forward);
-    float zero=cost(fine,fq,int2(0,0),true,forward);
+    float zero=all(origin==0)?score:cost(fine,fq,int2(0,0),true,forward);
     if(zero<score){score=zero;best=int2(0,0);}
     [loop] for(int y=-1;y<=1;++y) [loop] for(int x=-1;x<=1;++x) {
         int2 d=origin+int2(x,y);
@@ -475,11 +479,12 @@ bool inside_image(float2 p) {
 // discontinuity or when the base flow is unreliable. Keep all 16x16 base
 // vectors unchanged; expensive work is shared by the pixels in each subtile.
 // Flags: 1=previous pair flow, 2=previous HUD, 4=detail enabled, 8=current HUD.
-float detail_cost(float2 p,float2 d) {
+float detail_cost(float2 p,float2 d,float limit) {
     float2 a=p-d*0.5,b=p+d*0.5;
     if(!inside_image(a-2.0)||!inside_image(a+2.0)||
        !inside_image(b-2.0)||!inside_image(b+2.0)) return 1e6;
     float v=rgb_error(color_at(a,true),color_at(b,false));
+    [branch] if(v>5.0*limit+0.00001)return limit;
     v+=rgb_error(color_at(a+float2(2,0),true),color_at(b+float2(2,0),false));
     v+=rgb_error(color_at(a+float2(-2,0),true),color_at(b+float2(-2,0),false));
     v+=rgb_error(color_at(a+float2(0,2),true),color_at(b+float2(0,2),false));
@@ -488,7 +493,9 @@ float detail_cost(float2 p,float2 d) {
 }
 void detail_try(float2 p,float2 d,float trust,inout float best,inout float2 bestMotion,inout float evidence) {
     if(trust<0.55||dot(d,d)<4.0)return;
-    float score=detail_cost(p,d);
+    // A repeated winning displacement cannot strictly improve its own score.
+    if(best==0.0||all(d==bestMotion))return;
+    float score=detail_cost(p,d,best);
     // Prefer current hypotheses over a tied historical one, and keep the
     // output strictly invalid until a moving match beats the zero-motion score.
     if(score<best){best=score;bestMotion=d;evidence=trust;}
@@ -515,7 +522,7 @@ void Detail(uint3 id:SV_DispatchThreadID) {
     // Skip coherent, confident camera/background tiles. Historical candidates
     // are only useful in the same difficult areas and must match CURRENT pixels.
     if(divergence<2.0&&min(conf.x,conf.y)>=0.65)return;
-    float still=detail_cost(p,0.0);
+    float still=detail_cost(p,0.0,1e6);
     if(still<0.035||still>=1e5)return;
     float best=min(0.060,still-0.025),evidence=0;float2 winner=0.0;
     [unroll] for(int k=0;k<4;++k) {
@@ -575,7 +582,9 @@ void try_boundary_motion(float2 p,float2 d,float trust,inout float best,inout fl
     float3 a=color_at(pa,true),b=color_at(pb,false);
     float center=rgb_error(a,b);
     if(center>0.018||center>=best) return;
-    float context=(rgb_error(color_at(pa+float2(1,-1),true),color_at(pb+float2(1,-1),false))+
+    float firstError=rgb_error(color_at(pa+float2(1,-1),true),color_at(pb+float2(1,-1),false));
+    [branch] if(firstError>0.07001)return; // mean context cannot pass 0.035
+    float context=(firstError+
                    rgb_error(color_at(pa+float2(-1,1),true),color_at(pb+float2(-1,1),false)))*0.5;
     if(context>0.035) return;
     float score=center+0.5*context+0.004*(1.0-trust);

@@ -1,4 +1,4 @@
-//! Host-clock pacing only: no pixels, no blocking on the GPU.
+//! Host deadlines and optional WGC interval samples: no pixels, no blocking on the GPU.
 use std::time::{Duration,Instant};
 
 pub struct SourceLimiter { next: Option<Instant>, period: Duration }
@@ -21,29 +21,29 @@ impl SourceLimiter {
         true
     }
 }
-pub struct SourceClock { last: Option<Instant>, estimate: Duration, nominal: Duration }
+pub struct SourceClock { ticks:Option<i64>,last: Option<Instant>, estimate: Duration, nominal: Duration }
 impl SourceClock {
-    pub fn new(nominal: Duration)->Self {Self{last:None,estimate:nominal,nominal}}
-    pub fn reset(&mut self){self.last=None;self.estimate=self.nominal;}
-    pub fn pair_allowed(&mut self,when:Instant,consecutive:bool,pending:bool)->bool {
+    pub fn new(nominal: Duration)->Self {Self{ticks:None,last:None,estimate:nominal,nominal}}
+    pub fn reset(&mut self){self.ticks=None;self.last=None;self.estimate=self.nominal;}
+    pub fn pair_allowed(&mut self,when:Instant,ticks:Option<i64>,consecutive:bool,pending:bool)->bool {
         if !consecutive{self.reset();}
-        self.observe(when)&&!pending
+        let host=self.last.map(|t|when.saturating_duration_since(t));
+        // WGC TimeSpan units are 100 ns. Never compare epochs with Instant.
+        let source=ticks.zip(self.ticks).map(|(n,p)|Duration::from_nanos(
+            (n.saturating_sub(p).max(0) as u64).saturating_mul(100)));
+        self.ticks=ticks;self.last=Some(when);
+        let limit=self.estimate.mul_f64(2.5).clamp(Duration::from_millis(45),Duration::from_millis(140));
+        let valid=|d:Duration|d>=Duration::from_millis(2)&&d<=limit;
+        let contiguous=host.is_some_and(valid)&&source.is_none_or(valid);
+        if contiguous{
+            let d=source.or(host).unwrap();
+            self.estimate=(self.estimate.mul_f64(0.8)+d.mul_f64(0.2))
+                .clamp(self.nominal.mul_f64(0.75),Duration::from_millis(100));
+        }else{self.estimate=self.nominal;}
+        contiguous&&!pending
     }
-    pub fn observe(&mut self, when: Instant) -> bool {
-        let contiguous=self.last.is_some_and(|last|{
-            let d=when.saturating_duration_since(last);
-            d>=Duration::from_millis(2)&&d<=self.estimate.mul_f64(2.5).clamp(Duration::from_millis(45),Duration::from_millis(140))
-        });
-        if let Some(last)=self.last {
-            if contiguous {
-                let d=when.saturating_duration_since(last);
-                self.estimate=(self.estimate.mul_f64(0.8)+d.mul_f64(0.2))
-                    .clamp(self.nominal.mul_f64(0.75),Duration::from_millis(100));
-            } else {self.estimate=self.nominal;}
-        }
-        self.last=Some(when);
-        contiguous
-    }
+    #[cfg(test)]
+    fn observe(&mut self,when:Instant)->bool{self.pair_allowed(when,None,true,false)}
     pub fn half(&self)->Duration {(self.estimate/2).clamp(Duration::from_millis(4),Duration::from_millis(45))}
     pub fn age_limit(&self)->Duration {self.estimate.mul_f64(3.0).clamp(Duration::from_millis(60),Duration::from_millis(150))}
 }
@@ -65,6 +65,13 @@ pub fn slot_action(now:Instant, mid:bool, real_due:Instant, mid_deadline:Instant
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn source_discontinuities_and_host_stalls_reseed(){
+        let mut c=SourceClock::new(Duration::from_millis(16));let t=Instant::now();
+        for (ms,ticks,ok) in [(0,Some(1),false),(16,Some(160001),true),(32,Some(160001),false),
+            (48,Some(10),false),(64,Some(900010),false),(160,Some(1060010),false),(176,None,true)]{
+            assert_eq!(c.pair_allowed(t+Duration::from_millis(ms),ticks,true,false),ok);
+        }
+    }
     #[test] fn no_midpoint_does_not_delay_real_frame(){
         let t=Instant::now();let half=Duration::from_millis(8);
         assert_eq!(real_due(t,half,false),t);
@@ -85,9 +92,9 @@ mod tests {
         assert_eq!(retry_delay(t+Duration::from_micros(320),t),Duration::from_micros(320));
         let mut c=SourceClock::new(Duration::from_millis(16));
         assert!(!c.observe(t));
-        assert!(!c.pair_allowed(t+Duration::from_millis(32),false,false));
-        assert!(!c.pair_allowed(t+Duration::from_millis(48),true,true));
-        assert!(c.pair_allowed(t+Duration::from_millis(64),true,false));
+        assert!(!c.pair_allowed(t+Duration::from_millis(32),None,false,false));
+        assert!(!c.pair_allowed(t+Duration::from_millis(48),None,true,true));
+        assert!(c.pair_allowed(t+Duration::from_millis(64),None,true,false));
     }
     #[test] fn cap_does_not_halve_40_hz_to_30() {
         let t=Instant::now();

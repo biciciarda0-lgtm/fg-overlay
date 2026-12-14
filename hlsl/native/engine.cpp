@@ -133,7 +133,8 @@ struct Engine{
     ComPtr<ID3D11Buffer> constants;ComPtr<ID3D11SamplerState> sampler;
     ComPtr<ID3D11Query> event;
     UINT64 pair_id=0;
-    lf::GpuTimer flow_timer,warp_timer,present_timer;
+    lf::GpuTimer present_timer;
+    lf::PairTimer compute;
     bool latency_granted=false;
     lf::PresentTicket present_ticket;
     ~Engine(){
@@ -277,7 +278,7 @@ struct Engine{
         if(slot!=1)return slot;
         current=f;
         ++pair_id;
-        int q=flow_timer.begin(dev.Get(),ctx.Get(),tier,pair_id);
+        compute.begin(dev.Get(),ctx.Get(),pair_id,tier);
         for(UINT divisor:{8u,4u}){
             UINT lw=(w+divisor-1)/divisor,lh=(h+divisor-1)/divisor;
             Params p{w,h,gw,gh,lw,lh,divisor,cached?1u:0u};
@@ -285,6 +286,7 @@ struct Engine{
             ID3D11UnorderedAccessView* uavs[7]={cached?nullptr:(divisor==8?coarseA.uav.Get():fineA.uav.Get()),divisor==8?coarseB.uav.Get():fineB.uav.Get()};
             pass(census.Get(),lw,lh,p,srvs,uavs);
         }
+        compute.mark(ctx.Get(),1);
         const bool use_detail=tier<2u;
         pair_hud=tier==0u;
         const UINT flags=(prior_valid?1u:0u)|(hud_valid?2u:0u)|(use_detail?4u:0u)|(pair_hud?8u:0u);
@@ -299,13 +301,13 @@ struct Engine{
             ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,global_hint.uav.Get()};
             pass(global_resolve.Get(),1,1,p,srvs,uavs); // GPU-only reduction
         }
+        compute.mark(ctx.Get(),2);
         {
             ID3D11ShaderResourceView* srvs[15]={previous->srv.Get(),current->srv.Get(),coarseA.srv.Get(),coarseB.srv.Get(),fineA.srv.Get(),fineB.srv.Get(),nullptr,nullptr,nullptr,global_hint.srv.Get()};
             ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,raw.uav.Get(),nullptr,raw_conf.uav.Get()};
             pass(match.Get(),gw,gh,p,srvs,uavs);
         }
-        flow_timer.end(ctx.Get(),q);
-        q=warp_timer.begin(dev.Get(),ctx.Get(),tier,pair_id);
+        compute.mark(ctx.Get(),3);
         {
             ID3D11ShaderResourceView* srvs[15]={nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,raw.srv.Get(),raw_conf.srv.Get()};
             ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,filtered.uav.Get(),nullptr,filtered_conf.uav.Get()};
@@ -316,25 +318,28 @@ struct Engine{
             ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,nullptr,nullptr,nullptr,scene_flag.uav.Get()};
             pass(scene_gate.Get(),1,1,p,srvs,uavs); // one group; result remains GPU-only
         }
+        compute.mark(ctx.Get(),4);
         if(use_detail){
             ID3D11ShaderResourceView* srvs[15]={previous->srv.Get(),current->srv.Get(),nullptr,nullptr,nullptr,nullptr,filtered.srv.Get(),filtered_conf.srv.Get(),scene_flag.srv.Get(),nullptr,
                 prior_valid?prior_flow.srv.Get():nullptr,prior_valid?prior_conf.srv.Get():nullptr,prior_valid?prior_scene.srv.Get():nullptr};
             ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,detail_motion.uav.Get()};
             pass(detail.Get(),(w+7)/8,(h+7)/8,p,srvs,uavs);
         }
+        compute.mark(ctx.Get(),5);
         if(pair_hud){
             ID3D11ShaderResourceView* srvs[15]={previous->srv.Get(),current->srv.Get(),nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,scene_flag.srv.Get(),
                 nullptr,nullptr,nullptr,nullptr,nullptr,hud_valid?hud_previous.srv.Get():nullptr};
             ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,nullptr,nullptr,nullptr,hud_current.uav.Get()};
             pass(hud_age.Get(),(w+1)/2,(h+1)/2,p,srvs,uavs);
         }
+        compute.mark(ctx.Get(),6);
         {
             ID3D11ShaderResourceView* srvs[15]={previous->srv.Get(),current->srv.Get(),nullptr,nullptr,nullptr,nullptr,filtered.srv.Get(),filtered_conf.srv.Get(),scene_flag.srv.Get(),
                 nullptr,nullptr,nullptr,nullptr,use_detail?detail_motion.srv.Get():nullptr,pair_hud?hud_current.srv.Get():nullptr};
             ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,nullptr,mid.uav.Get()};
             pass(warp.Get(),w,h,p,srvs,uavs);
         }
-        warp_timer.end(ctx.Get(),q);
+        compute.mark(ctx.Get(),7);
         ctx->End(event.Get());ctx->Flush();query_pending=true;computed=true;return 2;
     }
     void advance(){
@@ -441,15 +446,12 @@ API void lf_wake_wait(void* w,UINT us){if(w)static_cast<Wake*>(w)->wait(us);}
 API void lf_wake_destroy(void* w){delete static_cast<Wake*>(w);}
 API void lf_engine_advance(void* e){if(e)static_cast<Engine*>(e)->advance();}
 API void lf_engine_reset(void* e){if(e)static_cast<Engine*>(e)->reset();}
-API void lf_engine_metrics(void* e,double* flow,double* warp){
-    if(e&&flow&&warp){auto* p=static_cast<Engine*>(e);Guard guard(p->multi.Get());*flow=p->flow_timer.poll(p->ctx.Get());*warp=p->warp_timer.poll(p->ctx.Get());}
-}
-API void lf_engine_metrics_fresh(void* e,double* flow,double* warp,uint64_t* flow_id,uint64_t* warp_id,UINT* sample_tier){
-    if(e&&flow&&warp&&flow_id&&warp_id&&sample_tier){
-        auto* p=static_cast<Engine*>(e);Guard guard(p->multi.Get());
-        *flow=p->flow_timer.poll(p->ctx.Get());*warp=p->warp_timer.poll(p->ctx.Get());
-        *flow_id=p->flow_timer.sample_sequence();*warp_id=p->warp_timer.sample_sequence();
-        *sample_tier=p->flow_timer.sample_tag()==p->warp_timer.sample_tag()?p->flow_timer.sample_tag():~0u;
-    }
+API void lf_engine_metrics_v022(void* e,double* ms,uint64_t* id,UINT* tier){
+    if(!e||!ms||!id||!tier)return;
+    auto* p=static_cast<Engine*>(e);Guard guard(p->multi.Get());
+    auto& sample=p->compute;
+    sample.poll(p->ctx.Get());
+    std::copy_n(sample.ms,7,ms);
+    *id=sample.completed;*tier=sample.profile;
 }
 API void lf_engine_destroy(void* e){delete static_cast<Engine*>(e);}
