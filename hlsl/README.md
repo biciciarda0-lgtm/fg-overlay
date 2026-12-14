@@ -1,8 +1,15 @@
-# LarpFG HLSL 0.2.4 Alpha — Historical Regression & Real-Frame Performance Update
+# LarpFG HLSL 0.2.5 Alpha — Compact performance diagnostics
 
 Independent experimental Windows X2 frame interpolation. Reborn/RIFE and main are unchanged. No AI model downloads, Vulkan, ncnn, CUDA or TensorRT dependencies. Windows 10/11, WGC and DX11 feature level 11 hardware required. Extract the whole ZIP and run larpfg-hlsl.exe next to the DLL.
 
-Install the [Microsoft Visual C++ v14 Redistributable for x64](https://aka.ms/vs/17/release/vc_redist.x64.exe) for the native DLL and benchmark. Keep the matching 0.2.4 EXE and DLL together.
+Install the [Microsoft Visual C++ v14 Redistributable for x64](https://aka.ms/vs/17/release/vc_redist.x64.exe) for the native DLL and benchmark. Keep the matching EXE and DLL together.
+
+## What changed in 0.2.5
+Logging-only update; the DX11 engine, HLSL shaders and scheduler algorithm are unchanged. UI rates and Auto budget still update every second. The log uses schema 2, Unix timestamps with milliseconds, and session start/engine/stop records.
+- One report per roughly 10 seconds: interval counter deltas (do not sum session totals), time-weighted average rates and min/max of sampled one-second rates, worst host capture/draw times and Present gaps. Status/tier changes are logged no more than once every three seconds; intervening changes are counted. Engine creation logs adapter and resolution.
+- Distinct GPU batches observed by the existing one-second sampler are aggregated separately by tier and engine instance, with per-stage average/maximum and the number observed/invalid. These are sampled GPU intervals, not every pair; skipped passes are omitted. The last readings may be stale. Rolling age and gap percentiles use the most recent 240 successful Present observations, not the entire window/session.
+- Press **Stop** and wait for the stopped status before copying larpfg-hlsl.log. The final partial window and full-session summary include the remaining counts and peaks, including short sessions. Forced termination or a blocked capture shutdown can prevent the final report. Timing includes startup and inactive periods, and the last partial interval contributes to averages but not rate extrema when shorter than 0.5 s.
+- No frame pixels or new GPU queries are logged; file I/O remains on a bounded background queue. Log writes can be dropped on queue saturation, with a dropped count. The log is local and rotates at 10 MB. These figures are not game FPS, scanout, unique generated frames or input-to-photon latency.
 
 ## What changed in 0.2.4
 
@@ -78,7 +85,7 @@ Use AC power, the same laptop power mode, GPU routing, driver, display refresh, 
 3. **Real only** — repeat with capture, overlay copy and presentation. Ctrl+Shift+F11 stops the overlay.
 4. **X2** — repeat with the chosen profile. Compare fixed profiles first, then Auto, recording its tier changes.
 
-Warm up for 15 seconds and measure the same following 60 seconds three times per mode. Save each run's `larpfg-hlsl.log` segment with version, cap, mode and adapter. Use differences of cumulative counts over that interval, not sums of the snapshots. Compare game frame times and median game FPS separately from captures, mailbox replacements, real and midpoint Presents, busy attempts, deadlines, host peaks, copy samples and p95 gaps. A source limit does not guarantee that rate. Present success cannot prove scanout or unique images. The shared GPU queue, lock contention, WGC and compositor can still delay output. Neither benchmark timing nor software tests validate gameplay speedups.
+Warm up for 15 seconds and measure the same following 60 seconds three times per mode. Save each run's `larpfg-hlsl.log` segment with version, cap, mode and adapter. In v0.2.5 sum only non-overlapping window counts within the measurement interval; the session summary covers the entire run including warm-up. For older releases use differences of cumulative counts. Compare game frame times and median game FPS separately from captures, mailbox replacements, real and midpoint Presents, busy attempts, deadlines, host peaks, copy samples and p95 gaps. A source limit does not guarantee that rate. Present success cannot prove scanout or unique images. The shared GPU queue, lock contention, WGC and compositor can still delay output. Neither benchmark timing nor software tests validate gameplay speedups.
 
 ## 0.2.0 Alpha — adaptive temporal engine
 

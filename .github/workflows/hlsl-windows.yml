@@ -1,4 +1,4 @@
-name: HLSL 0.2.4 Alpha Windows
+name: HLSL 0.2.5 Alpha Windows
 on:
   push:
     branches: [larpfg-hlsl]
@@ -90,19 +90,19 @@ jobs:
           Get-ChildItem dist | Select-Object Name,Length
       - uses: actions/upload-artifact@v4
         with:
-          name: larpfg-hlsl-v0.2.4-alpha-windows
+          name: larpfg-hlsl-v0.2.5-alpha-windows
           path: hlsl/dist/
           if-no-files-found: error
   publish-alpha:
     needs: build
-    if: github.event_name == 'push' && github.ref == 'refs/heads/larpfg-hlsl' && needs.build.outputs.version == '0.2.4'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/larpfg-hlsl' && needs.build.outputs.version == '0.2.5'
     runs-on: windows-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: larpfg-hlsl-v0.2.4-alpha-windows
+          name: larpfg-hlsl-v0.2.5-alpha-windows
           path: package
       - name: Publish tested Windows ZIP as prerelease
         shell: pwsh
@@ -110,11 +110,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          $tag = 'larpfg-hlsl-v0.2.4-alpha'
+          $tag = 'larpfg-hlsl-v0.2.5-alpha'
           gh release view $tag --repo $env:GH_REPO *> $null
           if ($LASTEXITCODE -eq 0) { Write-Host "Release already exists; leaving it unchanged."; exit 0 }
-          Compress-Archive -Path package/* -DestinationPath LarpFG-HLSL-v0.2.4-alpha.zip
-          Expand-Archive -Path LarpFG-HLSL-v0.2.4-alpha.zip -DestinationPath verified
+          Compress-Archive -Path package/* -DestinationPath LarpFG-HLSL-v0.2.5-alpha.zip
+          Expand-Archive -Path LarpFG-HLSL-v0.2.5-alpha.zip -DestinationPath verified
           $expected = Get-ChildItem package -File
           if ($expected.Count -ne 6 -or (Compare-Object $expected.Name (Get-ChildItem verified -File).Name)) { throw 'ZIP contents differ' }
           foreach ($file in $expected) {
@@ -126,11 +126,11 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $tags -contains "refs/tags/$tag") { throw 'Cannot confirm unused tag' }
           $notes = @'
           Experimental independent Windows X2 alpha (DX11 / HLSL / Rust).
-          Historical Regression & Real-Frame Performance Update. Newest real first, separate compute and output pressure, fewer DX11 state changes and cached-pair regressions. Requires Microsoft Visual C++ v14 Redistributable (x64).
+          Compact diagnostic logging: 10-second window rates and counter deltas, peaks, tier-separated GPU samples, state changes and final session report. Same native engine and shaders as 0.2.4. Requires Microsoft Visual C++ v14 Redistributable (x64).
           Run larpfg-benchmark.exe for 1080p or add --1440p. Use --list-adapters, --adapter N and optional --compare-setup for isolated comparisons. Results append to larpfg-benchmark.log. No game or network needed. Benchmark results do not measure game FPS, scanout or input latency. The selected adapter can differ from WGC.
           Windows build, Rust tests, WARP regressions and software benchmark smoke passed. Real GPU performance and game compatibility are not verified.
           Extract the full archive and run larpfg-hlsl.exe. X3 and dual-GPU are not included.
           '@
           $notes | Set-Content release-notes.md -Encoding utf8
-          gh release create $tag LarpFG-HLSL-v0.2.4-alpha.zip --repo $env:GH_REPO --target $env:GITHUB_SHA --title 'LarpFG HLSL v0.2.4 Alpha' --notes-file release-notes.md --prerelease --latest=false
+          gh release create $tag LarpFG-HLSL-v0.2.5-alpha.zip --repo $env:GH_REPO --target $env:GITHUB_SHA --title 'LarpFG HLSL v0.2.5 Alpha' --notes-file release-notes.md --prerelease --latest=false
           if ($LASTEXITCODE -ne 0) { throw 'GitHub prerelease publication failed; the build artifact remains available' }

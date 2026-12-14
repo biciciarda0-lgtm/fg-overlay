@@ -71,7 +71,7 @@ impl Engine{
         let len=info.iter().position(|&b|b==0).unwrap_or(info.len());
         let name=String::from_utf8_lossy(&info[..len]).to_string();
         if handle.is_null(){return Err(name);}
-        logging::write(&format!("engine: {name}"));
+        logging::write(&format!("engine width={} height={} adapter={name}",frame.size[0],frame.size[1]));
         s.update(|st|st.adapter=name);
         Ok(Self{handle,api:s.api.clone()})
     }
@@ -114,15 +114,8 @@ struct Slots{
     real:u64,mid:u64,submitted:u64,probes:u64,no_slot:u64,expired:u64,real_busy:u64,mid_busy:u64,native_late:u64,
     pending_reseeds:u64,superseded:u64,stale_captures:u64,
 }
-impl Slots{
-    fn describe(&self)->String{
-        format!("real_slots={} mid_slots={} mid_dispatches={} probe_dispatches={} output_slot_busy={} mid_expired_after_dispatch={} pending_reseeds={} superseded_before_dispatch={} stale_captures={} real_busy_attempts={} mid_busy_attempts={} native_submit_late={}",
-            self.real,self.mid,self.submitted,self.probes,self.no_slot,self.expired,
-            self.pending_reseeds,self.superseded,self.stale_captures,self.real_busy,self.mid_busy,self.native_late)
-    }
-}
 struct Stats{
-    slots:Slots,estimate:f64,
+    slots:Slots,estimate:f64,size:[u32;2],
     stages:String,adapter:String,real_age:f64,mid_age:f64,status:String,captured:u64,accepted:u64,limited:u64,overwritten:u64,capture_drops:u64,
     mid_skips:u64,real_skips:u64,gpu_busy:u64,mid_gpu_wait:u64,present_busy:u64,real:u64,mid:u64,
     capture_cpu:f64,capture_max:f64,capture_gpu:f64,flow_gpu:f64,warp_gpu:f64,
@@ -131,8 +124,21 @@ struct Stats{
     age_samples:timing::Samples,gap_samples:timing::Samples,age_p:[f64;3],gap_p:[f64;3],
     tier:Tier,budget_ms:f64,budget_skips:u64,deadline_skips:u64,tier_switches:u64,engine_rebuilds:u64,timing_fresh:bool,
 }
+impl Stats {
+    fn diagnostic(&mut self) -> logging::Snapshot {
+        let detail=format!("size={}x{} real_age_ms={:.2} mid_age_ms={:.2} estimate_ms={:.3} capture_host_last_ms={:.2} capture_gpu_last_ms={:.2} census_flow_gpu_last_ms={:.2} median_warp_gpu_last_ms={:.2} present_copy_gpu_last_ms={:.2} present_host_last_ms={:.2} frame_age_last_ms={:.2} gpu_budget_ms={:.2} timing_fresh={} rolling_age_p50_ms={:.2} rolling_age_p95_ms={:.2} rolling_age_p99_ms={:.2} rolling_gap_p50_ms={:.2} rolling_gap_p95_ms={:.2} rolling_gap_p99_ms={:.2} latest_sample=[{}]",
+            self.size[0],self.size[1],self.real_age,self.mid_age,self.estimate,self.capture_cpu,self.capture_gpu,self.flow_gpu,self.warp_gpu,self.present_gpu,self.present_host,self.frame_age,self.budget_ms,self.timing_fresh,
+            self.age_p[0],self.age_p[1],self.age_p[2],self.gap_p[0],self.gap_p[1],self.gap_p[2],self.stages);
+        let snap=logging::Snapshot{
+            counts:[self.captured,self.accepted,self.real,self.mid,self.limited,self.capture_drops,self.overwritten,self.mid_skips,self.real_skips,self.gpu_busy,self.mid_gpu_wait,self.present_busy,self.budget_skips,self.deadline_skips,self.tier_switches,self.engine_rebuilds,self.slots.real,self.slots.mid,self.slots.submitted,self.slots.probes,self.slots.no_slot,self.slots.expired,self.slots.pending_reseeds,self.slots.superseded,self.slots.stale_captures,self.slots.real_busy,self.slots.mid_busy,self.slots.native_late],
+            peaks:[self.capture_max,self.present_max,self.gap_max],active:self.active,tier:self.tier.name(),status:self.status.clone(),detail,
+        };
+        self.capture_max=0.;self.present_max=0.;self.gap_max=0.;
+        snap
+    }
+}
 impl Default for Stats{
-    fn default()->Self{Self{slots:Slots::default(),estimate:-1.,stages:String::new(),adapter:String::new(),real_age:-1.,mid_age:-1.,status:"Starting WGC...".into(),captured:0,accepted:0,limited:0,overwritten:0,capture_drops:0,
+    fn default()->Self{Self{slots:Slots::default(),estimate:-1.,size:[0;2],stages:String::new(),adapter:String::new(),real_age:-1.,mid_age:-1.,status:"Starting WGC...".into(),captured:0,accepted:0,limited:0,overwritten:0,capture_drops:0,
         mid_skips:0,real_skips:0,gpu_busy:0,mid_gpu_wait:0,present_busy:0,real:0,mid:0,
         capture_cpu:-1.0,capture_max:0.0,capture_gpu:-1.0,flow_gpu:-1.0,warp_gpu:-1.0,
         present_gpu:-1.0,present_host:-1.0,present_max:0.0,frame_age:-1.0,gap_max:0.0,
@@ -171,7 +177,7 @@ impl GraphicsCaptureApiHandler for Handler{
         if raw.is_null(){self.s.update(|s|{s.capture_drops+=1;s.capture_max=s.capture_max.max(host);});return Ok(());}
         let owned=GpuFrame{source_ticks:frame.timestamp().ok().map(|t|t.Duration),serial:self.serial,handle:raw as usize,api:self.s.api.clone(),arrival:now,size};
         let overwritten=self.s.latest.lock().map_err(|_|"GPU mailbox poisoned")?.replace(owned).is_some();
-        self.s.update(|s|{s.accepted+=1;s.overwritten+=overwritten as u64;s.capture_cpu=host;s.capture_max=s.capture_max.max(host);s.capture_gpu=ms;});
+        self.s.update(|s|{s.accepted+=1;s.size=size;s.overwritten+=overwritten as u64;s.capture_cpu=host;s.capture_max=s.capture_max.max(host);s.capture_gpu=ms;});
         self.s.wake.signal();
         Ok(())
     }
@@ -253,7 +259,7 @@ fn service_pending(s:&Shared,e:&Engine,pending:&mut Option<Pending>,last:&mut Op
     }
     Ok(())
 }
-fn output(s:&Shared,control_finished:impl Fn()->bool)->Result<(),String>{
+fn output(s:&Shared,control_finished:impl Fn()->bool,report:&mut logging::Report,log_at:&mut Instant)->Result<(),String>{
     let mut engine:Option<Engine>=None;
     let mut size=[0,0];
     let mut clock=SourceClock::new(s.interval);
@@ -263,21 +269,22 @@ fn output(s:&Shared,control_finished:impl Fn()->bool)->Result<(),String>{
     let mut pending:Option<Pending>=None;
     let mut next_present_token=0u64;
     let mut last_present:Option<Instant>=None;
-    let mut log_at=Instant::now();let mut counts=[0u64;4];
+    let mut counts=[0u64;4];
     let mut next_poll=Instant::now();
+    let result=(|| -> Result<(),String>{
     while !s.stopped(){
         if control_finished(){return Err("WGC stopped unexpectedly".into());}
         let now=Instant::now();
-        if log_at.elapsed()>=Duration::from_secs(1){
-            let elapsed=log_at.elapsed().as_secs_f64();
-            if let Some(e)=&engine {if s.mode==Mode::X2{
-                let sample=e.metrics();
+        if now.duration_since(*log_at)>=Duration::from_secs(1){
+            let elapsed=now.duration_since(*log_at).as_secs_f64();
+            let sample=if s.mode==Mode::X2 {engine.as_ref().map(|e|e.metrics())}else{None};
+            if let Some(sample)=&sample {
                 let [a,b]=sample.totals();
                 budget.sample(sample.id,sample.tier,[a,b]);
                 s.update(|st|{st.flow_gpu=a;st.warp_gpu=b;st.stages=sample.describe();});
-            }}
-            // Snapshot counters under lock, then nonblocking enqueue to the log worker.
-            let line=if let Ok(mut st)=s.stats.lock(){
+            }
+            // Take the snapshot under lock. Aggregate/format and enqueue outside it.
+            let snap=if let Ok(mut st)=s.stats.lock(){
                 st.capture_fps=(st.captured-counts[0]) as f64/elapsed;
                 st.accepted_fps=(st.accepted-counts[1]) as f64/elapsed;
                 st.real_fps=(st.real-counts[2]) as f64/elapsed;
@@ -290,14 +297,12 @@ fn output(s:&Shared,control_finished:impl Fn()->bool)->Result<(),String>{
                 st.timing_fresh=fresh&&sampled_tier==st.tier;
                 counts=[st.captured,st.accepted,st.real,st.mid];
                 st.age_p=st.age_samples.percentiles();st.gap_p=st.gap_samples.percentiles();
-                let line=format!("mode={} capture_fps={:.1} accepted_fps={:.1} real_present_fps={:.1} mid_present_fps={:.1} total_present_fps={:.1} mid_presents_incl_duplicates={} real_age_ms={:.2} mid_age_ms={:.2} estimate_ms={:.3} {} captured_gpu={} limited={} capture_drops={} overwritten={} mid_skips={} real_skips={} gpu_busy={} mid_gpu_wait={} present_busy={} capture_host_ms={:.2} capture_peak_ms={:.2} capture_gpu_ms={:.2} census_flow_gpu_ms={:.2} median_warp_gpu_ms={:.2} present_copy_gpu_ms={:.2} present_host_ms={:.2} present_peak_ms={:.2} frame_age_ms={:.2} max_present_gap_ms={:.2} profile={} tier={} gpu_budget_ms={:.2} budget_skips={} deadline_skips={} tier_switches={} engine_rebuilds={} timing_fresh={} age_p50_ms={:.2} age_p95_ms={:.2} age_p99_ms={:.2} gap_p95_ms={:.2} {} debug={} active={} status={}",
-                    s.mode.name(),st.capture_fps,st.accepted_fps,st.real_fps,st.mid_fps,st.real_fps+st.mid_fps,st.mid,st.real_age,st.mid_age,st.estimate,st.slots.describe(),st.accepted,st.limited,st.capture_drops,st.overwritten,st.mid_skips,st.real_skips,st.gpu_busy,st.mid_gpu_wait,st.present_busy,
-                    st.capture_cpu,st.capture_max,st.capture_gpu,st.flow_gpu,st.warp_gpu,st.present_gpu,st.present_host,st.present_max,st.frame_age,st.gap_max,s.profile.name(),st.tier.name(),st.budget_ms,st.budget_skips,st.deadline_skips,st.tier_switches,st.engine_rebuilds,st.timing_fresh,st.age_p[0],st.age_p[1],st.age_p[2],st.gap_p[1],st.stages,s.debug,st.active,st.status);
-                st.capture_max=0.0;st.present_max=0.0;st.gap_max=0.0;
-                Some(line)
+                Some(st.diagnostic())
             }else{None};
-            if let Some(line)=line{logging::write(&line);}
-            log_at=Instant::now();
+            if let Some(snap)=snap {
+                for line in report.record(elapsed,snap,sample.as_ref(),false){logging::write(&line);}
+            }
+            *log_at=now;
         }
         if let Some(e)=&engine{
             if now>=next_poll{
@@ -330,7 +335,7 @@ fn output(s:&Shared,control_finished:impl Fn()->bool)->Result<(),String>{
                 continue;
             }
             if engine.as_ref().is_none_or(|e|size!=frame.size||!e.compatible(&frame)){
-                if let Some(e)=&engine{discard_pending(s,e,&mut pending);s.update(|st|{st.engine_rebuilds+=1;st.age_samples.reset();st.gap_samples.reset();});}
+                if let Some(e)=&engine{discard_pending(s,e,&mut pending);s.update(|st|{st.engine_rebuilds+=1;st.age_samples.reset();st.gap_samples.reset();st.flow_gpu=-1.;st.warp_gpu=-1.;st.stages.clear();});}
                 drop(engine.take());clock.reset();budget.new_engine();last_present=None;size=frame.size;
                 engine=Some(Engine::new(&frame,s)?);next_poll=Instant::now();
                 if frame.arrival.elapsed()>clock.age_limit(){s.update(|st|st.slots.stale_captures+=1);continue;}
@@ -395,12 +400,16 @@ fn output(s:&Shared,control_finished:impl Fn()->bool)->Result<(),String>{
         s.wake.wait(wait);
     }
     Ok(())
+    })();
+    // Capture the controller state even if the last window was shorter than a second.
+    s.update(|st|{st.tier=budget.tier();st.tier_switches=budget.switches;st.estimate=if budget.estimate()>0.{budget.estimate()}else{-1.};st.budget_ms=BudgetController::available_ms(clock.half());st.timing_fresh=false;});
+    result
 }
-fn run(target:Window,s:Arc<Shared>)->Result<(),String>{
+fn run(target:Window,s:Arc<Shared>,report:&mut logging::Report,log_at:&mut Instant)->Result<(),String>{
     let settings=Settings::new(target,CursorCaptureSettings::WithoutCursor,DrawBorderSettings::Default,SecondaryWindowSettings::Default,
         MinimumUpdateIntervalSettings::Default,DirtyRegionSettings::Default,ColorFormat::Rgba8,s.clone());
     let control=Handler::start_free_threaded(settings).map_err(|e|e.to_string())?;
-    let result=output(&s,||control.is_finished());
+    let result=output(&s,||control.is_finished(),report,log_at);
     let capture=if control.is_finished(){control.wait()}else{control.stop()}.map_err(|e|e.to_string());
     result.and(capture)
 }
@@ -435,20 +444,30 @@ impl App{
     }
     fn start(&mut self){
         let Some(t)=self.selected.and_then(|i|self.targets.get(i)).cloned()else{return;};
-        let api=match Api::load(){Ok(a)=>a,Err(e)=>{self.status=e;return;}};
-        let wake=match Wake::new(api.clone()){Ok(w)=>w,Err(e)=>{self.status=e;return;}};
+        let api=match Api::load(){Ok(a)=>a,Err(e)=>{logging::write(&format!("DLL load error: {e}"));self.status=e;return;}};
+        let wake=match Wake::new(api.clone()){Ok(w)=>w,Err(e)=>{logging::write(&format!("Wake creation error: {e}"));self.status=e;return;}};
         let s=Arc::new(Shared{api,hwnd:t.window.as_raw_hwnd() as usize,pid:t.pid,interval:Duration::from_secs_f64(1.0/self.fps.max(1) as f64),
             mode:self.mode,profile:self.profile,debug:self.debug,wake,stop:AtomicBool::new(false),latest:Mutex::new(None),stats:Mutex::new(Stats::default())});
         let state=s.clone();
-        logging::write(&format!("start HLSL 0.2.4 source_cap={} mode={} profile={} GPU_ONLY=1",self.fps,self.mode.name(),self.profile.name()));
+        logging::write(&format!("start HLSL 0.2.5 log_schema=2 source_cap={} mode={} profile={} debug={} GPU_ONLY=1",self.fps,self.mode.name(),self.profile.name(),self.debug));
         match thread::Builder::new().name("hlsl-output".into()).spawn(move||{
-            let result=run(t.window,state.clone());
+            let mut report=logging::Report::default();
+            let mut log_at=Instant::now();
+            let result=run(t.window,state.clone(),&mut report,&mut log_at);
+            // Capture has joined, so the final partial window includes every remaining counter.
+            let final_snapshot=state.stats.lock().ok().map(|mut st|{
+                st.age_p=st.age_samples.percentiles();st.gap_p=st.gap_samples.percentiles();
+                st.diagnostic()
+            });
+            if let Some(snap)=final_snapshot{
+                for line in report.record(log_at.elapsed().as_secs_f64(),snap,None,true){logging::write(&line);}
+            }
             let status=match result{Ok(())=>"Stopped".into(),Err(e)=>format!("Error: {e}")};
             logging::write(&status);state.status(status);state.request_stop();state.update(|st|st.active=false);
             // Capture/output has ended; a bounded diagnostic drain is safe here.
             logging::flush_on_stop();
         }){
-            Ok(h)=>self.session=Some((s,h)),Err(e)=>self.status=e.to_string(),
+            Ok(h)=>self.session=Some((s,h)),Err(e)=>{logging::write(&format!("Output thread error: {e}"));self.status=e.to_string();},
         }
     }
 }
@@ -460,8 +479,8 @@ impl eframe::App for App{
         }
         egui::CentralPanel::default().show(ctx,|ui|{
             egui::ScrollArea::vertical().show(ui,|ui|{
-            ui.heading("LarpFG HLSL / 0.2.4 ALPHA");
-            ui.small("Historical Regression & Real-Frame Performance Update");
+            ui.heading("LarpFG HLSL / 0.2.5 ALPHA");
+            ui.small("Compact performance diagnostics");
             ui.label("Independent GPU-only engine. No RIFE / Vulkan / models.");
             ui.label("Borderless game. Ctrl+Shift+F11 stops overlay modes; use Stop for capture-only.");
             ui.add_enabled_ui(self.session.is_none(),|ui|{
@@ -512,13 +531,13 @@ impl eframe::App for App{
                 }
                 ctx.request_repaint_after(Duration::from_millis(250));
             }else{ui.label(&self.status);}
-            ui.small("Local diagnostic file: larpfg-hlsl.log");
+            ui.small("Log: larpfg-hlsl.log (10s windows + Stop summary)");
             });
         });
     }
 }
 impl Drop for App{fn drop(&mut self){if let Some((s,_))=&self.session{s.request_stop();}}}
 fn main()->eframe::Result<()>{
-    logging::write("LarpFG HLSL 0.2.4 launched");
-    eframe::run_native("LarpFG HLSL 0.2.4 Alpha",eframe::NativeOptions::default(),Box::new(|_|Ok(Box::new(App::default()))))
+    logging::write("LarpFG HLSL 0.2.5 launched");
+    eframe::run_native("LarpFG HLSL 0.2.5 Alpha",eframe::NativeOptions::default(),Box::new(|_|Ok(Box::new(App::default()))))
 }
