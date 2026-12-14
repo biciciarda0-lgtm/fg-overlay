@@ -7,10 +7,14 @@ Texture2D<uint> CoarseB : register(t3);
 Texture2D<uint> FineA : register(t4);
 Texture2D<uint> FineB : register(t5);
 Texture2D<float4> Motion : register(t6);
+Texture2D<float4> Confidence : register(t7);
+Texture2D<uint> SceneFlag : register(t8);
 RWTexture2D<uint> CA : register(u0);
 RWTexture2D<uint> CB : register(u1);
 RWTexture2D<float4> Flow : register(u2);
 RWTexture2D<float4> Image : register(u3);
+RWTexture2D<float4> ConfidenceOut : register(u4);
+RWTexture2D<uint> SceneOut : register(u5);
 SamplerState LinearClamp : register(s0);
 cbuffer Params : register(b0) {
     uint4 dims; // output w,h; motion grid w,h
@@ -88,14 +92,14 @@ float cost(Patch source,int2 p,int2 delta,bool fine,bool forward) {
     sum+=descriptor_cost(source.last,target.last);
     return sum+0.035*float(abs(delta.x)+abs(delta.y));
 }
-int2 match_tile(int2 center,bool forward) {
+float3 match_tile(int2 center,bool forward) {
     int2 q=center/8;
     Patch coarse=patch_at(q,false,forward);
     int2 best=int2(0,0);
     float score=cost(coarse,q,best,false,forward);
     int2 fq=center/4;
     Patch fine=patch_at(fq,true,forward);
-    if(score<0.10 && cost(fine,fq,int2(0,0),true,forward)<0.10) return int2(0,0);
+    if(score<0.10 && cost(fine,fq,int2(0,0),true,forward)<0.10) return float3(0,0,1);
     [loop] for(int y=-2;y<=2;++y) [loop] for(int x=-2;x<=2;++x) {
         if(x==0&&y==0) continue; // already evaluated
         int2 d=int2(x,y)*2;
@@ -119,15 +123,20 @@ int2 match_tile(int2 center,bool forward) {
         float s=cost(fine,fq,d,true,forward);
         if(s<score){score=s;best=d;}
     }
-    return best*4;
+    // The best cross-patch cost measures residual disagreement. Moving matches
+    // with tiny improvement over zero displacement get reduced confidence.
+    float trust=1.0-smoothstep(10.0,28.0,score);
+    if(any(best!=0)) trust*=lerp(0.45,1.0,saturate((zero-score)/3.0));
+    return float3(float2(best*4),trust);
 }
 [numthreads(8,8,1)]
 void Match(uint3 id:SV_DispatchThreadID) {
     if(any(id.xy>=dims.zw)) return;
     int2 p=min(int2(id.xy)*16+8,int2(dims.xy)-1);
-    int2 forward=match_tile(p,true);
-    int2 backward=match_tile(p,false);
-    Flow[id.xy]=float4(float2(forward),float2(backward));
+    float3 forward=match_tile(p,true);
+    float3 backward=match_tile(p,false);
+    Flow[id.xy]=float4(forward.xy,backward.xy);
+    ConfidenceOut[id.xy]=float4(forward.z,backward.z,0,0);
 }
 void compare_exchange(inout float4 a,inout float4 b) {
     float4 lo=min(a,b),hi=max(a,b);a=lo;b=hi;
@@ -136,10 +145,12 @@ void compare_exchange(inout float4 a,inout float4 b) {
 void Median(uint3 id:SV_DispatchThreadID) {
     if(any(id.xy>=dims.zw)) return;
     float4 v[9];
+    float2 trust=Confidence.Load(int3(id.xy,0)).xy;
     [unroll] for(int y=0;y<3;++y) [unroll] for(int x=0;x<3;++x) {
         int2 p=clamp(int2(id.xy)+int2(x-1,y-1),int2(0,0),int2(dims.zw)-1);
         v[y*3+x]=Motion.Load(int3(p,0));
     }
+    float4 center=v[4];
     // Median-of-nine selection network: 19 pair comparisons instead of 36.
     compare_exchange(v[1],v[2]);compare_exchange(v[4],v[5]);compare_exchange(v[7],v[8]);
     compare_exchange(v[0],v[1]);compare_exchange(v[3],v[4]);compare_exchange(v[6],v[7]);
@@ -147,7 +158,42 @@ void Median(uint3 id:SV_DispatchThreadID) {
     compare_exchange(v[0],v[3]);compare_exchange(v[5],v[8]);compare_exchange(v[4],v[7]);
     compare_exchange(v[3],v[6]);compare_exchange(v[1],v[4]);compare_exchange(v[2],v[5]);
     compare_exchange(v[4],v[7]);compare_exchange(v[4],v[2]);compare_exchange(v[6],v[4]);compare_exchange(v[4],v[2]);
-    Flow[id.xy]=v[4];
+    float4 filtered=v[4];
+    // Preserve a reliable center at a motion boundary instead of dragging it
+    // toward a different foreground/background vector. Large changes to less
+    // reliable centers reduce trust; the warp can then use the clean side.
+    float df=length(center.xy-filtered.xy),db=length(center.zw-filtered.zw);
+    if(trust.x>0.8&&df>6.0) filtered.xy=center.xy;
+    else trust.x*=1.0-0.60*smoothstep(4.0,20.0,df);
+    if(trust.y>0.8&&db>6.0) filtered.zw=center.zw;
+    else trust.y*=1.0-0.60*smoothstep(4.0,20.0,db);
+    Flow[id.xy]=filtered;
+    ConfidenceOut[id.xy]=float4(trust,0,0);
+}
+// An image-wide reliability gate over 64 evenly spaced motion tiles.
+// This is deliberately conservative: a cut, large illumination jump, or
+// unresolved motion across most of the scene should not invent warped pixels.
+groupshared uint BadTile[64];
+[numthreads(8,8,1)]
+void SceneGate(uint3 id:SV_DispatchThreadID,uint lane:SV_GroupIndex) {
+    int2 p=min(int2((id.xy*2+1)*dims.zw/16),int2(dims.zw)-1);
+    float2 trust=Confidence.Load(int3(p,0)).xy;
+    int2 q=min(p*16+8,int2(dims.xy)-1)/8;
+    uint a=descriptor(q,false,true),b=descriptor(q,false,false);
+    uint ca=a&255u,cb=b&255u;
+    bool flat=(ca==0u||ca==255u)&&(cb==0u||cb==255u);
+    bool jump=flat&&abs(int(a>>8)-int(b>>8))>40;
+    BadTile[lane]=(max(trust.x,trust.y)<0.30||jump)?1u:0u;
+    GroupMemoryBarrierWithGroupSync();
+    [unroll] for(uint stride=32;stride>0;stride>>=1) {
+        if(lane<stride) BadTile[lane]+=BadTile[lane+stride];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if(lane==0) SceneOut[uint2(0,0)]=BadTile[0]>=48?1u:0u;
+}
+float2 confidence_at(float2 p) {
+    float2 uv=((p+0.5)/16.0)/float2(dims.zw);
+    return Confidence.SampleLevel(LinearClamp,uv,0).xy;
 }
 float4 motion_at(float2 p) {
     float2 uv=((p+0.5)/16.0)/float2(dims.zw);
@@ -161,13 +207,17 @@ float3 color_at(float2 p,bool first) {
 void Warp(uint3 id:SV_DispatchThreadID) {
     if(any(id.xy>=dims.xy)) return;
     float2 p=float2(id.xy);
+    [branch] if(SceneFlag.Load(int3(0,0,0))!=0) {
+        Image[id.xy]=float4(color_at(p,false),1);return;
+    }
     float4 m=motion_at(p);
     // Exactly zero motion is a common case in UI, menus, and static scenery.
     // It reduces the existing warp formula to two color samples.
     [branch] if(all(m==0.0)) {
         float3 a=color_at(p,true),b=color_at(p,false);
         float diff=length(a-b);
-        Image[id.xy]=float4(saturate(diff<0.015||diff>0.55?b:lerp(a,b,0.5)),1);
+        float2 trust=confidence_at(p);
+        Image[id.xy]=float4(saturate(diff<0.015||diff>0.55||max(trust.x,trust.y)<0.35?b:lerp(a,b,0.5)),1);
         return;
     }
     float2 pa=p-0.5*m.xy,pb=p-0.5*m.zw;
@@ -177,8 +227,8 @@ void Warp(uint3 id:SV_DispatchThreadID) {
     float2 ahead=motion_at(pb+b).xy;
     float3 a=color_at(pa,true),c=color_at(pb,false);
     float fl=length(f),bl=length(b);
-    bool validA=all(pa>=0)&&all(pa<float2(dims.xy))&&length(f+back)<=4.0+0.20*fl;
-    bool validB=all(pb>=0)&&all(pb<float2(dims.xy))&&length(b+ahead)<=4.0+0.20*bl;
+    bool validA=all(pa>=0)&&all(pa<float2(dims.xy))&&length(f+back)<=4.0+0.20*fl&&confidence_at(pa).x>=0.35;
+    bool validB=all(pb>=0)&&all(pb<float2(dims.xy))&&length(b+ahead)<=4.0+0.20*bl&&confidence_at(pb).y>=0.35;
     // Only fetch unwarped colors when the old fallback actually needs them.
     [branch] if((!validA&&!validB)||length(a-c)>0.55) {
         Image[id.xy]=float4(saturate(color_at(p,false)),1);

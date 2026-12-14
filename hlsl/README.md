@@ -1,4 +1,4 @@
-# LarpFG HLSL 0.1.3 alpha
+# LarpFG HLSL 0.1.4 alpha
 
 Independent experimental Windows X2 frame interpolation. Reborn/RIFE and main are unchanged. No AI model downloads, Vulkan, ncnn, CUDA or TensorRT dependencies. Windows 10/11, WGC and DX11 feature level 11 hardware required. Extract the whole ZIP and run larpfg-hlsl.exe next to the DLL.
 
@@ -13,15 +13,19 @@ Use a borderless game cap of 60 FPS (or 72 FPS on a 144-Hz display if the game c
 
 Send larpfg-hlsl.log plus game FPS/visible smoothness in those modes. Present counters only count successful DXGI calls, not confirmed scanout refresh or game-render FPS. Timing is sampled; -1 denotes unavailable. No guarantee of increased FPS until physical GPU testing.
 
+## 0.1.4 motion reliability and conservative scene fallback
+
+The raw bidirectional block search, source descriptors, capture, real-frame scheduler and zero-CPU-pixel live path are preserved. Match emits per-direction confidence from patch residual cost and improvement over zero motion. Median uses the original 19-comparator median while preserving a reliable center vector at larger motion boundaries, and reduces confidence if filtering displaces a less reliable vector. Warp additionally checks confidence before accepting an inverse-consistent sample. A single 8x8 GPU group samples motion confidence and coarse luma over the scene; if at least 48 of 64 samples are unreliable or have a flat luma jump, the warp emits the current real frame instead of guessing. This is a heuristic fallback for cuts, illumination jumps and unresolved camera motion, not full semantic scene detection. It may choose fewer interpolated-looking frames when uncertain; the successful Present counter is not a claim that each midpoint is visually novel. No live flag or pixel readback. The existing median/warp GPU timing includes the tiny scene-gate dispatch. New WARP tests preserve descriptor/raw search equivalence, check coherent translation against known synthetic midpoint ground truth, validate confidence range, and test static/flat-cut/local-change behavior. Hardware speed and game quality are not yet verified.
+
 ## 0.1.3 shader optimizations
 
-The live capture/presentation architecture and scheduler are unchanged from 0.1.2. The four shader stages and their output formats are also unchanged. The aim is lower GPU work without intentionally changing motion quality:
+In 0.1.3 the live capture/presentation architecture and scheduler were unchanged from 0.1.2. The four shader stages and their output formats were also unchanged in 0.1.3. The aim is lower GPU work without intentionally changing motion quality:
 
 - Census: cooperative 10x10 luma tile in groupshared memory for each 8x8 output group; 100 source samples per full group instead of 576, per computed frame/level. All lanes reach the group barrier, including partial edge groups.
 - Match: cache the five source descriptors per pyramid level/direction and skip already-evaluated candidates; retain the original search, cost and tie-breaking order.
 - Median: 19-comparator componentwise median-of-nine network replacing 36 bubble exchanges.
 - Warp: exact-zero-motion shortcut and deferred original-frame samples; same fallback rules.
-- A standalone CI regression compares precompiled optimized shaders with the 0.1.2 reference on synthetic static, translated and cut frames, including odd-sized inputs and cached descriptors, via the D3D11 software renderer (WARP). Its readback applies only to synthetic test textures in a separate executable, never to captured gameplay and never linked into the release. This is not a discrete GPU benchmark.
+- The 0.1.3 standalone CI regression compared precompiled optimized shaders with the 0.1.2 reference on synthetic static, translated and cut frames, including odd-sized inputs and cached descriptors, via the D3D11 software renderer (WARP). Its readback applies only to synthetic test textures in a separate executable, never to captured gameplay and never linked into the release. This is not a discrete GPU benchmark.
 
 No measured RTX/AMD/Intel speedup or gameplay quality improvement is claimed until hardware testing. The previous 0.1.2 artifact remains available in Actions.
 

@@ -127,8 +127,8 @@ struct Engine{
     ComPtr<IDXGISwapChain1> swap;ComPtr<IDCompositionDevice> composition;
     ComPtr<IDCompositionTarget> target_visual;ComPtr<IDCompositionVisual> visual;ComPtr<IDCompositionScaleTransform> scale;
     HANDLE latency=nullptr;
-    Tex mid,coarseA,coarseB,fineA,fineB,raw,filtered;
-    ComPtr<ID3D11ComputeShader> census,match,median,warp;
+    Tex mid,coarseA,coarseB,fineA,fineB,raw,filtered,raw_conf,filtered_conf,scene_flag;
+    ComPtr<ID3D11ComputeShader> census,match,median,scene_gate,warp;
     ComPtr<ID3D11Buffer> constants;ComPtr<ID3D11SamplerState> sampler;
     ComPtr<ID3D11Query> event;
     lf::GpuTimer flow_timer,warp_timer,present_timer;
@@ -180,6 +180,7 @@ struct Engine{
             if(FAILED(dev->CreateComputeShader(shader_Census,sizeof(shader_Census),nullptr,&census))||
                FAILED(dev->CreateComputeShader(shader_Match,sizeof(shader_Match),nullptr,&match))||
                FAILED(dev->CreateComputeShader(shader_Median,sizeof(shader_Median),nullptr,&median))||
+               FAILED(dev->CreateComputeShader(shader_SceneGate,sizeof(shader_SceneGate),nullptr,&scene_gate))||
                FAILED(dev->CreateComputeShader(shader_Warp,sizeof(shader_Warp),nullptr,&warp))){
                 error="Precompiled compute shader creation failed";return false;
             }
@@ -232,16 +233,18 @@ struct Engine{
         return mid.make(dev.Get(),w,h,rgba,true)&&
         coarseA.make(dev.Get(),cw,ch,descriptor,true)&&coarseB.make(dev.Get(),cw,ch,descriptor,true)&&
         fineA.make(dev.Get(),fw,fh,descriptor,true)&&fineB.make(dev.Get(),fw,fh,descriptor,true)&&
-        raw.make(dev.Get(),gw,gh,motion,true)&&filtered.make(dev.Get(),gw,gh,motion,true);
+        raw.make(dev.Get(),gw,gh,motion,true)&&filtered.make(dev.Get(),gw,gh,motion,true)&&
+        raw_conf.make(dev.Get(),gw,gh,motion,true)&&filtered_conf.make(dev.Get(),gw,gh,motion,true)&&
+        scene_flag.make(dev.Get(),1,1,descriptor,true);
     }
     void pass(ID3D11ComputeShader* shader,UINT x,UINT y,const Params& p,ID3D11ShaderResourceView* const* srvs,ID3D11UnorderedAccessView* const* uavs){
         ctx->UpdateSubresource(constants.Get(),0,nullptr,&p,0,0); // metadata only
         ID3D11Buffer* cb=constants.Get();ID3D11SamplerState* s=sampler.Get();
         ctx->CSSetShader(shader,nullptr,0);ctx->CSSetConstantBuffers(0,1,&cb);ctx->CSSetSamplers(0,1,&s);
-        ctx->CSSetShaderResources(0,7,srvs);ctx->CSSetUnorderedAccessViews(0,4,uavs,nullptr);
+        ctx->CSSetShaderResources(0,9,srvs);ctx->CSSetUnorderedAccessViews(0,6,uavs,nullptr);
         ctx->Dispatch((x+7)/8,(y+7)/8,1);
-        ID3D11ShaderResourceView* noneS[7]={};ID3D11UnorderedAccessView* noneU[4]={};
-        ctx->CSSetShaderResources(0,7,noneS);ctx->CSSetUnorderedAccessViews(0,4,noneU,nullptr);
+        ID3D11ShaderResourceView* noneS[9]={};ID3D11UnorderedAccessView* noneU[6]={};
+        ctx->CSSetShaderResources(0,9,noneS);ctx->CSSetUnorderedAccessViews(0,6,noneU,nullptr);
         ctx->CSSetShader(nullptr,nullptr,0);
     }
     int ready(){
@@ -263,26 +266,31 @@ struct Engine{
         for(UINT divisor:{8u,4u}){
             UINT lw=(w+divisor-1)/divisor,lh=(h+divisor-1)/divisor;
             Params p{w,h,gw,gh,lw,lh,divisor,cached?1u:0u};
-            ID3D11ShaderResourceView* srvs[7]={previous->srv.Get(),current->srv.Get()};
-            ID3D11UnorderedAccessView* uavs[4]={cached?nullptr:(divisor==8?coarseA.uav.Get():fineA.uav.Get()),divisor==8?coarseB.uav.Get():fineB.uav.Get()};
+            ID3D11ShaderResourceView* srvs[9]={previous->srv.Get(),current->srv.Get()};
+            ID3D11UnorderedAccessView* uavs[6]={cached?nullptr:(divisor==8?coarseA.uav.Get():fineA.uav.Get()),divisor==8?coarseB.uav.Get():fineB.uav.Get()};
             pass(census.Get(),lw,lh,p,srvs,uavs);
         }
         Params p{w,h,gw,gh,0,0,0,0};
         {
-            ID3D11ShaderResourceView* srvs[7]={nullptr,nullptr,coarseA.srv.Get(),coarseB.srv.Get(),fineA.srv.Get(),fineB.srv.Get(),nullptr};
-            ID3D11UnorderedAccessView* uavs[4]={nullptr,nullptr,raw.uav.Get(),nullptr};
+            ID3D11ShaderResourceView* srvs[9]={nullptr,nullptr,coarseA.srv.Get(),coarseB.srv.Get(),fineA.srv.Get(),fineB.srv.Get(),nullptr};
+            ID3D11UnorderedAccessView* uavs[6]={nullptr,nullptr,raw.uav.Get(),nullptr,raw_conf.uav.Get()};
             pass(match.Get(),gw,gh,p,srvs,uavs);
         }
         flow_timer.end(ctx.Get(),q);
         q=warp_timer.begin(dev.Get(),ctx.Get());
         {
-            ID3D11ShaderResourceView* srvs[7]={nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,raw.srv.Get()};
-            ID3D11UnorderedAccessView* uavs[4]={nullptr,nullptr,filtered.uav.Get(),nullptr};
+            ID3D11ShaderResourceView* srvs[9]={nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,raw.srv.Get(),raw_conf.srv.Get()};
+            ID3D11UnorderedAccessView* uavs[6]={nullptr,nullptr,filtered.uav.Get(),nullptr,filtered_conf.uav.Get()};
             pass(median.Get(),gw,gh,p,srvs,uavs);
         }
         {
-            ID3D11ShaderResourceView* srvs[7]={previous->srv.Get(),current->srv.Get(),nullptr,nullptr,nullptr,nullptr,filtered.srv.Get()};
-            ID3D11UnorderedAccessView* uavs[4]={nullptr,nullptr,nullptr,mid.uav.Get()};
+            ID3D11ShaderResourceView* srvs[9]={nullptr,nullptr,coarseA.srv.Get(),coarseB.srv.Get(),nullptr,nullptr,nullptr,filtered_conf.srv.Get()};
+            ID3D11UnorderedAccessView* uavs[6]={nullptr,nullptr,nullptr,nullptr,nullptr,scene_flag.uav.Get()};
+            pass(scene_gate.Get(),1,1,p,srvs,uavs); // one group; result remains GPU-only
+        }
+        {
+            ID3D11ShaderResourceView* srvs[9]={previous->srv.Get(),current->srv.Get(),nullptr,nullptr,nullptr,nullptr,filtered.srv.Get(),filtered_conf.srv.Get(),scene_flag.srv.Get()};
+            ID3D11UnorderedAccessView* uavs[6]={nullptr,nullptr,nullptr,mid.uav.Get()};
             pass(warp.Get(),w,h,p,srvs,uavs);
         }
         warp_timer.end(ctx.Get(),q);
