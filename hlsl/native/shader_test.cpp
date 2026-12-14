@@ -127,7 +127,7 @@ struct Harness{
             pass(sh[2].Get(),gw,gh,p,srvs,uavs);
         }
         if(quality){
-            ID3D11ShaderResourceView* srvs[9]={nullptr,nullptr,ca.srv.Get(),cb.srv.Get(),nullptr,nullptr,nullptr,filtered_conf.srv.Get()};
+            ID3D11ShaderResourceView* srvs[9]={nullptr,nullptr,ca.srv.Get(),cb.srv.Get(),nullptr,nullptr,median.srv.Get(),filtered_conf.srv.Get()};
             ID3D11UnorderedAccessView* uavs[6]={nullptr,nullptr,nullptr,nullptr,nullptr,flag.uav.Get()};
             pass(sh[3].Get(),1,1,p,srvs,uavs);
         }

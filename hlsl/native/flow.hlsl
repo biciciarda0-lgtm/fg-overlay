@@ -151,6 +151,13 @@ void Median(uint3 id:SV_DispatchThreadID) {
         v[y*3+x]=Motion.Load(int3(p,0));
     }
     float4 center=v[4];
+    uint2 support=0;
+    // An isolated but low-cost match on repeated texture is not sufficient
+    // evidence of a motion boundary; require nearby vector agreement.
+    [unroll] for(int k=0;k<9;++k) if(k!=4) {
+        support.x+=all(abs(v[k].xy-center.xy)<=4.0)?1u:0u;
+        support.y+=all(abs(v[k].zw-center.zw)<=4.0)?1u:0u;
+    }
     // Median-of-nine selection network: 19 pair comparisons instead of 36.
     compare_exchange(v[1],v[2]);compare_exchange(v[4],v[5]);compare_exchange(v[7],v[8]);
     compare_exchange(v[0],v[1]);compare_exchange(v[3],v[4]);compare_exchange(v[6],v[7]);
@@ -163,9 +170,9 @@ void Median(uint3 id:SV_DispatchThreadID) {
     // toward a different foreground/background vector. Large changes to less
     // reliable centers reduce trust; the warp can then use the clean side.
     float df=length(center.xy-filtered.xy),db=length(center.zw-filtered.zw);
-    if(trust.x>0.8&&df>6.0) filtered.xy=center.xy;
+    if(trust.x>0.8&&df>6.0&&support.x>=2) filtered.xy=center.xy;
     else trust.x*=1.0-0.60*smoothstep(4.0,20.0,df);
-    if(trust.y>0.8&&db>6.0) filtered.zw=center.zw;
+    if(trust.y>0.8&&db>6.0&&support.y>=2) filtered.zw=center.zw;
     else trust.y*=1.0-0.60*smoothstep(4.0,20.0,db);
     Flow[id.xy]=filtered;
     ConfidenceOut[id.xy]=float4(trust,0,0);
@@ -183,7 +190,16 @@ void SceneGate(uint3 id:SV_DispatchThreadID,uint lane:SV_GroupIndex) {
     uint ca=a&255u,cb=b&255u;
     bool flat=(ca==0u||ca==255u)&&(cb==0u||cb==255u);
     bool jump=flat&&abs(int(a>>8)-int(b>>8))>40;
-    BadTile[lane]=(max(trust.x,trust.y)<0.30||jump)?1u:0u;
+    // Consistency at transported positions helps distinguish coherent camera
+    // motion from widespread unrelated texture matches.
+    float4 m=Motion.Load(int3(p,0));
+    float2 uv=(float2(p)+0.5)/float2(dims.zw);
+    float2 back=Motion.SampleLevel(LinearClamp,uv+m.xy/16.0/float2(dims.zw),0).zw;
+    float2 ahead=Motion.SampleLevel(LinearClamp,uv+m.zw/16.0/float2(dims.zw),0).xy;
+    bool inconsistent=length(m.xy+back)>4.0+0.20*length(m.xy)&&
+                      length(m.zw+ahead)>4.0+0.20*length(m.zw);
+    bool changed=countbits((a^b)&255u)>=4;
+    BadTile[lane]=(max(trust.x,trust.y)<0.30||jump||(changed&&inconsistent))?1u:0u;
     GroupMemoryBarrierWithGroupSync();
     [unroll] for(uint stride=32;stride>0;stride>>=1) {
         if(lane<stride) BadTile[lane]+=BadTile[lane+stride];
@@ -228,7 +244,13 @@ void Warp(uint3 id:SV_DispatchThreadID) {
     float3 a=color_at(pa,true),c=color_at(pb,false);
     float fl=length(f),bl=length(b);
     bool validA=all(pa>=0)&&all(pa<float2(dims.xy))&&length(f+back)<=4.0+0.20*fl&&confidence_at(pa).x>=0.35;
-    bool validB=all(pb>=0)&&all(pb<float2(dims.xy))&&length(b+ahead)<=4.0+0.20*bl&&confidence_at(pb).y>=0.35;
+    bool consistentB=all(pb>=0)&&all(pb<float2(dims.xy))&&length(b+ahead)<=4.0+0.20*bl;
+    float trustB=confidence_at(pb).y;
+    bool validB=consistentB&&trustB>=0.35;
+    // If the newly added confidence test rejects an otherwise consistent
+    // current-frame sample, do not replace it with a potentially unrelated
+    // previous-frame sample. Prefer the unwarped current frame.
+    if(consistentB&&!validB){Image[id.xy]=float4(color_at(p,false),1);return;}
     // Only fetch unwarped colors when the old fallback actually needs them.
     [branch] if((!validA&&!validB)||length(a-c)>0.55) {
         Image[id.xy]=float4(saturate(color_at(p,false)),1);

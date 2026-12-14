@@ -284,7 +284,7 @@ struct Engine{
             pass(median.Get(),gw,gh,p,srvs,uavs);
         }
         {
-            ID3D11ShaderResourceView* srvs[9]={nullptr,nullptr,coarseA.srv.Get(),coarseB.srv.Get(),nullptr,nullptr,nullptr,filtered_conf.srv.Get()};
+            ID3D11ShaderResourceView* srvs[9]={nullptr,nullptr,coarseA.srv.Get(),coarseB.srv.Get(),nullptr,nullptr,filtered.srv.Get(),filtered_conf.srv.Get()};
             ID3D11UnorderedAccessView* uavs[6]={nullptr,nullptr,nullptr,nullptr,nullptr,scene_flag.uav.Get()};
             pass(scene_gate.Get(),1,1,p,srvs,uavs); // one group; result remains GPU-only
         }
