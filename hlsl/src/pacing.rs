@@ -25,6 +25,10 @@ pub struct SourceClock { last: Option<Instant>, estimate: Duration, nominal: Dur
 impl SourceClock {
     pub fn new(nominal: Duration)->Self {Self{last:None,estimate:nominal,nominal}}
     pub fn reset(&mut self){self.last=None;self.estimate=self.nominal;}
+    pub fn pair_allowed(&mut self,when:Instant,consecutive:bool,pending:bool)->bool {
+        if !consecutive{self.reset();}
+        self.observe(when)&&!pending
+    }
     pub fn observe(&mut self, when: Instant) -> bool {
         let contiguous=self.last.is_some_and(|last|{
             let d=when.saturating_duration_since(last);
@@ -75,6 +79,15 @@ mod tests {
         assert_eq!(slot_action(mid,false,due,mid,expiry),SlotAction::Wait);
         assert_eq!(slot_action(due,false,due,mid,expiry),SlotAction::Real);
         assert_eq!(slot_action(expiry,false,due,mid,expiry),SlotAction::Drop);
+    }
+    #[test] fn midpoint_retry_tracks_guard_and_gap_reseeds(){
+        let t=Instant::now();
+        assert_eq!(retry_delay(t+Duration::from_micros(320),t),Duration::from_micros(320));
+        let mut c=SourceClock::new(Duration::from_millis(16));
+        assert!(!c.observe(t));
+        assert!(!c.pair_allowed(t+Duration::from_millis(32),false,false));
+        assert!(!c.pair_allowed(t+Duration::from_millis(48),true,true));
+        assert!(c.pair_allowed(t+Duration::from_millis(64),true,false));
     }
     #[test] fn cap_does_not_halve_40_hz_to_30() {
         let t=Instant::now();

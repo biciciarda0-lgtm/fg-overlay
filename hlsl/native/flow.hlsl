@@ -631,6 +631,14 @@ void Warp(uint3 id:SV_DispatchThreadID) {
     // It reduces the existing warp formula to two color samples.
     [branch] if(all(m==0.0)) {
         float3 a=color_at(p,true),b=color_at(p,false);
+        // A revalidated prior can explain motion even on a flat zero grid.
+        [branch] if(level.w<2u&&(level.x&4u)!=0u&&rgb_error(a,b)>=0.075) {
+            float4 detail=DetailMotion.Load(int3(id.xy/8,0));
+            float best=min(0.028,rgb_error(a,b)*0.35),initial=best;
+            float3 result=b;
+            try_boundary_motion(p,detail.xy,detail.z,best,result);
+            if(best<initial){Image[id.xy]=float4(saturate(result),1);return;}
+        }
         float diff=length(a-b);
         float2 trust=confidence_at(p);
         Image[id.xy]=float4(saturate(diff<0.015||diff>0.55||max(trust.x,trust.y)<0.35?b:lerp(a,b,0.5)),1);

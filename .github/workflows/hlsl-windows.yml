@@ -48,23 +48,23 @@ jobs:
       - name: Package independent alpha
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target/release/larpfg-hlsl.exe,native-build/Release/larpfg_hlsl.dll,README.md dist/
+          Copy-Item target/release/larpfg-hlsl.exe,native-build/Release/larpfg_hlsl.dll,README.md,LICENSE dist/
           Get-ChildItem dist | Select-Object Name,Length
       - uses: actions/upload-artifact@v4
         with:
-          name: larpfg-hlsl-v0.2.0-alpha-windows
+          name: larpfg-hlsl-v0.2.1-alpha-windows
           path: hlsl/dist/
           if-no-files-found: error
   publish-alpha:
     needs: build
-    if: github.event_name == 'push' && github.ref == 'refs/heads/larpfg-hlsl' && needs.build.outputs.version == '0.2.0'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/larpfg-hlsl' && needs.build.outputs.version == '0.2.1'
     runs-on: windows-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: larpfg-hlsl-v0.2.0-alpha-windows
+          name: larpfg-hlsl-v0.2.1-alpha-windows
           path: package
       - name: Publish tested Windows ZIP as prerelease
         shell: pwsh
@@ -72,16 +72,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          $tag = 'larpfg-hlsl-v0.2.0-alpha'
+          $tag = 'larpfg-hlsl-v0.2.1-alpha'
           gh release view $tag --repo $env:GH_REPO *> $null
           if ($LASTEXITCODE -eq 0) { Write-Host "Release already exists; leaving it unchanged."; exit 0 }
-          Compress-Archive -Path package/* -DestinationPath LarpFG-HLSL-v0.2.0-alpha.zip
+          Compress-Archive -Path package/* -DestinationPath LarpFG-HLSL-v0.2.1-alpha.zip
           $notes = @'
           Experimental independent Windows X2 alpha (DX11 / HLSL / Rust).
-          Adaptive 8px detail, temporal motion hints, packed HUD history, local profiles and Present timing diagnostics.
+          Zero-flow detail recovery, all-profile GPU budgets, capture gap resets and midpoint Present diagnostics. Requires Microsoft Visual C++ v14 Redistributable (x64).
           Windows build and software WARP regression passed. Real GPU performance and game compatibility are not verified.
           Extract the full archive and run larpfg-hlsl.exe. X3 and dual-GPU are not included.
           '@
           $notes | Set-Content release-notes.md -Encoding utf8
-          gh release create $tag LarpFG-HLSL-v0.2.0-alpha.zip --repo $env:GH_REPO --target $env:GITHUB_SHA --title 'LarpFG HLSL v0.2.0 Alpha' --notes-file release-notes.md --prerelease --latest=false
+          gh release create $tag LarpFG-HLSL-v0.2.1-alpha.zip --repo $env:GH_REPO --target $env:GITHUB_SHA --title 'LarpFG HLSL v0.2.1 Alpha' --notes-file release-notes.md --prerelease --latest=false
           if ($LASTEXITCODE -ne 0) { throw 'GitHub prerelease publication failed; the build artifact remains available' }

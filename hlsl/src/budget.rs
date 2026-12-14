@@ -29,6 +29,11 @@ pub struct BudgetController {
 }
 impl BudgetController {
     pub fn new(profile:Profile)->Self {Self{profile,tier:profile.initial(),good_windows:0,estimate:None,stale:0,denied:0}}
+    pub fn sample(&mut self,ids:[u64;2],tier:u32,ms:[f64;2])->bool {
+        if ids[0]==0||ids[0]!=ids[1]||tier!=self.tier as u32||
+            !ms.iter().all(|v|v.is_finite()&&*v>=0.0){return false;}
+        self.estimate=Some(ms[0]+ms[1]);true
+    }
     pub fn tier(&self)->Tier {self.tier}
     pub fn reset_timing(&mut self){self.good_windows=0;self.estimate=None;self.stale=0;self.denied=0;}
     pub fn guard(half:Duration)->Duration {(half/3).min(Duration::from_millis(2))}
@@ -59,13 +64,13 @@ impl BudgetController {
         } else {self.good_windows=0;}
         if self.tier!=old {self.reset_timing();true} else {false}
     }
-    /// A missed midpoint must not enqueue unnecessary compute. In Auto mode
+    /// A missed midpoint must not enqueue unnecessary compute. In every profile
     /// a stale/over-budget estimate is allowed one bounded probe every eight
     /// eligible attempts, so transient load cannot disable FG indefinitely.
     pub fn admit(&mut self,age:Duration,half:Duration)->Admission {
         let remaining=Self::available_ms(half)-age.as_secs_f64()*1000.0;
         if remaining<=0.75{return Admission::Deadline;}
-        if self.profile==Profile::Auto&&self.estimate.is_some_and(|v|v>remaining*0.90) {
+        if self.estimate.is_some_and(|v|v>remaining*0.90) {
             self.denied=self.denied.saturating_add(1);
             if self.denied>=8&&remaining>=2.0 {self.denied=0;return Admission::Allow;}
             return Admission::EstimatedOverload;
@@ -90,6 +95,8 @@ mod tests {
         for p in [Profile::Quality,Profile::Balanced,Profile::Performance]{
             let mut c=BudgetController::new(p);let before=c.tier();
             assert!(!c.observe(HALF,60,30,Some(15.0)));assert_eq!(c.tier(),before);
+            assert_eq!(c.admit(Duration::from_millis(1),HALF),Admission::EstimatedOverload);
+            assert!(!c.observe(HALF,60,0,Some(1.0)));
             assert_eq!(c.admit(Duration::from_millis(1),HALF),Admission::Allow);
             assert_eq!(c.admit(Duration::from_millis(6),HALF),Admission::Deadline);
         }
@@ -108,6 +115,17 @@ mod tests {
         let mut c=BudgetController::new(Profile::Auto);
         for v in [None,Some(f64::NAN),Some(-1.0),None] {assert!(!c.observe(HALF,60,0,v));}
         assert_eq!(c.tier(),Tier::Balanced);
+    }
+    #[test] fn paired_samples_gate_all_profiles_before_next_log(){
+        for p in [Profile::Auto,Profile::Quality,Profile::Balanced,Profile::Performance]{
+            let mut c=BudgetController::new(p);let tier=c.tier() as u32;
+            assert!(!c.sample([1,2],tier,[4.,3.]));
+            assert!(!c.sample([2,2],tier+1,[4.,3.]));
+            assert!(c.sample([2,2],tier,[4.,3.]));
+            for _ in 0..7{assert_eq!(c.admit(Duration::ZERO,HALF),Admission::EstimatedOverload);}
+            assert_eq!(c.admit(Duration::from_millis(5),HALF),Admission::EstimatedOverload);
+            assert_eq!(c.admit(Duration::from_millis(6),HALF),Admission::Deadline);
+        }
     }
     #[test] fn no_probe_can_override_a_deadline(){
         let mut c=BudgetController::new(Profile::Auto);

@@ -132,6 +132,7 @@ struct Engine{
     ComPtr<ID3D11ComputeShader> census,global_predict,global_resolve,match,median,scene_gate,warp,detail,hud_age;
     ComPtr<ID3D11Buffer> constants;ComPtr<ID3D11SamplerState> sampler;
     ComPtr<ID3D11Query> event;
+    UINT64 pair_id=0;
     lf::GpuTimer flow_timer,warp_timer,present_timer;
     bool latency_granted=false;
     lf::PresentTicket present_ticket;
@@ -271,8 +272,12 @@ struct Engine{
         if(computed)return -2;
         if(!seeded){previous=f;seeded=true;cached=false;return 1;}
         int r=ready();if(r<=0)return r==0?3:r;
+        // Reserve a presentation slot before spending GPU time on a midpoint.
+        int slot=acquire_slot();
+        if(slot!=1)return slot;
         current=f;
-        int q=flow_timer.begin(dev.Get(),ctx.Get(),tier);
+        ++pair_id;
+        int q=flow_timer.begin(dev.Get(),ctx.Get(),tier,pair_id);
         for(UINT divisor:{8u,4u}){
             UINT lw=(w+divisor-1)/divisor,lh=(h+divisor-1)/divisor;
             Params p{w,h,gw,gh,lw,lh,divisor,cached?1u:0u};
@@ -300,7 +305,7 @@ struct Engine{
             pass(match.Get(),gw,gh,p,srvs,uavs);
         }
         flow_timer.end(ctx.Get(),q);
-        q=warp_timer.begin(dev.Get(),ctx.Get(),tier);
+        q=warp_timer.begin(dev.Get(),ctx.Get(),tier,pair_id);
         {
             ID3D11ShaderResourceView* srvs[15]={nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,raw.srv.Get(),raw_conf.srv.Get()};
             ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,filtered.uav.Get(),nullptr,filtered_conf.uav.Get()};
@@ -346,14 +351,19 @@ struct Engine{
     void reset(){hide();clear_pair();}
     // The explicit multithread lock protects only immediate-context commands.
     // DXGI/DComp calls (including Present) never run inside this outer lock.
-    int present_texture(ID3D11Texture2D* texture,uint64_t token,double* gpu_ms){
-        if(!foreground(target,pid)){hide();return 0;}
+    int acquire_slot(){
         if(!latency_granted){
             DWORD wait=WaitForSingleObject(latency,0);
             if(wait==WAIT_TIMEOUT)return 3;
             if(wait!=WAIT_OBJECT_0)return -2;
             latency_granted=true;
         }
+        return 1;
+    }
+    int present_texture(ID3D11Texture2D* texture,uint64_t token,double* gpu_ms){
+        if(!foreground(target,pid)){hide();return 0;}
+        int slot=acquire_slot();
+        if(slot!=1)return slot;
         // A failed nonblocking Present leaves the prepared back buffer in place.
         // Retry the same ticket without enqueuing another copy. A newer slot
         // always receives a different token, even when a capture texture is reused.

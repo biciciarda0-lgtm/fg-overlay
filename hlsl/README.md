@@ -1,6 +1,15 @@
-# LarpFG HLSL 0.2.0 alpha
+# LarpFG HLSL 0.2.1 alpha
 
 Independent experimental Windows X2 frame interpolation. Reborn/RIFE and main are unchanged. No AI model downloads, Vulkan, ncnn, CUDA or TensorRT dependencies. Windows 10/11, WGC and DX11 feature level 11 hardware required. Extract the whole ZIP and run larpfg-hlsl.exe next to the DLL.
+
+Install the [Microsoft Visual C++ v14 Redistributable for x64](https://aka.ms/vs/17/release/vc_redist.x64.exe) for the native DLL. Keep the matching EXE and DLL together.
+
+## 0.2.1 Alpha
+
+- Warp checks revalidated detail even when the base vector is zero. WARP tests both zero and incorrect nonzero base motion with a valid prior and a cut.
+- All profiles check matched flow and warp timestamps before submission. Only Auto changes tiers. Overload probes remain limited to one per eight eligible attempts with at least 2 ms left. No midpoint dispatch while the previous compute event or swap chain slot is unavailable. Already submitted GPU work cannot be cancelled.
+- A lost capture, mailbox overwrite or clock discontinuity reseeds motion and HUD history. Intentional source limiting does not count as loss. A newer frame supersedes a pending midpoint and gets an immediate real slot.
+- Midpoint Presents include duplicates such as scene-cut fallback. No pixel comparison or unique-frame count. Real and midpoint ages measure host time since capture callback. Pair IDs identify compute samples within each engine instance. The overlay UI and log identify the single WGC adapter.
 
 ## Test the same scene with the same game settings
 
@@ -43,7 +52,7 @@ The initial v0.1.8 CI passed but its aggressive Performance tier's 18-point came
 
 The default Auto profile starts at Balanced. Quality preserves the v0.1.7 shader algorithms. Balanced and Performance cap the independent RGB search at +/-6 pixels (48 even candidates plus at most eight odd refinements); Performance narrows the initial coarse Census search (9 instead of 25 positions) and skips the quadratic local refinement. All three keep 36 global RGB samples. All three preserve the same full-resolution warp, scene-cut/HUD checks and GPU-only frame path. They are bounded work profiles, not speed guarantees. Select Quality/Balanced/Performance manually to keep a fixed tier.
 
-Auto uses fresh, tier-tagged asynchronous GPU timestamps (flow plus warp sampled durations) and the last diagnostic window's missed midpoint ratio to lower the tier under pressure; three good windows are required to raise it. The available compute deadline is the estimated half-source period minus a guard. A frame already too late is never submitted for midpoint compute; Auto also skips an estimated-over-budget submission and permits a bounded periodic probe instead of permanently disabling FG. No fresh samples for two windows clears the estimate. Skipped/seed-only/busy real frames are due immediately, not forced to wait an extra half period; if a pending midpoint expires, the real frame gets the earliest remaining slot. A successfully presented midpoint retains the intended paired real deadline. This does not prove actual display refresh or physical latency.
+Auto uses fresh, tier-tagged asynchronous GPU timestamps (flow plus warp sampled durations) and the last diagnostic window's missed midpoint ratio to lower the tier under pressure; three good windows are required to raise it. The available compute deadline is the estimated half-source period minus a guard. A frame already too late is never submitted for midpoint compute; Every profile skips an estimated-over-budget submission and permits a bounded periodic probe instead of permanently disabling FG. No fresh samples for two windows clears the estimate. Skipped/seed-only/busy real frames are due immediately, not forced to wait an extra half period; if a pending midpoint expires, the real frame gets the earliest remaining slot. A successfully presented midpoint retains the intended paired real deadline. This does not prove actual display refresh or physical latency.
 
 A capture device/size mismatch triggers a fresh native engine rather than submitting an incompatible pair; this is a compatibility recovery path, not claimed physical multi-GPU verification. The UI/log reports chosen profile, active tier, fresh timing, compute budget, estimated bypasses, deadline misses, tier switches and engine rebuilds. Asynchronous diagnostics and bounded mailbox remain. No new AI models, CPU readback or runtime dependencies.
 

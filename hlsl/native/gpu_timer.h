@@ -29,7 +29,7 @@ public:
         }
         return last;
     }
-    int begin(ID3D11Device* dev,ID3D11DeviceContext* ctx,unsigned tag=0) {
+    int begin(ID3D11Device* dev,ID3D11DeviceContext* ctx,unsigned tag=0,UINT64 pair=0) {
         if(disabled) return -1;
         if(!initialized){
             for(auto& s:slots){
@@ -42,7 +42,7 @@ public:
         }
         poll(ctx);
         for(int i=0;i<int(slots.size());++i)if(!slots[i].pending){
-            auto& s=slots[i];s.sequence=++seq;s.tag=tag;
+            auto& s=slots[i];s.sequence=pair?pair:++seq;s.tag=tag;
             ctx->Begin(s.disjoint.Get());ctx->End(s.start.Get());return i;
         }
         return -1;

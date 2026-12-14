@@ -300,14 +300,14 @@ int wmain(int argc,wchar_t** argv){
     try{
         Harness h;auto ref=h.reference(argv[1],false),prior=h.reference(argv[2],true),latest=h.reference(argv[3],true),v017=h.reference(argv[4],true),v0181=h.reference(argv[5],true),v019=h.reference(argv[6],true,true),opt=h.optimized();
         // GPU-only temporal detail path: deliberately unreliable current
-        // flow (4px) versus correct prior 8px. Revalidation must recover
+        // flow (4px or zero) versus correct prior 8px. Revalidation must recover
         // the known midpoint; a scene cut must suppress all prior evidence.
-        {
+        for(float base:{4.0f,0.0f}){
             const UINT w=97,hg=65,gw=(w+15)/16,gh=(hg+15)/16;
             auto a=pattern(w,hg),b=shifted(a,w,hg,8,0),expected=shifted(a,w,hg,4,0);
             Bytes vectors(size_t(gw)*gh*16),prior(vectors.size()),conf(vectors.size()),priorConf(vectors.size());
             for(size_t i=0;i<vectors.size();i+=16){
-                float v[4]={4,0,-4,0},correct[4]={8,0,-8,0},weak[4]={0.5f,0.5f,0,0},strong[4]={1,1,0,0};
+                float v[4]={base,0,-base,0},correct[4]={8,0,-8,0},weak[4]={0.5f,0.5f,0,0},strong[4]={1,1,0,0};
                 std::memcpy(vectors.data()+i,v,16);std::memcpy(prior.data()+i,correct,16);
                 std::memcpy(conf.data()+i,weak,16);std::memcpy(priorConf.data()+i,strong,16);
             }
@@ -318,7 +318,7 @@ int wmain(int argc,wchar_t** argv){
             size_t matches=0;
             for(size_t i=0;i<detail.size();i+=16){float v[4];std::memcpy(v,detail.data()+i,16);matches+=v[2]>0.55f&&std::abs(v[0]-8.0f)<0.01f;}
             double before=mae(old,expected,w,hg,12),after=mae(improved,expected,w,hg,12);
-            std::printf("temporal 8x8: MAE before=%.3f after=%.3f valid subtiles=%zu cut delta=%d\n",before,after,matches,max_delta(old,rejected));
+            std::printf("temporal 8x8 base=%.0f: MAE before=%.3f after=%.3f valid subtiles=%zu cut delta=%d\n",base,before,after,matches,max_delta(old,rejected));
             if(matches<10||after>=before*0.85||max_delta(old,rejected)>1||
                 std::any_of(cutDetail.begin(),cutDetail.end(),[](uint8_t x){return x!=0;}))return 1;
         }
