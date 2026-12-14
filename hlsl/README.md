@@ -1,4 +1,4 @@
-# LarpFG HLSL 0.1.9 alpha
+# LarpFG HLSL 0.2.0 alpha
 
 Independent experimental Windows X2 frame interpolation. Reborn/RIFE and main are unchanged. No AI model downloads, Vulkan, ncnn, CUDA or TensorRT dependencies. Windows 10/11, WGC and DX11 feature level 11 hardware required. Extract the whole ZIP and run larpfg-hlsl.exe next to the DLL.
 
@@ -12,6 +12,20 @@ Use a borderless game cap of 60 FPS (or 72 FPS on a 144-Hz display if the game c
 4. X2 FG: full interpolation. Ctrl+Shift+F11 stops this mode.
 
 Send larpfg-hlsl.log plus game FPS/visible smoothness in those modes. Present counters only count successful DXGI calls, not confirmed scanout refresh or game-render FPS. Timing is sampled; -1 denotes unavailable. No guarantee of increased FPS until physical GPU testing.
+
+## 0.2.0 Alpha — adaptive temporal engine
+
+This is an experimental **X2** alpha, not a verified speedup on a physical gaming GPU. The independent HLSL branch keeps the DX11/WGC same-device GPU frame path, bounded real-frame-priority pacing and the v0.1.9 camera predictor. Neither main nor Reborn/RIFE is changed.
+
+- Adaptive detail: Quality and Balanced dispatch an 8×8-pixel subgrid. Coherent high-confidence 16×16 motion is unchanged; ambiguous subtiles compare neighboring forward/backward hypotheses on a symmetric five-sample RGB patch. A validated prior pair's backward vector may be reprojected into the current pair. Quality can test four quarter-pixel refinements. Every proposed detail vector must independently pass the existing per-pixel Warp confidence/color/context checks; existing accepted hypotheses keep priority. This is not a dense semantic flow estimator.
+- Temporal history: filtered motion, confidence and scene flags ping-pong entirely in VRAM. Cuts, reseeds, focus loss, device/size changes and dropped/discontinuous pairs discard invalid history. Quality additionally stores four independent saturating 4-bit pixel stability ages per 2×2 R32_UINT texel. After seven unchanged pair comparisons a stable pixel can remain unwarped even without a sharp edge; changed pixels clear immediately. This is a screen-space heuristic, not game-provided HUD data.
+- Performance skips both detail and HUD passes and retains the 0.1.9 image path. Balanced runs adaptive detail but not the HUD age pass; Auto selects the tier with the existing asynchronous compute/deadline and real-frame priority controller. These are workload limits, not speed guarantees.
+- Optional motion diagnostic colors generated frames using signed XY motion and confidence. Real frames remain ordinary; expect alternating diagnostic and real images. Switch it off for normal play.
+- Explicit Save game profile stores the selected source cap, mode and GPU tier in a local file under LOCALAPPDATA/LarpFG, keyed by executable path. The profile loads when that executable's window is selected. If the process does not permit executable metadata queries, profile save is unavailable. No profiles are transmitted.
+- Bounded rolling p50/p95/p99 arrival-to-successful-Present age and p95 successful-Present gap. These are host measurements, not scanout or input-to-photon latency; no game-render FPS counter is inferred.
+- WARP regression includes prior-motion recovery with a deliberately unreliable current grid, cut rejection, packed HUD age changes/resets, known camera and object midpoint cases, plus v0.1.9 parity for the underlying motion field and Performance output. The software-renderer regression is not a physical GPU timing benchmark.
+
+**Not in this alpha:** X3/4, cross-adapter FG, semantic HUD detection, HDR or certified game compatibility. These require measured hardware/pacing/transfer validation. The 1–2 ms and under-5% base-FPS-loss goals remain targets, not results. Do not use diagnostic mode to judge final image quality.
 
 ## 0.1.9 parallel camera search and discrete boundary recovery
 

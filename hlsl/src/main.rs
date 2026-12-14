@@ -2,6 +2,8 @@
 mod logging;
 mod pacing;
 mod budget;
+mod profiles;
+mod timing;
 use pacing::{SourceLimiter,SourceClock,retry_delay,slot_action,SlotAction,real_due};
 use budget::{Admission,BudgetController,Profile,Tier};
 use eframe::egui;
@@ -45,7 +47,7 @@ impl Api{
             Ok(Arc::new(Self{
                 active:symbol!("lf_active"),producer_create:symbol!("lf_producer_create"),
                 producer_destroy:symbol!("lf_producer_destroy"),producer_push:symbol!("lf_producer_push"),frame_release:symbol!("lf_frame_release"),
-                engine_create:symbol!("lf_engine_create"),engine_submit:symbol!("lf_engine_submit_tier"),engine_compatible:symbol!("lf_engine_compatible"),engine_poll:symbol!("lf_engine_poll"),
+                engine_create:symbol!("lf_engine_create"),engine_submit:symbol!("lf_engine_submit_v020"),engine_compatible:symbol!("lf_engine_compatible"),engine_poll:symbol!("lf_engine_poll"),
                 engine_draw_mid:symbol!("lf_engine_draw_mid"),engine_draw_real:symbol!("lf_engine_draw_real"),
                 engine_clear_pair:symbol!("lf_engine_clear_pair"),
                 wake_create:symbol!("lf_wake_create"),wake_signal:symbol!("lf_wake_signal"),
@@ -74,7 +76,7 @@ impl Engine{
     fn poll(&self)->i32{unsafe{(self.api.engine_poll)(self.handle)}}
     fn reset(&self){unsafe{(self.api.engine_reset)(self.handle)}}
     fn advance(&self){unsafe{(self.api.engine_advance)(self.handle)}}
-    fn submit(&self,f:&GpuFrame,tier:Tier)->i32{unsafe{(self.api.engine_submit)(self.handle,f.ptr(),tier as u32)}}
+    fn submit(&self,f:&GpuFrame,tier:Tier,debug:bool)->i32{unsafe{(self.api.engine_submit)(self.handle,f.ptr(),tier as u32|((debug as u32)<<8))}}
     fn compatible(&self,f:&GpuFrame)->bool{unsafe{(self.api.engine_compatible)(self.handle,f.ptr())!=0}}
     fn clear_pair(&self){unsafe{(self.api.engine_clear_pair)(self.handle)}}
     fn draw_mid(&self,token:u64,ms:&mut f64)->i32{unsafe{(self.api.engine_draw_mid)(self.handle,token,ms)}}
@@ -90,6 +92,8 @@ impl Drop for Engine{fn drop(&mut self){unsafe{(self.api.engine_destroy)(self.ha
 enum Mode {#[default] X2, RealOnly, CaptureOnly}
 impl Mode {
     fn name(self)->&'static str {match self{Self::X2=>"x2",Self::RealOnly=>"real_only",Self::CaptureOnly=>"capture_only"}}
+    fn code(self)->u8{match self{Self::X2=>0,Self::RealOnly=>1,Self::CaptureOnly=>2}}
+    fn from_code(i:u8)->Self{match i{1=>Self::RealOnly,2=>Self::CaptureOnly,_=>Self::X2}}
 }
 struct Wake {handle:usize,api:Arc<Api>}
 impl Wake {
@@ -108,6 +112,7 @@ struct Stats{
     capture_cpu:f64,capture_max:f64,capture_gpu:f64,flow_gpu:f64,warp_gpu:f64,
     present_gpu:f64,present_host:f64,present_max:f64,frame_age:f64,gap_max:f64,
     real_fps:f64,mid_fps:f64,capture_fps:f64,accepted_fps:f64,active:bool,
+    age_samples:timing::Samples,gap_samples:timing::Samples,age_p:[f64;3],gap_p:[f64;3],
     tier:Tier,budget_ms:f64,budget_skips:u64,deadline_skips:u64,tier_switches:u64,engine_rebuilds:u64,timing_fresh:bool,
 }
 impl Default for Stats{
@@ -116,9 +121,10 @@ impl Default for Stats{
         capture_cpu:-1.0,capture_max:0.0,capture_gpu:-1.0,flow_gpu:-1.0,warp_gpu:-1.0,
         present_gpu:-1.0,present_host:-1.0,present_max:0.0,frame_age:-1.0,gap_max:0.0,
         real_fps:0.0,mid_fps:0.0,capture_fps:0.0,accepted_fps:0.0,active:false,
+        age_samples:Default::default(),gap_samples:Default::default(),age_p:[-1.;3],gap_p:[-1.;3],
         tier:Tier::Balanced,budget_ms:0.0,budget_skips:0,deadline_skips:0,tier_switches:0,engine_rebuilds:0,timing_fresh:false}}
 }
-struct Shared{api:Arc<Api>,hwnd:usize,pid:u32,interval:Duration,mode:Mode,profile:Profile,wake:Wake,stop:AtomicBool,latest:Mutex<Option<GpuFrame>>,stats:Mutex<Stats>}
+struct Shared{api:Arc<Api>,hwnd:usize,pid:u32,interval:Duration,mode:Mode,profile:Profile,debug:bool,wake:Wake,stop:AtomicBool,latest:Mutex<Option<GpuFrame>>,stats:Mutex<Stats>}
 impl Shared{
     fn status(&self,text:String){if let Ok(mut s)=self.stats.lock(){s.status=text;}}
     fn update(&self,f:impl FnOnce(&mut Stats)){if let Ok(mut s)=self.stats.lock(){f(&mut s);}}
@@ -175,8 +181,9 @@ fn note_draw(s:&Shared,rc:i32,is_mid:bool,host:f64,gpu:f64,arrival:Instant,last:
             if gpu>=0.0{st.present_gpu=gpu;}
             st.gap_max=st.gap_max.max(gap);
             st.frame_age=now.saturating_duration_since(arrival).as_secs_f64()*1000.0;
+            st.age_samples.push(st.frame_age);if last.is_some(){st.gap_samples.push(gap);}
             st.active=true;
-            st.status=if s.mode==Mode::X2{"X2 / real fallback".into()}else{"Real-only overlay".into()};
+            st.status=if s.mode==Mode::X2{if s.debug{"Motion diagnostic / generated frames".into()}else{"X2 / real fallback".into()}}else{"Real-only overlay".into()};
         }
     });
     if rc==1{*last=Some(now);}
@@ -252,9 +259,10 @@ fn output(s:&Shared,control_finished:impl Fn()->bool)->Result<(),String>{
                 if s.mode==Mode::X2&&budget.observe(clock.half(),accepted,missed,fresh){st.tier_switches+=1;}
                 st.tier=budget.tier();st.budget_ms=BudgetController::available_ms(clock.half());st.timing_fresh=fresh.is_some();
                 counts=[st.captured,st.accepted,st.real,st.mid,st.mid_skips];
-                let line=format!("mode={} capture_fps={:.1} accepted_fps={:.1} real_present_fps={:.1} mid_present_fps={:.1} generated={} captured_gpu={} limited={} capture_drops={} overwritten={} mid_skips={} real_skips={} gpu_busy={} mid_gpu_wait={} present_busy={} capture_host_ms={:.2} capture_peak_ms={:.2} capture_gpu_ms={:.2} census_flow_gpu_ms={:.2} median_warp_gpu_ms={:.2} present_copy_gpu_ms={:.2} present_host_ms={:.2} present_peak_ms={:.2} frame_age_ms={:.2} max_present_gap_ms={:.2} profile={} tier={} gpu_budget_ms={:.2} budget_skips={} deadline_skips={} tier_switches={} engine_rebuilds={} timing_fresh={} active={} status={}",
+                st.age_p=st.age_samples.percentiles();st.gap_p=st.gap_samples.percentiles();
+                let line=format!("mode={} capture_fps={:.1} accepted_fps={:.1} real_present_fps={:.1} mid_present_fps={:.1} generated={} captured_gpu={} limited={} capture_drops={} overwritten={} mid_skips={} real_skips={} gpu_busy={} mid_gpu_wait={} present_busy={} capture_host_ms={:.2} capture_peak_ms={:.2} capture_gpu_ms={:.2} census_flow_gpu_ms={:.2} median_warp_gpu_ms={:.2} present_copy_gpu_ms={:.2} present_host_ms={:.2} present_peak_ms={:.2} frame_age_ms={:.2} max_present_gap_ms={:.2} profile={} tier={} gpu_budget_ms={:.2} budget_skips={} deadline_skips={} tier_switches={} engine_rebuilds={} timing_fresh={} age_p50_ms={:.2} age_p95_ms={:.2} age_p99_ms={:.2} gap_p95_ms={:.2} debug={} active={} status={}",
                     s.mode.name(),st.capture_fps,st.accepted_fps,st.real_fps,st.mid_fps,st.mid,st.accepted,st.limited,st.capture_drops,st.overwritten,st.mid_skips,st.real_skips,st.gpu_busy,st.mid_gpu_wait,st.present_busy,
-                    st.capture_cpu,st.capture_max,st.capture_gpu,st.flow_gpu,st.warp_gpu,st.present_gpu,st.present_host,st.present_max,st.frame_age,st.gap_max,s.profile.name(),st.tier.name(),st.budget_ms,st.budget_skips,st.deadline_skips,st.tier_switches,st.engine_rebuilds,st.timing_fresh,st.active,st.status);
+                    st.capture_cpu,st.capture_max,st.capture_gpu,st.flow_gpu,st.warp_gpu,st.present_gpu,st.present_host,st.present_max,st.frame_age,st.gap_max,s.profile.name(),st.tier.name(),st.budget_ms,st.budget_skips,st.deadline_skips,st.tier_switches,st.engine_rebuilds,st.timing_fresh,st.age_p[0],st.age_p[1],st.age_p[2],st.gap_p[1],s.debug,st.active,st.status);
                 st.capture_max=0.0;st.present_max=0.0;st.gap_max=0.0;
                 Some(line)
             }else{None};
@@ -267,7 +275,7 @@ fn output(s:&Shared,control_finished:impl Fn()->bool)->Result<(),String>{
                 match e.poll(){
                     -1=>return Ok(()),x if x<0=>return Err("Overlay poll failed".into()),
                     0=>{discard_pending(s,e,&mut pending);e.reset();clock.reset();budget.reset_timing();last_present=None;s.clear();
-                        s.update(|st|{st.active=false;st.status="Waiting for target focus".into();});
+                        s.update(|st|{st.active=false;st.age_samples.reset();st.gap_samples.reset();st.status="Waiting for target focus".into();});
                         s.wake.wait(Duration::from_millis(8));continue;}
                     _=>{}
                 }
@@ -275,7 +283,7 @@ fn output(s:&Shared,control_finished:impl Fn()->bool)->Result<(),String>{
             // Only a sustained outage hides the overlay, not a missing midpoint.
             if last_present.is_some_and(|t|t.elapsed()>clock.age_limit().max(Duration::from_millis(130))){
                 discard_pending(s,e,&mut pending);e.reset();clock.reset();budget.reset_timing();last_present=None;
-                s.update(|st|{st.active=false;st.status="No fresh presents; game visible".into();});
+                s.update(|st|{st.active=false;st.age_samples.reset();st.gap_samples.reset();st.status="No fresh presents; game visible".into();});
             }
             service_pending(s,e,&mut pending,&mut last_present)?;
         }
@@ -287,7 +295,7 @@ fn output(s:&Shared,control_finished:impl Fn()->bool)->Result<(),String>{
             }
             if frame.arrival.elapsed()>clock.age_limit(){s.update(|st|st.real_skips+=1);continue;}
             if engine.as_ref().is_none_or(|e|size!=frame.size||!e.compatible(&frame)){
-                if let Some(e)=&engine{discard_pending(s,e,&mut pending);s.update(|st|st.engine_rebuilds+=1);}
+                if let Some(e)=&engine{discard_pending(s,e,&mut pending);s.update(|st|{st.engine_rebuilds+=1;st.age_samples.reset();st.gap_samples.reset();});}
                 engine=None;clock.reset();budget.reset_timing();last_timing=[0,0];last_present=None;size=frame.size;
                 engine=Some(Engine::new(&frame,s)?);next_poll=Instant::now();
                 if frame.arrival.elapsed()>clock.age_limit(){continue;}
@@ -307,18 +315,18 @@ fn output(s:&Shared,control_finished:impl Fn()->bool)->Result<(),String>{
                     // Seed from the newest real frame without dispatching a
                     // doomed pair; the real frame gets an immediate slot.
                     e.clear_pair();
-                    if e.submit(&frame,budget.tier())!=1{return Err("GPU budget reseed failed".into());}
+                    if e.submit(&frame,budget.tier(),s.debug)!=1{return Err("GPU budget reseed failed".into());}
                     s.update(|st|{st.mid_skips+=1;
                         if admission==Admission::Deadline{st.deadline_skips+=1;}else{st.budget_skips+=1;}
                     });
                 }else{
-                    match e.submit(&frame,budget.tier()){
+                    match e.submit(&frame,budget.tier(),s.debug){
                         1=>{},
                         2=>mid=true,
                         3=>{
                             // Compute still busy: seed newest real frame without waiting.
                             e.clear_pair();
-                            if e.submit(&frame,budget.tier())!=1{return Err("GPU reseed failed".into());}
+                            if e.submit(&frame,budget.tier(),s.debug)!=1{return Err("GPU reseed failed".into());}
                             s.update(|st|{st.gpu_busy+=1;st.mid_skips+=1;});
                         }
                         x=>return Err(format!("GPU submit failed: {x}")),
@@ -355,9 +363,9 @@ fn run(target:Window,s:Arc<Shared>)->Result<(),String>{
     result.and(capture)
 }
 #[derive(Clone)]
-struct Target{window:Window,pid:u32,title:String}
+struct Target{window:Window,pid:u32,title:String,profile_key:Option<String>}
 #[derive(Default)]
-struct App{targets:Vec<Target>,selected:Option<usize>,fps:u32,mode:Mode,profile:Profile,session:Option<(Arc<Shared>,thread::JoinHandle<()>)>,status:String}
+struct App{targets:Vec<Target>,selected:Option<usize>,fps:u32,mode:Mode,profile:Profile,debug:bool,profiles:profiles::Profiles,session:Option<(Arc<Shared>,thread::JoinHandle<()>)>,status:String}
 impl App{
     fn refresh(&mut self){
         self.targets.clear();self.selected=None;
@@ -365,19 +373,32 @@ impl App{
             Ok(windows)=>{for window in windows{
                 let Ok(pid)=window.process_id() else{continue};if pid==std::process::id(){continue;}
                 let Ok(title)=window.title() else{continue};if title.trim().is_empty(){continue;}
-                self.targets.push(Target{window,pid,title});
+                self.targets.push(Target{window,pid,title,profile_key:profiles::executable_key(pid)});
             }self.targets.sort_by(|a,b|a.title.cmp(&b.title));self.status=format!("{} windows",self.targets.len());}
             Err(e)=>self.status=e.to_string(),
         }
+    }
+    fn load_selected_profile(&mut self){
+        if let Some(v)=self.selected.and_then(|i|self.targets.get(i)).and_then(|t|t.profile_key.as_ref()).and_then(|k|self.profiles.get(k)){
+            self.fps=v.fps;self.mode=Mode::from_code(v.mode);self.profile=v.profile;
+            self.status="Loaded saved executable profile".into();
+        }
+    }
+    fn save_selected_profile(&mut self){
+        let Some(key)=self.selected.and_then(|i|self.targets.get(i)).and_then(|t|t.profile_key.clone())else{
+            self.status="Executable metadata unavailable; profile not saved".into();return;
+        };
+        let v=profiles::Saved{fps:self.fps,mode:self.mode.code(),profile:self.profile};
+        self.status=match self.profiles.save(&key,v){Ok(())=>"Saved game profile locally".into(),Err(e)=>format!("Profile save failed: {e}")};
     }
     fn start(&mut self){
         let Some(t)=self.selected.and_then(|i|self.targets.get(i)).cloned()else{return;};
         let api=match Api::load(){Ok(a)=>a,Err(e)=>{self.status=e;return;}};
         let wake=match Wake::new(api.clone()){Ok(w)=>w,Err(e)=>{self.status=e;return;}};
         let s=Arc::new(Shared{api,hwnd:t.window.as_raw_hwnd() as usize,pid:t.pid,interval:Duration::from_secs_f64(1.0/self.fps.max(1) as f64),
-            mode:self.mode,profile:self.profile,wake,stop:AtomicBool::new(false),latest:Mutex::new(None),stats:Mutex::new(Stats::default())});
+            mode:self.mode,profile:self.profile,debug:self.debug,wake,stop:AtomicBool::new(false),latest:Mutex::new(None),stats:Mutex::new(Stats::default())});
         let state=s.clone();
-        logging::write(&format!("start HLSL 0.1.9 source_cap={} mode={} profile={} GPU_ONLY=1",self.fps,self.mode.name(),self.profile.name()));
+        logging::write(&format!("start HLSL 0.2.0 source_cap={} mode={} profile={} GPU_ONLY=1",self.fps,self.mode.name(),self.profile.name()));
         match thread::Builder::new().name("hlsl-output".into()).spawn(move||{
             let result=run(t.window,state.clone());
             let status=match result{Ok(())=>"Stopped".into(),Err(e)=>format!("Error: {e}")};
@@ -396,15 +417,17 @@ impl eframe::App for App{
             if let Some((s,h))=self.session.take(){let _=h.join();if let Ok(st)=s.stats.lock(){self.status=st.status.clone();}}
         }
         egui::CentralPanel::default().show(ctx,|ui|{
-            ui.heading("LarpFG HLSL / 0.1.9 ALPHA");
+            ui.heading("LarpFG HLSL / 0.2.0 ALPHA");
             ui.label("Independent GPU-only engine. No RIFE / Vulkan / models.");
             ui.label("Borderless game. Ctrl+Shift+F11 stops overlay modes; use Stop for capture-only.");
             ui.add_enabled_ui(self.session.is_none(),|ui|{
                 if ui.button("Refresh windows").clicked(){self.refresh();}
+                let old_selection=self.selected;
                 let selected=self.selected.and_then(|i|self.targets.get(i)).map_or("Select window",|t|t.title.as_str());
                 egui::ComboBox::from_id_salt("target").selected_text(selected).width(380.0).show_ui(ui,|ui|{
                     for(i,t)in self.targets.iter().enumerate(){ui.selectable_value(&mut self.selected,Some(i),&t.title);}
                 });
+                if old_selection!=self.selected{self.load_selected_profile();}
                 ui.horizontal(|ui|{ui.label("Source FPS cap:");for fps in [24,30,45,60,72]{ui.selectable_value(&mut self.fps,fps,fps.to_string());}});
                 ui.horizontal(|ui|{ui.selectable_value(&mut self.mode,Mode::X2,"X2 FG");
                     ui.selectable_value(&mut self.mode,Mode::RealOnly,"Real only");
@@ -413,9 +436,13 @@ impl eframe::App for App{
                     ui.horizontal(|ui|{ui.label("GPU profile:");
                         for p in [Profile::Auto,Profile::Quality,Profile::Balanced,Profile::Performance]{ui.selectable_value(&mut self.profile,p,p.name());}
                     });
-                    ui.small("Auto adapts quality to the midpoint deadline; real frames take priority.");
+                    ui.small("Auto: 8px detail in Quality/Balanced; temporal HUD in Quality; Performance skips both.");
+                    ui.checkbox(&mut self.debug,"Motion diagnostic (generated frames only)");
                 });
-                if ui.add_enabled(self.selected.is_some(),egui::Button::new("Start selected mode")).clicked(){self.start();}
+                ui.horizontal(|ui|{
+                    if ui.add_enabled(self.selected.is_some(),egui::Button::new("Start selected mode")).clicked(){self.start();}
+                    if ui.add_enabled(self.selected.is_some(),egui::Button::new("Save game profile")).clicked(){self.save_selected_profile();}
+                });
             });
             if let Some((s,_))=&self.session{
                 if ui.button("Stop").clicked(){s.request_stop();}
@@ -429,7 +456,8 @@ impl eframe::App for App{
                     }
                     ui.label(format!("GPU ms: capture {:.2} | Census/Flow {:.2} | Median/Gate/Warp {:.2} | copy {:.2}",st.capture_gpu,st.flow_gpu,st.warp_gpu,st.present_gpu));
                     ui.label(format!("Host ms: capture {:.2} | Present call {:.2} | frame age {:.2}",st.capture_cpu,st.present_host,st.frame_age));
-                    ui.small("Present counters are not verified display refreshes. -1 = no result.");
+                    ui.label(format!("Present age ms: p50 {:.2} | p95 {:.2} | p99 {:.2} | gap p95 {:.2}",st.age_p[0],st.age_p[1],st.age_p[2],st.gap_p[1]));
+                    ui.small("Present counters / ages are host-side, not scanout FPS or input-to-photon latency. -1 = no result.");
                 }
                 ctx.request_repaint_after(Duration::from_millis(250));
             }else{ui.label(&self.status);}
@@ -439,6 +467,6 @@ impl eframe::App for App{
 }
 impl Drop for App{fn drop(&mut self){if let Some((s,_))=&self.session{s.request_stop();}}}
 fn main()->eframe::Result<()>{
-    logging::write("LarpFG HLSL 0.1.9 launched");
+    logging::write("LarpFG HLSL 0.2.0 launched");
     eframe::run_native("LarpFG HLSL",eframe::NativeOptions::default(),Box::new(|_|Ok(Box::new(App::default()))))
 }

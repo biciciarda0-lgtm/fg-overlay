@@ -124,12 +124,12 @@ struct Engine{
     ComPtr<ID3D11Device> dev;ComPtr<ID3D11DeviceContext> ctx;
     ComPtr<ID3D11Multithread> multi;
     lf::LocalRef previous,current;
-    bool cached=false;
+    bool cached=false,prior_valid=false,hud_valid=false,pair_hud=false;
     ComPtr<IDXGISwapChain1> swap;ComPtr<IDCompositionDevice> composition;
     ComPtr<IDCompositionTarget> target_visual;ComPtr<IDCompositionVisual> visual;ComPtr<IDCompositionScaleTransform> scale;
     HANDLE latency=nullptr;
-    Tex mid,coarseA,coarseB,fineA,fineB,raw,filtered,raw_conf,filtered_conf,scene_flag,global_hint,global_candidates;
-    ComPtr<ID3D11ComputeShader> census,global_predict,global_resolve,match,median,scene_gate,warp;
+    Tex mid,coarseA,coarseB,fineA,fineB,raw,filtered,raw_conf,filtered_conf,scene_flag,global_hint,global_candidates,prior_flow,prior_conf,prior_scene,detail_motion,hud_current,hud_previous;
+    ComPtr<ID3D11ComputeShader> census,global_predict,global_resolve,match,median,scene_gate,warp,detail,hud_age;
     ComPtr<ID3D11Buffer> constants;ComPtr<ID3D11SamplerState> sampler;
     ComPtr<ID3D11Query> event;
     lf::GpuTimer flow_timer,warp_timer,present_timer;
@@ -185,7 +185,9 @@ struct Engine{
                FAILED(dev->CreateComputeShader(shader_Match,sizeof(shader_Match),nullptr,&match))||
                FAILED(dev->CreateComputeShader(shader_Median,sizeof(shader_Median),nullptr,&median))||
                FAILED(dev->CreateComputeShader(shader_SceneGate,sizeof(shader_SceneGate),nullptr,&scene_gate))||
-               FAILED(dev->CreateComputeShader(shader_Warp,sizeof(shader_Warp),nullptr,&warp))){
+               FAILED(dev->CreateComputeShader(shader_Warp,sizeof(shader_Warp),nullptr,&warp))||
+               FAILED(dev->CreateComputeShader(shader_Detail,sizeof(shader_Detail),nullptr,&detail))||
+               FAILED(dev->CreateComputeShader(shader_HudAge,sizeof(shader_HudAge),nullptr,&hud_age))){
                 error="Precompiled compute shader creation failed";return false;
             }
             D3D11_BUFFER_DESC bd{};bd.ByteWidth=sizeof(Params);bd.Usage=D3D11_USAGE_DEFAULT;bd.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
@@ -239,16 +241,19 @@ struct Engine{
         fineA.make(dev.Get(),fw,fh,descriptor,true)&&fineB.make(dev.Get(),fw,fh,descriptor,true)&&
         raw.make(dev.Get(),gw,gh,motion,true)&&filtered.make(dev.Get(),gw,gh,motion,true)&&
         raw_conf.make(dev.Get(),gw,gh,motion,true)&&filtered_conf.make(dev.Get(),gw,gh,motion,true)&&
-        scene_flag.make(dev.Get(),1,1,descriptor,true)&&global_hint.make(dev.Get(),1,1,motion,true)&&global_candidates.make(dev.Get(),4,1,motion,true);
+        scene_flag.make(dev.Get(),1,1,descriptor,true)&&global_hint.make(dev.Get(),1,1,motion,true)&&global_candidates.make(dev.Get(),4,1,motion,true)&&
+        prior_flow.make(dev.Get(),gw,gh,motion,true)&&prior_conf.make(dev.Get(),gw,gh,motion,true)&&
+        prior_scene.make(dev.Get(),1,1,descriptor,true)&&detail_motion.make(dev.Get(),(w+7)/8,(h+7)/8,motion,true)&&
+        hud_current.make(dev.Get(),(w+1)/2,(h+1)/2,descriptor,true)&&hud_previous.make(dev.Get(),(w+1)/2,(h+1)/2,descriptor,true);
     }
     void pass(ID3D11ComputeShader* shader,UINT x,UINT y,const Params& p,ID3D11ShaderResourceView* const* srvs,ID3D11UnorderedAccessView* const* uavs){
         ctx->UpdateSubresource(constants.Get(),0,nullptr,&p,0,0); // metadata only
         ID3D11Buffer* cb=constants.Get();ID3D11SamplerState* s=sampler.Get();
         ctx->CSSetShader(shader,nullptr,0);ctx->CSSetConstantBuffers(0,1,&cb);ctx->CSSetSamplers(0,1,&s);
-        ctx->CSSetShaderResources(0,10,srvs);ctx->CSSetUnorderedAccessViews(0,7,uavs,nullptr);
+        ctx->CSSetShaderResources(0,15,srvs);ctx->CSSetUnorderedAccessViews(0,7,uavs,nullptr);
         ctx->Dispatch((x+7)/8,(y+7)/8,1);
-        ID3D11ShaderResourceView* noneS[10]={};ID3D11UnorderedAccessView* noneU[7]={};
-        ctx->CSSetShaderResources(0,10,noneS);ctx->CSSetUnorderedAccessViews(0,7,noneU,nullptr);
+        ID3D11ShaderResourceView* noneS[15]={};ID3D11UnorderedAccessView* noneU[7]={};
+        ctx->CSSetShaderResources(0,15,noneS);ctx->CSSetUnorderedAccessViews(0,7,noneU,nullptr);
         ctx->CSSetShader(nullptr,nullptr,0);
     }
     int ready(){
@@ -258,7 +263,8 @@ struct Engine{
         if(FAILED(hr))return -2;
         query_pending=false;return 1;
     }
-    int submit(const lf::LocalRef& f,UINT tier=0){
+    int submit(const lf::LocalRef& f,UINT settings=0){
+        const UINT tier=(std::min)(settings&255u,2u);const UINT debug=(settings>>8)&1u;
         ComPtr<ID3D11Device> source;f->texture->GetDevice(&source);
         if(source.Get()!=dev.Get()||f->width!=w||f->height!=h)return -3;
         Guard guard(multi.Get());
@@ -270,48 +276,73 @@ struct Engine{
         for(UINT divisor:{8u,4u}){
             UINT lw=(w+divisor-1)/divisor,lh=(h+divisor-1)/divisor;
             Params p{w,h,gw,gh,lw,lh,divisor,cached?1u:0u};
-            ID3D11ShaderResourceView* srvs[10]={previous->srv.Get(),current->srv.Get()};
+            ID3D11ShaderResourceView* srvs[15]={previous->srv.Get(),current->srv.Get()};
             ID3D11UnorderedAccessView* uavs[7]={cached?nullptr:(divisor==8?coarseA.uav.Get():fineA.uav.Get()),divisor==8?coarseB.uav.Get():fineB.uav.Get()};
             pass(census.Get(),lw,lh,p,srvs,uavs);
         }
-        Params p{w,h,gw,gh,0,0,0,(std::min)(tier,2u)};
+        const bool use_detail=tier<2u;
+        pair_hud=tier==0u;
+        const UINT flags=(prior_valid?1u:0u)|(hud_valid?2u:0u)|(use_detail?4u:0u)|(pair_hud?8u:0u);
+        Params p{w,h,gw,gh,flags,debug,0,tier};
         {
-            ID3D11ShaderResourceView* srvs[10]={previous->srv.Get(),current->srv.Get(),nullptr,nullptr,fineA.srv.Get(),fineB.srv.Get()};
+            ID3D11ShaderResourceView* srvs[15]={previous->srv.Get(),current->srv.Get(),nullptr,nullptr,fineA.srv.Get(),fineB.srv.Get()};
             ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,global_candidates.uav.Get()};
             pass(global_predict.Get(),32,1,p,srvs,uavs); // four 64-lane workgroups
         }
         {
-            ID3D11ShaderResourceView* srvs[10]={nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,global_candidates.srv.Get()};
+            ID3D11ShaderResourceView* srvs[15]={nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,global_candidates.srv.Get()};
             ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,global_hint.uav.Get()};
             pass(global_resolve.Get(),1,1,p,srvs,uavs); // GPU-only reduction
         }
         {
-            ID3D11ShaderResourceView* srvs[10]={previous->srv.Get(),current->srv.Get(),coarseA.srv.Get(),coarseB.srv.Get(),fineA.srv.Get(),fineB.srv.Get(),nullptr,nullptr,nullptr,global_hint.srv.Get()};
+            ID3D11ShaderResourceView* srvs[15]={previous->srv.Get(),current->srv.Get(),coarseA.srv.Get(),coarseB.srv.Get(),fineA.srv.Get(),fineB.srv.Get(),nullptr,nullptr,nullptr,global_hint.srv.Get()};
             ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,raw.uav.Get(),nullptr,raw_conf.uav.Get()};
             pass(match.Get(),gw,gh,p,srvs,uavs);
         }
         flow_timer.end(ctx.Get(),q);
         q=warp_timer.begin(dev.Get(),ctx.Get(),tier);
         {
-            ID3D11ShaderResourceView* srvs[10]={nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,raw.srv.Get(),raw_conf.srv.Get()};
+            ID3D11ShaderResourceView* srvs[15]={nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,raw.srv.Get(),raw_conf.srv.Get()};
             ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,filtered.uav.Get(),nullptr,filtered_conf.uav.Get()};
             pass(median.Get(),gw,gh,p,srvs,uavs);
         }
         {
-            ID3D11ShaderResourceView* srvs[10]={nullptr,nullptr,coarseA.srv.Get(),coarseB.srv.Get(),nullptr,nullptr,filtered.srv.Get(),filtered_conf.srv.Get()};
+            ID3D11ShaderResourceView* srvs[15]={nullptr,nullptr,coarseA.srv.Get(),coarseB.srv.Get(),nullptr,nullptr,filtered.srv.Get(),filtered_conf.srv.Get()};
             ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,nullptr,nullptr,nullptr,scene_flag.uav.Get()};
             pass(scene_gate.Get(),1,1,p,srvs,uavs); // one group; result remains GPU-only
         }
+        if(use_detail){
+            ID3D11ShaderResourceView* srvs[15]={previous->srv.Get(),current->srv.Get(),nullptr,nullptr,nullptr,nullptr,filtered.srv.Get(),filtered_conf.srv.Get(),scene_flag.srv.Get(),nullptr,
+                prior_valid?prior_flow.srv.Get():nullptr,prior_valid?prior_conf.srv.Get():nullptr,prior_valid?prior_scene.srv.Get():nullptr};
+            ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,detail_motion.uav.Get()};
+            pass(detail.Get(),(w+7)/8,(h+7)/8,p,srvs,uavs);
+        }
+        if(pair_hud){
+            ID3D11ShaderResourceView* srvs[15]={previous->srv.Get(),current->srv.Get(),nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,scene_flag.srv.Get(),
+                nullptr,nullptr,nullptr,nullptr,nullptr,hud_valid?hud_previous.srv.Get():nullptr};
+            ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,nullptr,nullptr,nullptr,hud_current.uav.Get()};
+            pass(hud_age.Get(),(w+1)/2,(h+1)/2,p,srvs,uavs);
+        }
         {
-            ID3D11ShaderResourceView* srvs[10]={previous->srv.Get(),current->srv.Get(),nullptr,nullptr,nullptr,nullptr,filtered.srv.Get(),filtered_conf.srv.Get(),scene_flag.srv.Get()};
+            ID3D11ShaderResourceView* srvs[15]={previous->srv.Get(),current->srv.Get(),nullptr,nullptr,nullptr,nullptr,filtered.srv.Get(),filtered_conf.srv.Get(),scene_flag.srv.Get(),
+                nullptr,nullptr,nullptr,nullptr,use_detail?detail_motion.srv.Get():nullptr,pair_hud?hud_current.srv.Get():nullptr};
             ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,nullptr,mid.uav.Get()};
             pass(warp.Get(),w,h,p,srvs,uavs);
         }
         warp_timer.end(ctx.Get(),q);
         ctx->End(event.Get());ctx->Flush();query_pending=true;computed=true;return 2;
     }
-    void advance(){if(computed){previous=std::move(current);std::swap(coarseA,coarseB);std::swap(fineA,fineB);cached=true;computed=false;}}
-    void clear_pair(){seeded=false;computed=false;cached=false;previous.reset();current.reset();}
+    void advance(){
+        if(!computed)return;
+        previous=std::move(current);std::swap(coarseA,coarseB);std::swap(fineA,fineB);
+        // Handles can swap before the GPU completes: the immediate context
+        // retains resources, and ready() gates the next pair's dispatch.
+        std::swap(filtered,prior_flow);std::swap(filtered_conf,prior_conf);std::swap(scene_flag,prior_scene);
+        prior_valid=true;
+        if(pair_hud)std::swap(hud_current,hud_previous);
+        hud_valid=pair_hud;cached=true;computed=false;
+    }
+    void clear_pair(){seeded=false;computed=false;cached=false;prior_valid=false;hud_valid=false;pair_hud=false;previous.reset();current.reset();}
     void reset(){hide();clear_pair();}
     // The explicit multithread lock protects only immediate-context commands.
     // DXGI/DComp calls (including Present) never run inside this outer lock.
@@ -382,7 +413,7 @@ API void* lf_engine_create(void* frame,uintptr_t hwnd,uint32_t pid,UINT enable_f
     }catch(...){msg(info,cap,"Native initialization exception");return nullptr;}
 }
 API int lf_engine_submit(void* e,void* frame){if(!e||!frame)return -2;return static_cast<Engine*>(e)->submit(*static_cast<lf::LocalRef*>(frame));}
-API int lf_engine_submit_tier(void* e,void* frame,UINT tier){if(!e||!frame)return -2;return static_cast<Engine*>(e)->submit(*static_cast<lf::LocalRef*>(frame),tier);}
+API int lf_engine_submit_v020(void* e,void* frame,UINT tier){if(!e||!frame)return -2;return static_cast<Engine*>(e)->submit(*static_cast<lf::LocalRef*>(frame),tier);}
 API int lf_engine_compatible(void* e,void* frame){
     if(!e||!frame)return 0;
     auto* p=static_cast<Engine*>(e);const auto& f=*static_cast<lf::LocalRef*>(frame);

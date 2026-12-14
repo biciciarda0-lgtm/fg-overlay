@@ -9,6 +9,8 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     defaults:
       run:
         working-directory: hlsl
@@ -17,6 +19,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Read package version
+        id: version
+        run: |
+          $line = Get-Content Cargo.toml | Where-Object { $_ -match '^version\s*=\s*"([^"]+)"' } | Select-Object -First 1
+          if (!$line -or $line -notmatch '^version\s*=\s*"([^"]+)"') { throw 'Missing package version' }
+          "version=$($Matches[1])" >> $env:GITHUB_OUTPUT
       - name: Build DX11 engine
         run: |
           cmake -S native -B native-build -A x64
@@ -29,7 +37,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Shader compilation failed' }
       - name: Compare shaders on software D3D11 (WARP)
         run: |
-          & ./native-build/Release/shader_test.exe native/tests/flow_v014_reference.hlsl native/tests/flow_v015_reference.hlsl native/tests/flow_v016_reference.hlsl native/tests/flow_v017_reference.hlsl native/tests/flow_v0181_reference.hlsl
+          & ./native-build/Release/shader_test.exe native/tests/flow_v014_reference.hlsl native/tests/flow_v015_reference.hlsl native/tests/flow_v016_reference.hlsl native/tests/flow_v017_reference.hlsl native/tests/flow_v0181_reference.hlsl native/tests/flow_v019_reference.hlsl
           if ($LASTEXITCODE -ne 0) { throw 'Shader regression failed' }
       - run: rustup update stable
       - uses: Swatinem/rust-cache@v2
@@ -44,6 +52,36 @@ jobs:
           Get-ChildItem dist | Select-Object Name,Length
       - uses: actions/upload-artifact@v4
         with:
-          name: larpfg-hlsl-v0.1.9-alpha-windows
+          name: larpfg-hlsl-v0.2.0-alpha-windows
           path: hlsl/dist/
           if-no-files-found: error
+  publish-alpha:
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/larpfg-hlsl' && needs.build.outputs.version == '0.2.0'
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: larpfg-hlsl-v0.2.0-alpha-windows
+          path: package
+      - name: Publish tested Windows ZIP as prerelease
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $tag = 'larpfg-hlsl-v0.2.0-alpha'
+          gh release view $tag --repo $env:GH_REPO *> $null
+          if ($LASTEXITCODE -eq 0) { Write-Host "Release already exists; leaving it unchanged."; exit 0 }
+          Compress-Archive -Path package/* -DestinationPath LarpFG-HLSL-v0.2.0-alpha.zip
+          $notes = @'
+          Experimental independent Windows X2 alpha (DX11 / HLSL / Rust).
+          Adaptive 8px detail, temporal motion hints, packed HUD history, local profiles and Present timing diagnostics.
+          Windows build and software WARP regression passed. Real GPU performance and game compatibility are not verified.
+          Extract the full archive and run larpfg-hlsl.exe. X3 and dual-GPU are not included.
+          '@
+          $notes | Set-Content release-notes.md -Encoding utf8
+          gh release create $tag LarpFG-HLSL-v0.2.0-alpha.zip --repo $env:GH_REPO --target $env:GITHUB_SHA --title 'LarpFG HLSL v0.2.0 Alpha' --notes-file release-notes.md --prerelease --latest=false
+          if ($LASTEXITCODE -ne 0) { throw 'GitHub prerelease publication failed; the build artifact remains available' }

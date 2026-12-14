@@ -10,6 +10,11 @@ Texture2D<float4> Motion : register(t6);
 Texture2D<float4> Confidence : register(t7);
 Texture2D<uint> SceneFlag : register(t8);
 Texture2D<float4> GlobalHint : register(t9);
+Texture2D<float4> PriorMotion : register(t10);
+Texture2D<float4> PriorConfidence : register(t11);
+Texture2D<uint> PriorScene : register(t12);
+Texture2D<float4> DetailMotion : register(t13);
+Texture2D<uint> HudHistory : register(t14);
 RWTexture2D<uint> CA : register(u0);
 RWTexture2D<uint> CB : register(u1);
 RWTexture2D<float4> Flow : register(u2);
@@ -20,7 +25,7 @@ RWTexture2D<float4> GlobalOut : register(u6);
 SamplerState LinearClamp : register(s0);
 cbuffer Params : register(b0) {
     uint4 dims; // output w,h; motion grid w,h
-    uint4 level; // Census: w,h,divisor,cache; other passes: w=quality tier
+    uint4 level; // Census: w,h,divisor,cache; other passes: x=history flags,y=debug,w=tier
 };
 float luminance(int2 p,bool first) {
     p=clamp(p,int2(0,0),int2(level.xy)-1);
@@ -466,6 +471,101 @@ float3 color_at(float2 p,bool first) {
 bool inside_image(float2 p) {
     return all(p>=0.0)&&all(p<=float2(dims.xy)-1.0);
 }
+// 0.2.0: a sparse 8x8 refinement grid. Motion is only proposed on a
+// discontinuity or when the base flow is unreliable. Keep all 16x16 base
+// vectors unchanged; expensive work is shared by the pixels in each subtile.
+// Flags: 1=previous pair flow, 2=previous HUD, 4=detail enabled, 8=current HUD.
+float detail_cost(float2 p,float2 d) {
+    float2 a=p-d*0.5,b=p+d*0.5;
+    if(!inside_image(a-2.0)||!inside_image(a+2.0)||
+       !inside_image(b-2.0)||!inside_image(b+2.0)) return 1e6;
+    float v=rgb_error(color_at(a,true),color_at(b,false));
+    v+=rgb_error(color_at(a+float2(2,0),true),color_at(b+float2(2,0),false));
+    v+=rgb_error(color_at(a+float2(-2,0),true),color_at(b+float2(-2,0),false));
+    v+=rgb_error(color_at(a+float2(0,2),true),color_at(b+float2(0,2),false));
+    v+=rgb_error(color_at(a+float2(0,-2),true),color_at(b+float2(0,-2),false));
+    return v*0.2;
+}
+void detail_try(float2 p,float2 d,float trust,inout float best,inout float2 bestMotion,inout float evidence) {
+    if(trust<0.55||dot(d,d)<4.0)return;
+    float score=detail_cost(p,d);
+    // Prefer current hypotheses over a tied historical one, and keep the
+    // output strictly invalid until a moving match beats the zero-motion score.
+    if(score<best){best=score;bestMotion=d;evidence=trust;}
+}
+[numthreads(8,8,1)]
+void Detail(uint3 id:SV_DispatchThreadID) {
+    uint2 detailSize=(dims.xy+7)/8;
+    if(any(id.xy>=detailSize))return;
+    Flow[id.xy]=0.0;
+    if(SceneFlag.Load(int3(0,0,0))!=0)return;
+    float2 p=min(float2(id.xy)*8.0+3.5,float2(dims.xy)-1.0);
+    int2 base=int2(floor((p+0.5)/16.0-0.5)),hi=int2(dims.zw)-1;
+    float4 m=motion_at(p);
+    float2 conf=confidence_at(p);
+    float4 cells[4];
+    float divergence=0;
+    [unroll] for(int k=0;k<4;++k) {
+        int2 q=clamp(base+int2(k%2,k/2),int2(0,0),hi);
+        cells[k]=Motion.Load(int3(q,0));
+        float4 diff=abs(cells[k]-m);divergence=max(divergence,max(max(diff.x,diff.y),max(diff.z,diff.w)));
+    }
+    bool history=false;
+    [branch] if((level.x&1u)!=0u)history=PriorScene.Load(int3(0,0,0))==0;
+    // Skip coherent, confident camera/background tiles. Historical candidates
+    // are only useful in the same difficult areas and must match CURRENT pixels.
+    if(divergence<2.0&&min(conf.x,conf.y)>=0.65)return;
+    float still=detail_cost(p,0.0);
+    if(still<0.035||still>=1e5)return;
+    float best=min(0.060,still-0.025),evidence=0;float2 winner=0.0;
+    [unroll] for(int k=0;k<4;++k) {
+        int2 q=clamp(base+int2(k%2,k/2),int2(0,0),hi);
+        float2 trust=Confidence.Load(int3(q,0)).xy;
+        detail_try(p,cells[k].xy,trust.x,best,winner,evidence);
+        if(any(abs(cells[k].xy+cells[k].zw)>0.5)||trust.y>trust.x+0.1)
+            detail_try(p,-cells[k].zw,trust.y,best,winner,evidence);
+    }
+    [branch] if(history) {
+        // Previous pair ends at A; its backward displacement is defined in
+        // that frame. Reproject to the estimated A position, then invert it.
+        float2 a=p-m.xy*0.5;
+        int2 q=clamp(int2(floor((a+0.5)/16.0)),int2(0,0),hi);
+        float4 prior=PriorMotion.Load(int3(q,0));
+        float2 trust=PriorConfidence.Load(int3(q,0)).xy;
+        detail_try(p,-prior.zw,trust.y,best,winner,evidence);
+    }
+    if(evidence==0.0)return;
+    // Bounded quarter-pixel local refinement, Quality only. No more than
+    // four additional candidates; choose strictly lower photometric error.
+    [branch] if(level.w==0u&&best>0.001) {
+        float2 origin=winner;float priorEvidence=evidence;
+        [unroll] for(int k=0;k<4;++k) {
+            float2 offset=k==0?float2(-0.25,0):k==1?float2(0.25,0):k==2?float2(0,-0.25):float2(0,0.25);
+            detail_try(p,origin+offset,priorEvidence,best,winner,evidence);
+        }
+    }
+    Flow[id.xy]=float4(winner,evidence,best);
+}
+// Four 4-bit ages in one R32_UINT texel. One lane owns all four pixels;
+// no UAV atomics, no full-resolution CPU memory, no stale mask after cuts.
+[numthreads(8,8,1)]
+void HudAge(uint3 id:SV_DispatchThreadID) {
+    if(any(id.xy>=(dims.xy+1)/2))return;
+    uint packed=0;
+    if(SceneFlag.Load(int3(0,0,0))==0) {
+        uint old=0;
+        if((level.x&2u)!=0u)old=HudHistory.Load(int3(id.xy,0));
+        [unroll] for(uint k=0;k<4;++k) {
+            uint2 p=id.xy*2+uint2(k%2,k/2);
+            if(all(p<dims.xy)) {
+                float3 delta=abs(A.Load(int3(p,0)).rgb-B.Load(int3(p,0)).rgb);
+                uint age=max(delta.r,max(delta.g,delta.b))<=0.004?min(15u,((old>>(4*k))&15u)+1u):0u;
+                packed|=age<<(4*k);
+            }
+        }
+    }
+    SceneOut[id.xy]=packed;
+}
 void try_boundary_motion(float2 p,float2 d,float trust,inout float best,inout float3 result) {
     if(trust<0.55||dot(d,d)<4.0) return;
     float2 pa=p-d*0.5,pb=p+d*0.5;
@@ -495,10 +595,10 @@ bool boundary_resolve(float2 p,float4 m,float3 a,float3 b,float baselineError,ou
     float4 h3=Motion.Load(int3(clamp(base+int2(1,1),int2(0,0),hi),0));
     // Coherent camera motion does not need the additional search.
     float4 spread=max(max(abs(h0-m),abs(h1-m)),max(abs(h2-m),abs(h3-m)));
-    if(max(max(spread.x,spread.y),max(spread.z,spread.w))<2.0) return false;
+    bool discontinuous=max(max(spread.x,spread.y),max(spread.z,spread.w))>=2.0;
     float best=min(0.028,baselineError*0.35);
     float initial=best;
-    [unroll] for(int k=0;k<4;++k) {
+    [branch] if(discontinuous) { [unroll] for(int k=0;k<4;++k) {
         int2 q=clamp(base+int2(k%2,k/2),int2(0,0),hi);
         float4 h=k==0?h0:k==1?h1:k==2?h2:h3;
         float2 trust=Confidence.Load(int3(q,0)).xy;
@@ -506,6 +606,11 @@ bool boundary_resolve(float2 p,float4 m,float3 a,float3 b,float baselineError,ou
         // A non-reciprocal backward vector may describe the other surface.
         if(any(abs(h.xy+h.zw)>0.5)||trust.y>trust.x+0.1)
             try_boundary_motion(p,-h.zw,trust.y,best,result);
+    }}
+    // Existing accepted predictions win ties; refine only an unresolved pixel.
+    [branch] if(best==initial&&(level.x&4u)!=0u) {
+        float4 detail=DetailMotion.Load(int3(int2(p)/8,0));
+        try_boundary_motion(p,detail.xy,detail.z,best,result);
     }
     return best<initial;
 }
@@ -517,6 +622,11 @@ void Warp(uint3 id:SV_DispatchThreadID) {
         Image[id.xy]=float4(color_at(p,false),1);return;
     }
     float4 m=motion_at(p);
+    [branch] if(level.y!=0u) {
+        float2 trust=confidence_at(p);
+        float3 visual=float3(saturate(0.5+m.x/64.0),saturate(0.5+m.y/64.0),saturate(min(trust.x,trust.y)));
+        Image[id.xy]=float4(lerp(color_at(p,false),visual,0.60),1);return;
+    }
     // Exactly zero motion is a common case in UI, menus, and static scenery.
     // It reduces the existing warp formula to two color samples.
     [branch] if(all(m==0.0)) {
@@ -533,6 +643,11 @@ void Warp(uint3 id:SV_DispatchThreadID) {
     float3 originalA=A.Load(int3(id.xy,0)).rgb,originalB=B.Load(int3(id.xy,0)).rgb;
     float3 stationary=abs(originalA-originalB);
     [branch] if(max(stationary.r,max(stationary.g,stationary.b))<=0.004) {
+        [branch] if((level.x&8u)!=0u) {
+            uint packed=HudHistory.Load(int3(id.xy/2,0));
+            uint shift=4*((id.y%2)*2+id.x%2);
+            if(((packed>>shift)&15u)>=7u){Image[id.xy]=float4(originalB,1);return;}
+        }
         int2 q=clamp(int2(id.xy)+int2(1,1),int2(0,0),int2(dims.xy)-1);
         float3 edge=abs(originalB-B.Load(int3(q,0)).rgb);
         if(max(edge.r,max(edge.g,edge.b))<=0.12) {

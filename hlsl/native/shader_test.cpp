@@ -29,7 +29,7 @@ struct Texture{
     UINT w=0,h=0,bpp=0;
 };
 struct Params{UINT w,h,gw,gh,lw,lh,divisor,cached;};
-using Shaders=std::array<ComPtr<ID3D11ComputeShader>,7>;
+using Shaders=std::array<ComPtr<ID3D11ComputeShader>,9>;
 struct Result{
     std::array<Bytes,4> descriptors;
     Bytes raw,median,output,confidence;
@@ -56,12 +56,12 @@ struct Harness{
     }
     Shaders optimized(){
         return {shader(shader_Census,sizeof(shader_Census)),shader(shader_GlobalPredict,sizeof(shader_GlobalPredict)),shader(shader_Match,sizeof(shader_Match)),
-                shader(shader_Median,sizeof(shader_Median)),shader(shader_SceneGate,sizeof(shader_SceneGate)),shader(shader_Warp,sizeof(shader_Warp)),shader(shader_GlobalResolve,sizeof(shader_GlobalResolve))};
+                shader(shader_Median,sizeof(shader_Median)),shader(shader_SceneGate,sizeof(shader_SceneGate)),shader(shader_Warp,sizeof(shader_Warp)),shader(shader_GlobalResolve,sizeof(shader_GlobalResolve)),shader(shader_Detail,sizeof(shader_Detail)),shader(shader_HudAge,sizeof(shader_HudAge))};
     }
-    Shaders reference(const wchar_t* path,bool global){
+    Shaders reference(const wchar_t* path,bool global,bool parallel=false){
         Shaders shaders;
-        const char* entries[]={"Census","GlobalPredict","Match","Median","SceneGate","Warp"};
-        for(size_t i=0;i<6;++i){
+        const char* entries[]={"Census","GlobalPredict","Match","Median","SceneGate","Warp","GlobalResolve"};
+        for(size_t i=0;i<(parallel?7u:6u);++i){
             if(i==1&&!global)continue;
             ComPtr<ID3DBlob> code,errors;
             HRESULT hr=D3DCompileFromFile(path,nullptr,nullptr,entries[i],"cs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,&errors);
@@ -86,10 +86,10 @@ struct Harness{
         ctx->UpdateSubresource(constants.Get(),0,nullptr,&p,0,0);
         ID3D11Buffer* cb=constants.Get();ID3D11SamplerState* s=sampler.Get();
         ctx->CSSetShader(shader,nullptr,0);ctx->CSSetConstantBuffers(0,1,&cb);ctx->CSSetSamplers(0,1,&s);
-        ctx->CSSetShaderResources(0,10,srvs);ctx->CSSetUnorderedAccessViews(0,7,uavs,nullptr);
+        ctx->CSSetShaderResources(0,15,srvs);ctx->CSSetUnorderedAccessViews(0,7,uavs,nullptr);
         ctx->Dispatch((x+7)/8,(y+7)/8,1);
-        ID3D11ShaderResourceView* noneS[10]={};ID3D11UnorderedAccessView* noneU[7]={};
-        ctx->CSSetShaderResources(0,10,noneS);ctx->CSSetUnorderedAccessViews(0,7,noneU,nullptr);
+        ID3D11ShaderResourceView* noneS[15]={};ID3D11UnorderedAccessView* noneU[7]={};
+        ctx->CSSetShaderResources(0,15,noneS);ctx->CSSetUnorderedAccessViews(0,7,noneU,nullptr);
         ctx->CSSetShader(nullptr,nullptr,0);
     }
     Bytes read(const Texture& t){
@@ -104,7 +104,8 @@ struct Harness{
     // Isolate Warp from flow estimation with a controlled, discontinuous
     // motion grid. This tests the actual compiled HLSL, not a CPU reimplementation.
     Bytes warp_only(const Shaders& sh,UINT w,UINT h,const Bytes& a,const Bytes& b,
-                    const Bytes& vectors,const Bytes& confidence,UINT tier){
+                    const Bytes& vectors,const Bytes& confidence,UINT tier,const Bytes* previousVectors=nullptr,
+                    const Bytes* previousConfidence=nullptr,bool priorCut=false,Bytes* detailRead=nullptr){
         const UINT gw=(w+15)/16,gh=(h+15)/16;
         const auto rgba=DXGI_FORMAT_R8G8B8A8_UNORM,mv=DXGI_FORMAT_R32G32B32A32_FLOAT;
         Bytes clearFlag(4,0);
@@ -112,10 +113,32 @@ struct Harness{
         auto motion=make(gw,gh,mv,16,false,&vectors),conf=make(gw,gh,mv,16,false,&confidence);
         auto flag=make(1,1,DXGI_FORMAT_R32_UINT,4,false,&clearFlag),out=make(w,h,rgba,4,true);
         Params p{w,h,gw,gh,0,0,0,tier};
-        ID3D11ShaderResourceView* srvs[10]={A.srv.Get(),B.srv.Get(),nullptr,nullptr,nullptr,nullptr,motion.srv.Get(),conf.srv.Get(),flag.srv.Get()};
+        auto detail=make((w+7)/8,(h+7)/8,mv,16,true);
+        if(sh[7]&&previousVectors&&previousConfidence){
+            Bytes priorFlag(4,0);priorFlag[0]=priorCut?1:0;
+            auto prior=make(gw,gh,mv,16,false,previousVectors),priorConf=make(gw,gh,mv,16,false,previousConfidence);
+            auto prevScene=make(1,1,DXGI_FORMAT_R32_UINT,4,false,&priorFlag);
+            p.lw=1|4;
+            ID3D11ShaderResourceView* detailS[15]={A.srv.Get(),B.srv.Get(),nullptr,nullptr,nullptr,nullptr,motion.srv.Get(),conf.srv.Get(),flag.srv.Get(),nullptr,prior.srv.Get(),priorConf.srv.Get(),prevScene.srv.Get()};
+            ID3D11UnorderedAccessView* detailU[7]={nullptr,nullptr,detail.uav.Get()};
+            pass(sh[7].Get(),(w+7)/8,(h+7)/8,p,detailS,detailU);
+            if(detailRead)*detailRead=read(detail);
+        }
+        ID3D11ShaderResourceView* srvs[15]={A.srv.Get(),B.srv.Get(),nullptr,nullptr,nullptr,nullptr,motion.srv.Get(),conf.srv.Get(),flag.srv.Get(),nullptr,nullptr,nullptr,nullptr,p.lw?detail.srv.Get():nullptr};
         ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,nullptr,out.uav.Get()};
         pass(sh[5].Get(),w,h,p,srvs,uavs);
         return read(out);
+    }
+    Bytes hud_age(const Shaders& sh,UINT w,UINT h,const Bytes& a,const Bytes& b,const Bytes* prior,bool cut){
+        UINT qw=(w+1)/2,qh=(h+1)/2;
+        const auto rgba=DXGI_FORMAT_R8G8B8A8_UNORM,ui=DXGI_FORMAT_R32_UINT;
+        Bytes scene(4,0);scene[0]=cut?1:0;
+        auto A=make(w,h,rgba,4,false,&a),B=make(w,h,rgba,4,false,&b);
+        auto flag=make(1,1,ui,4,false,&scene),old=make(qw,qh,ui,4,false,prior),out=make(qw,qh,ui,4,true);
+        Params p{w,h,(w+15)/16,(h+15)/16,prior?2u:0u,0,0,0};
+        ID3D11ShaderResourceView* srvs[15]={A.srv.Get(),B.srv.Get(),nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,flag.srv.Get(),nullptr,nullptr,nullptr,nullptr,nullptr,prior?old.srv.Get():nullptr};
+        ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,nullptr,nullptr,nullptr,out.uav.Get()};
+        pass(sh[8].Get(),qw,qh,p,srvs,uavs);return read(out);
     }
     Result run(const Shaders& sh,UINT w,UINT h,const Bytes& a,const Bytes& b,UINT tier=0){
         const auto rgba=DXGI_FORMAT_R8G8B8A8_UNORM,desc=DXGI_FORMAT_R32_UINT,mv=DXGI_FORMAT_R32G32B32A32_FLOAT;
@@ -132,7 +155,7 @@ struct Harness{
             UINT lw=(w+divisor-1)/divisor,lh=(h+divisor-1)/divisor;
             auto& x=divisor==8?ca:fa;auto& y=divisor==8?cb:fb;
             Params p{w,h,gw,gh,lw,lh,divisor,0};
-            ID3D11ShaderResourceView* srvs[10]={A.srv.Get(),B.srv.Get()};
+            ID3D11ShaderResourceView* srvs[15]={A.srv.Get(),B.srv.Get()};
             ID3D11UnorderedAccessView* uavs[7]={x.uav.Get(),y.uav.Get()};
             pass(sh[0].Get(),lw,lh,p,srvs,uavs);
             // Exercise the normal cached-previous path too (slot u0 is null).
@@ -140,32 +163,46 @@ struct Harness{
         }
         Params p{w,h,gw,gh,0,0,0,tier};
         if(has_global){
-            ID3D11ShaderResourceView* srvs[10]={A.srv.Get(),B.srv.Get(),nullptr,nullptr,fa.srv.Get(),fb.srv.Get()};
+            ID3D11ShaderResourceView* srvs[15]={A.srv.Get(),B.srv.Get(),nullptr,nullptr,fa.srv.Get(),fb.srv.Get()};
             ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,sh[6]?candidates.uav.Get():global.uav.Get()};
             pass(sh[1].Get(),sh[6]?32:1,1,p,srvs,uavs);
             if(sh[6]){
-                ID3D11ShaderResourceView* resolveS[10]={nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,candidates.srv.Get()};
+                ID3D11ShaderResourceView* resolveS[15]={nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,candidates.srv.Get()};
                 ID3D11UnorderedAccessView* resolveU[7]={nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,global.uav.Get()};
                 pass(sh[6].Get(),1,1,p,resolveS,resolveU);
             }
         }
         {
-            ID3D11ShaderResourceView* srvs[10]={A.srv.Get(),B.srv.Get(),ca.srv.Get(),cb.srv.Get(),fa.srv.Get(),fb.srv.Get(),nullptr,nullptr,nullptr,has_global?global.srv.Get():nullptr};
+            ID3D11ShaderResourceView* srvs[15]={A.srv.Get(),B.srv.Get(),ca.srv.Get(),cb.srv.Get(),fa.srv.Get(),fb.srv.Get(),nullptr,nullptr,nullptr,has_global?global.srv.Get():nullptr};
             ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,raw.uav.Get(),nullptr,quality?raw_conf.uav.Get():nullptr};
             pass(sh[2].Get(),gw,gh,p,srvs,uavs);
         }
         {
-            ID3D11ShaderResourceView* srvs[10]={nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,raw.srv.Get(),quality?raw_conf.srv.Get():nullptr};
+            ID3D11ShaderResourceView* srvs[15]={nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,raw.srv.Get(),quality?raw_conf.srv.Get():nullptr};
             ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,median.uav.Get(),nullptr,quality?filtered_conf.uav.Get():nullptr};
             pass(sh[3].Get(),gw,gh,p,srvs,uavs);
         }
         if(quality){
-            ID3D11ShaderResourceView* srvs[10]={nullptr,nullptr,ca.srv.Get(),cb.srv.Get(),nullptr,nullptr,median.srv.Get(),filtered_conf.srv.Get()};
+            ID3D11ShaderResourceView* srvs[15]={nullptr,nullptr,ca.srv.Get(),cb.srv.Get(),nullptr,nullptr,median.srv.Get(),filtered_conf.srv.Get()};
             ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,nullptr,nullptr,nullptr,flag.uav.Get()};
             pass(sh[4].Get(),1,1,p,srvs,uavs);
         }
+        auto detail=make((w+7)/8,(h+7)/8,mv,16,true),hud=make((w+1)/2,(h+1)/2,desc,4,true);
+        if(sh[7]&&tier<2){
+            p.lw|=4;
+            ID3D11ShaderResourceView* srvs[15]={A.srv.Get(),B.srv.Get(),nullptr,nullptr,nullptr,nullptr,median.srv.Get(),filtered_conf.srv.Get(),flag.srv.Get()};
+            ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,detail.uav.Get()};
+            pass(sh[7].Get(),(w+7)/8,(h+7)/8,p,srvs,uavs);
+        }
+        if(sh[8]&&tier==0){
+            p.lw|=8;
+            ID3D11ShaderResourceView* srvs[15]={A.srv.Get(),B.srv.Get(),nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,flag.srv.Get()};
+            ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,nullptr,nullptr,nullptr,hud.uav.Get()};
+            pass(sh[8].Get(),(w+1)/2,(h+1)/2,p,srvs,uavs);
+        }
         {
-            ID3D11ShaderResourceView* srvs[10]={A.srv.Get(),B.srv.Get(),nullptr,nullptr,nullptr,nullptr,median.srv.Get(),quality?filtered_conf.srv.Get():nullptr,quality?flag.srv.Get():nullptr};
+            ID3D11ShaderResourceView* srvs[15]={A.srv.Get(),B.srv.Get(),nullptr,nullptr,nullptr,nullptr,median.srv.Get(),quality?filtered_conf.srv.Get():nullptr,quality?flag.srv.Get():nullptr,
+                nullptr,nullptr,nullptr,nullptr,(p.lw&4)?detail.srv.Get():nullptr,(p.lw&8)?hud.srv.Get():nullptr};
             ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,nullptr,output.uav.Get()};
             pass(sh[5].Get(),w,h,p,srvs,uavs);
         }
@@ -259,9 +296,51 @@ int wmain(int argc,wchar_t** argv){
     ticket.invalidate();
     if(!ticket.needs_copy(1))return 1; // terminal Present, focus loss, or reset
     std::puts("Present ticket regression passed (pure state, not native DXGI timing).");
-    if(argc!=6){std::fprintf(stderr,"usage: shader_test <v014.hlsl> <v015.hlsl> <v016.hlsl> <v017.hlsl> <v0181.hlsl>\n");return 2;}
+    if(argc!=7){std::fprintf(stderr,"usage: shader_test <v014.hlsl> <v015.hlsl> <v016.hlsl> <v017.hlsl> <v0181.hlsl> <v019.hlsl>\n");return 2;}
     try{
-        Harness h;auto ref=h.reference(argv[1],false),prior=h.reference(argv[2],true),latest=h.reference(argv[3],true),v017=h.reference(argv[4],true),v0181=h.reference(argv[5],true),opt=h.optimized();
+        Harness h;auto ref=h.reference(argv[1],false),prior=h.reference(argv[2],true),latest=h.reference(argv[3],true),v017=h.reference(argv[4],true),v0181=h.reference(argv[5],true),v019=h.reference(argv[6],true,true),opt=h.optimized();
+        // GPU-only temporal detail path: deliberately unreliable current
+        // flow (4px) versus correct prior 8px. Revalidation must recover
+        // the known midpoint; a scene cut must suppress all prior evidence.
+        {
+            const UINT w=97,hg=65,gw=(w+15)/16,gh=(hg+15)/16;
+            auto a=pattern(w,hg),b=shifted(a,w,hg,8,0),expected=shifted(a,w,hg,4,0);
+            Bytes vectors(size_t(gw)*gh*16),prior(vectors.size()),conf(vectors.size()),priorConf(vectors.size());
+            for(size_t i=0;i<vectors.size();i+=16){
+                float v[4]={4,0,-4,0},correct[4]={8,0,-8,0},weak[4]={0.5f,0.5f,0,0},strong[4]={1,1,0,0};
+                std::memcpy(vectors.data()+i,v,16);std::memcpy(prior.data()+i,correct,16);
+                std::memcpy(conf.data()+i,weak,16);std::memcpy(priorConf.data()+i,strong,16);
+            }
+            Bytes detail,cutDetail;
+            auto old=h.warp_only(v019,w,hg,a,b,vectors,conf,0);
+            auto improved=h.warp_only(opt,w,hg,a,b,vectors,conf,0,&prior,&priorConf,false,&detail);
+            auto rejected=h.warp_only(opt,w,hg,a,b,vectors,conf,0,&prior,&priorConf,true,&cutDetail);
+            size_t matches=0;
+            for(size_t i=0;i<detail.size();i+=16){float v[4];std::memcpy(v,detail.data()+i,16);matches+=v[2]>0.55f&&std::abs(v[0]-8.0f)<0.01f;}
+            double before=mae(old,expected,w,hg,12),after=mae(improved,expected,w,hg,12);
+            std::printf("temporal 8x8: MAE before=%.3f after=%.3f valid subtiles=%zu cut delta=%d\n",before,after,matches,max_delta(old,rejected));
+            if(matches<10||after>=before*0.85||max_delta(old,rejected)>1||
+                std::any_of(cutDetail.begin(),cutDetail.end(),[](uint8_t x){return x!=0;}))return 1;
+        }
+        {
+            const UINT w=9,hg=7;
+            auto a=pattern(w,hg);Bytes previous;
+            for(int n=1;n<=9;++n){
+                auto next=h.hud_age(opt,w,hg,a,a,n==1?nullptr:&previous,false);
+                uint32_t packed=0;std::memcpy(&packed,next.data(),4);
+                if(packed!=uint32_t(n)*0x1111u)return 1;
+                previous=std::move(next);
+            }
+            auto changed=a;changed[0]^=255;
+            auto next=h.hud_age(opt,w,hg,a,changed,&previous,false);
+            uint32_t packed=0;std::memcpy(&packed,next.data(),4);
+            if(packed!=0xaaa0u)return 1;
+            auto cut=h.hud_age(opt,w,hg,a,a,&next,true);
+            auto reset=h.hud_age(opt,w,hg,a,a,nullptr,false);
+            std::memcpy(&packed,reset.data(),4);
+            if(packed!=0x1111u||std::any_of(cut.begin(),cut.end(),[](uint8_t b){return b!=0;}))return 1;
+            std::puts("Temporal HUD age: accumulation, changed pixel, cut and reseed passed on odd dimensions.");
+        }
         // A synthetic seam in the estimated flow: true translation on both
         // sides, but one half of the motion grid was misclassified as static.
         // Neighbor hypotheses should recover the correct intermediate color.
@@ -332,7 +411,9 @@ int wmain(int argc,wchar_t** argv){
                     old.hint[0]==now.hint[0]&&old.hint[1]==now.hint[1]&&
                     std::abs(old.hint[2]-now.hint[2])<=0.00001f&&std::abs(old.hint[3]-now.hint[3])<=0.00001f;
             };
-            bool parallel_equal=same_flow(oldQ,o)&&same_flow(oldB,balanced)&&same_flow(oldP,fast);
+            auto prevQ=h.run(v019,c.w,c.h,a,b,0),prevB=h.run(v019,c.w,c.h,a,b,1),prevP=h.run(v019,c.w,c.h,a,b,2);
+            bool parallel_equal=same_flow(oldQ,o)&&same_flow(oldB,balanced)&&same_flow(oldP,fast)
+                &&same_flow(prevQ,o)&&same_flow(prevB,balanced)&&same_flow(prevP,fast)&&max_delta(prevP.output,fast.output)<=1;
             std::printf("%s: parallel predictor parity=%d performance output delta=%d\n",c.name,int(parallel_equal),max_delta(oldP.output,fast.output));
             const bool desc=r.descriptors==o.descriptors&&p.descriptors==o.descriptors&&l.descriptors==o.descriptors,raw=same_motion(r.raw,o.raw);
             const bool med=same_motion(r.median,o.median);
@@ -356,7 +437,9 @@ int wmain(int argc,wchar_t** argv){
                 std::printf("%s: tier MAE quality=%.3f balanced=%.3f performance=%.3f, performance hint=(%.1f,%.1f)\n",c.name,new_err,balanced_err,fast_err,fast.hint[0]*4,fast.hint[1]*4);
                 ok=ok&&balanced.scene==0&&balanced_err<=new_err+0.5;
                 ok=ok&&new_err<=mae(oldQ.output,expected,c.w,c.h,margin)+0.10
-                      &&balanced_err<=mae(oldB.output,expected,c.w,c.h,margin)+0.10;
+                      &&balanced_err<=mae(oldB.output,expected,c.w,c.h,margin)+0.10
+                      &&new_err<=mae(prevQ.output,expected,c.w,c.h,margin)+0.10
+                      &&balanced_err<=mae(prevB.output,expected,c.w,c.h,margin)+0.10;
                 // Initial v0.1.8's sparse global samples lost fractional
                 // motion. Require Performance to preserve both exact AND
                 // non-multiple-of-four coherent camera quality.
@@ -438,7 +521,9 @@ int wmain(int argc,wchar_t** argv){
                 ok=ok&&new_core<=region_mae(oldQ.output,ground,c.w,mx+10,my+10,mx+side-10,my+side-10)+0.15
                     &&new_region<=region_mae(oldQ.output,ground,c.w,x0,y0,x1,y1)+0.15
                     &&bal_core<=region_mae(oldB.output,ground,c.w,mx+10,my+10,mx+side-10,my+side-10)+0.15
-                    &&bal_roi<=region_mae(oldB.output,ground,c.w,x0,y0,x1,y1)+0.15;
+                    &&bal_roi<=region_mae(oldB.output,ground,c.w,x0,y0,x1,y1)+0.15
+                    &&new_region<=region_mae(prevQ.output,ground,c.w,x0,y0,x1,y1)+0.15
+                    &&bal_roi<=region_mae(prevB.output,ground,c.w,x0,y0,x1,y1)+0.15;
                 // The reduced tier must retain the v0.1.7 independent-object
                 // gain, not merely pass by falling back to its older baseline.
                 ok=ok&&fast.scene==0&&fast_core<=old_core*0.80&&fast_roi<=old_region+0.5;
