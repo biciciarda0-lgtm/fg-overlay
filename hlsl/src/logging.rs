@@ -75,7 +75,7 @@ mod tests {
 
 /// All counters are monotonically increasing within one capture session.
 /// Rates are observed host-side Presents/captures, not measured display FPS.
-pub const COUNTERS: [&str; 28] = [
+pub const COUNTERS: [&str; 34] = [
     "captured", "accepted", "real_presents", "mid_presents_incl_duplicates",
     "limited", "capture_drops", "overwritten", "mid_skips", "real_skips",
     "gpu_busy", "mid_gpu_wait", "present_busy", "budget_skips", "deadline_skips",
@@ -83,12 +83,64 @@ pub const COUNTERS: [&str; 28] = [
     "mid_dispatches", "probe_dispatches", "output_slot_busy", "mid_expired_after_dispatch",
     "pending_reseeds", "superseded_before_dispatch", "stale_captures",
     "real_busy_attempts", "mid_busy_attempts", "native_submit_late",
+    "real_credit_miss", "mid_credit_miss", "real_still_drawing", "mid_still_drawing",
+    "credit_wakes", "real_native_expired",
 ];
 const SUMMARY_SECONDS: f64 = 10.0;
 const EVENT_SECONDS: f64 = 3.0;
 type Counts = [u64; COUNTERS.len()];
 
+// First 20 entries match native/engine.cpp Stage. Negative means no
+// observation for this attempt. Host times overlap and must not be summed.
+pub const NATIVE: usize = 20;
+pub type Trace = [f64; NATIVE];
+const NAMES: [&str; NATIVE + 3] = [
+    "capture_lock_wait", "capture_lock_hold", "capture_setup", "capture_copy",
+    "capture_flush", "capture_gpu_fresh", "submit_lock_wait", "submit_lock_hold",
+    "compute_flush", "present_lock_wait", "present_lock_hold", "get_buffer",
+    "present_setup", "present_copy", "present_gpu_fresh", "present_call",
+    "credit_check", "event_check", "metrics_lock_wait", "metrics_lock_hold",
+    "credit_wait", "drawing_backoff", "gpu_query_wait",
+];
+#[derive(Default, Clone, Copy)]
+struct Measure { n: u64, sum: f64, peak: f64 }
+impl Measure {
+    fn push(&mut self, ms: f64) {
+        if ms.is_finite() && ms >= 0. {
+            self.n += 1;
+            self.sum += ms;
+            self.peak = self.peak.max(ms);
+        }
+    }
+}
+#[derive(Default)]
+pub struct PathStats([Measure; NAMES.len()]);
+impl PathStats {
+    pub fn observe(&mut self, values: &Trace) {
+        for (m, &v) in self.0.iter_mut().zip(values) { m.push(v); }
+    }
+    pub fn sleep(&mut self, kind: crate::scheduler::Sleep, duration: Duration) {
+        use crate::scheduler::Sleep::*;
+        let i = match kind { Credit => 0, Drawing => 1, Query => 2, Idle => return };
+        self.0[NATIVE + i].push(duration.as_secs_f64() * 1000.);
+    }
+    fn merge(&mut self, other: &Self) {
+        for (m, v) in self.0.iter_mut().zip(&other.0) {
+            m.n += v.n;
+            m.sum += v.sum;
+            m.peak = m.peak.max(v.peak);
+        }
+    }
+    fn describe(&self, out: &mut String) {
+        for (name, m) in NAMES.into_iter().zip(&self.0) {
+            if m.n == 0 { out.push_str(&format!(" {name}_n=0")); }
+            else { out.push_str(&format!(" {name}_n/avg/max_ms={}/{:.4}/{:.4}", m.n, m.sum / m.n as f64, m.peak)); }
+        }
+    }
+}
+
 pub struct Snapshot {
+    pub path: PathStats,
     pub counts: Counts,
     pub peaks: [f64; 3],
     pub active: bool,
@@ -123,6 +175,7 @@ impl StageStats {
     }
 }
 struct Window {
+    path: PathStats,
     seconds: f64,
     counts: Counts,
     peaks: [f64; 3],
@@ -135,7 +188,7 @@ struct Window {
 }
 impl Default for Window {
     fn default() -> Self {
-        Self { seconds: 0., counts: [0; COUNTERS.len()], peaks: [0.; 3],
+        Self { path: PathStats::default(), seconds: 0., counts: [0; COUNTERS.len()], peaks: [0.; 3],
             min: [f64::INFINITY; 5], max: [0.; 5], rate_samples: 0, changes: 0,
             stages: [StageStats::default(); 3], invalid_pairs: 0 }
     }
@@ -173,6 +226,7 @@ impl Window {
             self.peaks[0], self.peaks[1], self.peaks[2], self.invalid_pairs));
         // Tier-specific statistics are based only on distinct batches observed by the
         // one-second sampler, not every GPU pair. Never mix tiers or repeat stale IDs.
+        self.path.describe(&mut out);
         for (tier, stages) in self.stages.iter().enumerate() {
             out.push_str(&stages.describe(tier));
         }
@@ -204,6 +258,8 @@ impl Report {
         if let Some(s) = sample { self.last_pair = Some((snap.counts[15], s.id)); }
         let state = (snap.active, snap.tier, snap.status);
         let changed = self.state.as_ref() != Some(&state);
+        self.window.path.merge(&snap.path);
+        self.session.path.merge(&snap.path);
         self.window.add(dt, delta, snap.peaks, changed, sample);
         self.session.add(dt, delta, snap.peaks, changed, sample);
         let mut lines = Vec::new();
@@ -234,7 +290,25 @@ mod report_tests {
     use super::*;
     fn snapshot(n: u64, peak: f64, tier: &'static str) -> Snapshot {
         let mut counts = [0; COUNTERS.len()]; counts[0] = n; counts[2] = n; counts[3] = n / 2;
-        Snapshot { counts, peaks: [peak, peak, peak], active: true, tier, status: "running".into(), detail: "latest=ok".into() }
+        Snapshot { path: PathStats::default(), counts, peaks: [peak, peak, peak], active: true, tier, status: "running".into(), detail: "latest=ok".into() }
+    }
+    #[test]
+    fn path_samples_include_only_observations_and_keep_partial_peaks() {
+        let mut report = Report::default();
+        let mut a = snapshot(1, 0., "balanced");
+        let mut values = [-1.; NATIVE];
+        values[0] = 3.;
+        a.path.observe(&values);
+        a.path.sleep(crate::scheduler::Sleep::Credit, Duration::from_millis(4));
+        report.record(10., a, None, false);
+        let mut b = snapshot(2, 0., "balanced");
+        values[0] = 0.;
+        b.path.observe(&values);
+        let lines = report.record(1., b, None, true);
+        assert!(lines[0].contains("credit_wait_n=0"));
+        assert!(lines[1].contains("credit_wait_n/avg/max_ms=1/4.0000/4.0000"));
+        assert!(lines[1].contains("capture_lock_wait_n/avg/max_ms=2/1.5000/3.0000"));
+        assert!(lines[1].contains("present_call_n=0"));
     }
     #[test]
     fn ten_second_summary_and_final_partial_keep_deltas_and_peaks() {

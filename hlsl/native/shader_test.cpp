@@ -17,6 +17,7 @@
 #include <utility>
 #include "compiled_shaders.h"
 #include "present_ticket.h"
+#include "output_wait.h"
 #include "compute_pipeline.h"
 using Microsoft::WRL::ComPtr;
 using Bytes=std::vector<uint8_t>;
@@ -396,6 +397,24 @@ int wmain(int argc,wchar_t** argv){
     const lf::HostDeadline deadline(750,start);
     if(deadline.expired(start+std::chrono::microseconds(749))||
        !deadline.expired(start+std::chrono::microseconds(750)))return 1;
+    {
+        lf::Wake wake;
+        lf::OutputCredit credit{CreateEventW(nullptr,FALSE,FALSE,nullptr)};
+        if(!credit.handle||credit.acquire()!=3||wake.wait(250,&credit)!=0)return 1;
+        SetEvent(credit.handle);
+        wake.signal(); // simultaneous capture/stop wins without losing credit
+        if(wake.wait(1000,&credit)!=1||credit.held)return 1;
+        if(wake.wait(1000,&credit)!=2||!credit.held)return 1;
+        if(WaitForSingleObject(credit.handle,0)!=WAIT_TIMEOUT)return 1;
+        // Cancellation, a newer ticket or STILL_DRAWING must reuse this grant.
+        if(credit.acquire()!=1||credit.acquire()!=1)return 1;
+        credit.presented();
+        if(credit.acquire()!=3)return 1;
+        SetEvent(credit.handle);
+        if(credit.acquire()!=1||!credit.held)return 1;
+        CloseHandle(credit.handle);
+        std::puts("Output credit regression passed (Win32 auto-reset events, simulated DXGI).");
+    }
     lf::PresentTicket ticket;
     if(!ticket.needs_copy(0))return 1;
     ticket.copied(0);

@@ -219,7 +219,7 @@ int main(int argc,char** argv){
         if(!log_file)throw std::runtime_error("Extract to a writable directory for larpfg-benchmark.log");
         SYSTEMTIME t{};GetSystemTime(&t);
         std::ostringstream header;
-        header<<"LarpFG HLSL 0.2.4 Alpha | UTC "<<t.wYear<<'-'<<t.wMonth<<'-'<<t.wDay<<' '
+        header<<"LarpFG HLSL 0.2.6 Alpha | UTC "<<t.wYear<<'-'<<t.wMonth<<'-'<<t.wDay<<' '
               <<t.wHour<<':'<<t.wMinute<<':'<<t.wSecond;
         emit(header.str());
         emit("Isolated synthetic compute only. Excludes WGC, game FPS, Present, scanout and input latency. WGC adapter may differ.");

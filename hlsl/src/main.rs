@@ -5,8 +5,9 @@ mod budget;
 mod scheduler;
 mod profiles;
 mod timing;
-use pacing::{SourceLimiter,SourceClock,retry_delay,SlotAction};
-use scheduler::{Decision,Slot,Work};
+use pacing::{SourceLimiter,SourceClock,SlotAction};
+use scheduler::{Decision,Slot,Work,OutputGate,Sleep};
+use logging::{Trace,NATIVE};
 use budget::{BudgetController,Profile,Tier};
 use eframe::egui;
 use std::{ffi::{c_void,c_char},sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},thread,time::{Duration,Instant}};
@@ -23,21 +24,21 @@ struct Api{
     active:unsafe extern "C" fn(usize,u32)->i32,
     producer_create:unsafe extern "C" fn()->Ptr,
     producer_destroy:Destroy,
-    producer_push:unsafe extern "C" fn(Ptr,Ptr,Ptr,u32,u32,*mut f64)->Ptr,
+    producer_push:unsafe extern "C" fn(Ptr,Ptr,Ptr,u32,u32,*mut f64,*mut f64)->Ptr,
     frame_release:Destroy,
     engine_create:unsafe extern "C" fn(Ptr,usize,u32,u32,*mut c_char,i32)->Ptr,
-    engine_submit:unsafe extern "C" fn(Ptr,Ptr,u32,u32)->i32,
+    engine_submit:unsafe extern "C" fn(Ptr,Ptr,u32,u32,*mut f64)->i32,
     engine_compatible:unsafe extern "C" fn(Ptr,Ptr)->i32,
     engine_poll:unsafe extern "C" fn(Ptr)->i32,
-    engine_draw_mid:unsafe extern "C" fn(Ptr,u64,*mut f64,u32)->i32,
-    engine_draw_real:unsafe extern "C" fn(Ptr,Ptr,u64,*mut f64)->i32,
+    engine_draw_mid:unsafe extern "C" fn(Ptr,u64,*mut f64,u32,*mut f64)->i32,
+    engine_draw_real:unsafe extern "C" fn(Ptr,Ptr,u64,*mut f64,u32,*mut f64)->i32,
     engine_clear_pair:Destroy,
     wake_create:unsafe extern "C" fn()->Ptr,
     wake_signal:Destroy,
-    wake_wait:unsafe extern "C" fn(Ptr,u32),
+    wake_wait:unsafe extern "C" fn(Ptr,u32,Ptr)->i32,
     wake_destroy:Destroy,
     engine_advance:Destroy,engine_reset:Destroy,engine_destroy:Destroy,
-    engine_metrics:unsafe extern "C" fn(Ptr,*mut f64,*mut u64,*mut u32),
+    engine_metrics:unsafe extern "C" fn(Ptr,*mut f64,*mut u64,*mut u32,*mut f64),
 }
 impl Api{
     fn load()->Result<Arc<Self>,String>{
@@ -46,16 +47,18 @@ impl Api{
         let lib=unsafe{libloading::Library::new(path)}.map_err(|e|e.to_string())?;
         unsafe{
             macro_rules! symbol{($n:literal)=>{*lib.get(concat!($n,"\0").as_bytes()).map_err(|e|e.to_string())?}}
+            let stages:unsafe extern "C" fn()->u32=symbol!("lf_stage_count_v026");
+            if stages() as usize!=NATIVE{return Err("Incompatible diagnostic layout".into());}
             Ok(Arc::new(Self{
                 active:symbol!("lf_active"),producer_create:symbol!("lf_producer_create"),
-                producer_destroy:symbol!("lf_producer_destroy"),producer_push:symbol!("lf_producer_push"),frame_release:symbol!("lf_frame_release"),
-                engine_create:symbol!("lf_engine_create"),engine_submit:symbol!("lf_engine_submit_v024"),engine_compatible:symbol!("lf_engine_compatible"),engine_poll:symbol!("lf_engine_poll"),
-                engine_draw_mid:symbol!("lf_engine_draw_mid_v024"),engine_draw_real:symbol!("lf_engine_draw_real"),
+                producer_destroy:symbol!("lf_producer_destroy"),producer_push:symbol!("lf_producer_push_v026"),frame_release:symbol!("lf_frame_release"),
+                engine_create:symbol!("lf_engine_create"),engine_submit:symbol!("lf_engine_submit_v026"),engine_compatible:symbol!("lf_engine_compatible"),engine_poll:symbol!("lf_engine_poll"),
+                engine_draw_mid:symbol!("lf_engine_draw_mid_v026"),engine_draw_real:symbol!("lf_engine_draw_real_v026"),
                 engine_clear_pair:symbol!("lf_engine_clear_pair"),
                 wake_create:symbol!("lf_wake_create"),wake_signal:symbol!("lf_wake_signal"),
-                wake_wait:symbol!("lf_wake_wait"),wake_destroy:symbol!("lf_wake_destroy"),
+                wake_wait:symbol!("lf_wake_wait_v026"),wake_destroy:symbol!("lf_wake_destroy"),
                 engine_advance:symbol!("lf_engine_advance"),engine_reset:symbol!("lf_engine_reset"),
-                engine_destroy:symbol!("lf_engine_destroy"),engine_metrics:symbol!("lf_engine_metrics_v022"),_lib:lib,
+                engine_destroy:symbol!("lf_engine_destroy"),engine_metrics:symbol!("lf_engine_metrics_v026"),_lib:lib,
             }))
         }
     }
@@ -78,14 +81,14 @@ impl Engine{
     fn poll(&self)->i32{unsafe{(self.api.engine_poll)(self.handle)}}
     fn reset(&self){unsafe{(self.api.engine_reset)(self.handle)}}
     fn advance(&self){unsafe{(self.api.engine_advance)(self.handle)}}
-    fn submit(&self,f:&GpuFrame,tier:Tier,debug:bool,slack:u32)->i32{unsafe{(self.api.engine_submit)(self.handle,f.ptr(),tier as u32|((debug as u32)<<8),slack)}}
+    fn submit(&self,f:&GpuFrame,tier:Tier,debug:bool,slack:u32,t:&mut Trace)->i32{unsafe{(self.api.engine_submit)(self.handle,f.ptr(),tier as u32|((debug as u32)<<8),slack,t.as_mut_ptr())}}
     fn compatible(&self,f:&GpuFrame)->bool{unsafe{(self.api.engine_compatible)(self.handle,f.ptr())!=0}}
     fn clear_pair(&self){unsafe{(self.api.engine_clear_pair)(self.handle)}}
-    fn draw_mid(&self,token:u64,ms:&mut f64,us:u32)->i32{unsafe{(self.api.engine_draw_mid)(self.handle,token,ms,us)}}
-    fn draw_real(&self,f:&GpuFrame,token:u64,ms:&mut f64)->i32{unsafe{(self.api.engine_draw_real)(self.handle,f.ptr(),token,ms)}}
-    fn metrics(&self)->timing::ComputeSample{
+    fn draw_mid(&self,token:u64,ms:&mut f64,us:u32,t:&mut Trace)->i32{unsafe{(self.api.engine_draw_mid)(self.handle,token,ms,us,t.as_mut_ptr())}}
+    fn draw_real(&self,f:&GpuFrame,token:u64,ms:&mut f64,us:u32,t:&mut Trace)->i32{unsafe{(self.api.engine_draw_real)(self.handle,f.ptr(),token,ms,us,t.as_mut_ptr())}}
+    fn metrics(&self,t:&mut Trace)->timing::ComputeSample{
         let mut sample=timing::ComputeSample{id:0,tier:u32::MAX,ms:[-1.;7]};
-        unsafe{(self.api.engine_metrics)(self.handle,sample.ms.as_mut_ptr(),&mut sample.id,&mut sample.tier)};
+        unsafe{(self.api.engine_metrics)(self.handle,sample.ms.as_mut_ptr(),&mut sample.id,&mut sample.tier,t.as_mut_ptr())};
         sample
     }
 
@@ -106,16 +109,22 @@ impl Wake {
         Ok(Self{handle,api})
     }
     fn signal(&self){unsafe{(self.api.wake_signal)(self.handle as Ptr)}}
-    fn wait(&self,d:Duration){unsafe{(self.api.wake_wait)(self.handle as Ptr,d.as_micros().clamp(1,20_000) as u32)}}
+    fn wait(&self,d:Duration,credit:Option<&Engine>)->Result<bool,String>{
+        let e=credit.map_or(std::ptr::null_mut(),|e|e.handle);
+        match unsafe{(self.api.wake_wait)(self.handle as Ptr,d.as_micros().clamp(1,20_000) as u32,e)}{
+            0|1=>Ok(false),2=>Ok(true),_=>Err("Output wait failed".into())
+        }
+    }
 }
 impl Drop for Wake{fn drop(&mut self){unsafe{(self.api.wake_destroy)(self.handle as Ptr)}}}
 #[derive(Default)]
 struct Slots{
     real:u64,mid:u64,submitted:u64,probes:u64,no_slot:u64,expired:u64,real_busy:u64,mid_busy:u64,native_late:u64,
+    real_credit:u64,mid_credit:u64,real_drawing:u64,mid_drawing:u64,credit_wakes:u64,real_expired:u64,
     pending_reseeds:u64,superseded:u64,stale_captures:u64,
 }
 struct Stats{
-    slots:Slots,estimate:f64,size:[u32;2],
+    path:logging::PathStats,slots:Slots,estimate:f64,size:[u32;2],
     stages:String,adapter:String,real_age:f64,mid_age:f64,status:String,captured:u64,accepted:u64,limited:u64,overwritten:u64,capture_drops:u64,
     mid_skips:u64,real_skips:u64,gpu_busy:u64,mid_gpu_wait:u64,present_busy:u64,real:u64,mid:u64,
     capture_cpu:f64,capture_max:f64,capture_gpu:f64,flow_gpu:f64,warp_gpu:f64,
@@ -130,7 +139,9 @@ impl Stats {
             self.size[0],self.size[1],self.real_age,self.mid_age,self.estimate,self.capture_cpu,self.capture_gpu,self.flow_gpu,self.warp_gpu,self.present_gpu,self.present_host,self.frame_age,self.budget_ms,self.timing_fresh,
             self.age_p[0],self.age_p[1],self.age_p[2],self.gap_p[0],self.gap_p[1],self.gap_p[2],self.stages);
         let snap=logging::Snapshot{
-            counts:[self.captured,self.accepted,self.real,self.mid,self.limited,self.capture_drops,self.overwritten,self.mid_skips,self.real_skips,self.gpu_busy,self.mid_gpu_wait,self.present_busy,self.budget_skips,self.deadline_skips,self.tier_switches,self.engine_rebuilds,self.slots.real,self.slots.mid,self.slots.submitted,self.slots.probes,self.slots.no_slot,self.slots.expired,self.slots.pending_reseeds,self.slots.superseded,self.slots.stale_captures,self.slots.real_busy,self.slots.mid_busy,self.slots.native_late],
+            path:std::mem::take(&mut self.path),
+            counts:[self.captured,self.accepted,self.real,self.mid,self.limited,self.capture_drops,self.overwritten,self.mid_skips,self.real_skips,self.gpu_busy,self.mid_gpu_wait,self.present_busy,self.budget_skips,self.deadline_skips,self.tier_switches,self.engine_rebuilds,self.slots.real,self.slots.mid,self.slots.submitted,self.slots.probes,self.slots.no_slot,self.slots.expired,self.slots.pending_reseeds,self.slots.superseded,self.slots.stale_captures,self.slots.real_busy,self.slots.mid_busy,self.slots.native_late,
+                self.slots.real_credit,self.slots.mid_credit,self.slots.real_drawing,self.slots.mid_drawing,self.slots.credit_wakes,self.slots.real_expired],
             peaks:[self.capture_max,self.present_max,self.gap_max],active:self.active,tier:self.tier.name(),status:self.status.clone(),detail,
         };
         self.capture_max=0.;self.present_max=0.;self.gap_max=0.;
@@ -138,7 +149,7 @@ impl Stats {
     }
 }
 impl Default for Stats{
-    fn default()->Self{Self{slots:Slots::default(),estimate:-1.,size:[0;2],stages:String::new(),adapter:String::new(),real_age:-1.,mid_age:-1.,status:"Starting WGC...".into(),captured:0,accepted:0,limited:0,overwritten:0,capture_drops:0,
+    fn default()->Self{Self{path:Default::default(),slots:Slots::default(),estimate:-1.,size:[0;2],stages:String::new(),adapter:String::new(),real_age:-1.,mid_age:-1.,status:"Starting WGC...".into(),captured:0,accepted:0,limited:0,overwritten:0,capture_drops:0,
         mid_skips:0,real_skips:0,gpu_busy:0,mid_gpu_wait:0,present_busy:0,real:0,mid:0,
         capture_cpu:-1.0,capture_max:0.0,capture_gpu:-1.0,flow_gpu:-1.0,warp_gpu:-1.0,
         present_gpu:-1.0,present_host:-1.0,present_max:0.0,frame_age:-1.0,gap_max:0.0,
@@ -172,12 +183,13 @@ impl GraphicsCaptureApiHandler for Handler{
         self.serial+=1;
         let size=[frame.width(),frame.height()];
         let mut ms=-1.0;
-        let raw=unsafe{(self.s.api.producer_push)(self.producer as Ptr,frame.as_raw_texture().as_raw(),frame.device_context().as_raw(),size[0],size[1],&mut ms)};
+        let mut trace=[-1.;NATIVE];
+        let raw=unsafe{(self.s.api.producer_push)(self.producer as Ptr,frame.as_raw_texture().as_raw(),frame.device_context().as_raw(),size[0],size[1],&mut ms,trace.as_mut_ptr())};
         let host=now.elapsed().as_secs_f64()*1000.0;
-        if raw.is_null(){self.s.update(|s|{s.capture_drops+=1;s.capture_max=s.capture_max.max(host);});return Ok(());}
+        if raw.is_null(){self.s.update(|s|{s.path.observe(&trace);s.capture_drops+=1;s.capture_max=s.capture_max.max(host);});return Ok(());}
         let owned=GpuFrame{source_ticks:frame.timestamp().ok().map(|t|t.Duration),serial:self.serial,handle:raw as usize,api:self.s.api.clone(),arrival:now,size};
         let overwritten=self.s.latest.lock().map_err(|_|"GPU mailbox poisoned")?.replace(owned).is_some();
-        self.s.update(|s|{s.accepted+=1;s.size=size;s.overwritten+=overwritten as u64;s.capture_cpu=host;s.capture_max=s.capture_max.max(host);s.capture_gpu=ms;});
+        self.s.update(|s|{s.path.observe(&trace);s.accepted+=1;s.size=size;s.overwritten+=overwritten as u64;s.capture_cpu=host;s.capture_max=s.capture_max.max(host);s.capture_gpu=ms;});
         self.s.wake.signal();
         Ok(())
     }
@@ -193,13 +205,18 @@ fn discard_pending(s:&Shared,e:&Engine,pending:&mut Option<Pending>){
         s.update(|st|{st.mid_skips+=p.slot.mid as u64;st.real_skips+=1;});
     }
 }
-fn note_draw(s:&Shared,rc:i32,is_mid:bool,host:f64,gpu:f64,arrival:Instant,last:&mut Option<Instant>){
+fn note_draw(s:&Shared,rc:i32,is_mid:bool,host:f64,gpu:f64,trace:&Trace,arrival:Instant,last:&mut Option<Instant>){
     let now=Instant::now();
     let gap=last.map_or(0.0,|t|now.saturating_duration_since(t).as_secs_f64()*1000.0);
     s.update(|st|{
+        st.path.observe(trace);
         st.present_host=host;st.present_max=st.present_max.max(host);
-        if rc==3{
+        if rc==3||rc==6{
             st.present_busy+=1;
+            match (is_mid,rc){
+                (true,3)=>st.slots.mid_credit+=1,(false,3)=>st.slots.real_credit+=1,
+                (true,_)=>st.slots.mid_drawing+=1,(false,_)=>st.slots.real_drawing+=1,
+            }
             if is_mid{st.slots.mid_busy+=1;}else{st.slots.real_busy+=1;}
         }else if rc==4{st.mid_gpu_wait+=1;}
         if rc==1{
@@ -216,44 +233,53 @@ fn note_draw(s:&Shared,rc:i32,is_mid:bool,host:f64,gpu:f64,arrival:Instant,last:
     if rc==1{*last=Some(now);}
 }
 // A single nonblocking presentation attempt per loop. Never sleep inside a pair.
-fn service_pending(s:&Shared,e:&Engine,pending:&mut Option<Pending>,last:&mut Option<Instant>,budget:&mut BudgetController)->Result<(),String>{
+fn service_pending(s:&Shared,e:&Engine,pending:&mut Option<Pending>,last:&mut Option<Instant>,budget:&mut BudgetController,gate:&mut OutputGate)->Result<(),String>{
     let Some(p)=pending.as_mut() else{return Ok(());};
     let newer=s.latest.lock().map_err(|_|"GPU mailbox poisoned")?.is_some();
     let now=Instant::now();
     match p.slot.action(now,newer,budget){
         SlotAction::Drop=>{
+            gate.missed(&mut p.slot,now);
             if p.slot.mid{
                 s.update(|st|{st.slots.expired+=1;st.deadline_skips+=1;});
             }
             discard_pending(s,e,pending);return Ok(());
         }
         SlotAction::SkipMid=>{
+            gate.missed(&mut p.slot,now);
             e.advance();
             s.update(|st|{st.mid_skips+=1;st.deadline_skips+=1;st.slots.expired+=1;});
         }
         SlotAction::Wait=>return Ok(()),
         SlotAction::Mid|SlotAction::Real=>{}
     }
+    if !gate.ready(now)||s.stopped(){return Ok(());}
     if p.slot.mid{
+        let mut trace=[-1.;NATIVE];
         let start=Instant::now();let mut gpu=-1.0;
-        let rc=e.draw_mid(p.mid_token,&mut gpu,p.slot.mid_deadline.saturating_duration_since(start).as_micros() as u32);
-        note_draw(s,rc,true,start.elapsed().as_secs_f64()*1000.0,gpu,p.frame.arrival,last);
+        let rc=e.draw_mid(p.mid_token,&mut gpu,p.slot.mid_deadline.saturating_duration_since(start).as_micros() as u32,&mut trace);
+        gate.draw_result(true,rc,Instant::now());
+        note_draw(s,rc,true,start.elapsed().as_secs_f64()*1000.0,gpu,&trace,p.frame.arrival,last);
         p.slot.mid_result(rc,Instant::now(),budget)?;
         if !p.slot.mid{e.advance();}
         if rc==0{s.update(|st|{st.mid_skips+=1;st.active=false;});}
         if rc!=5{return Ok(());}
         s.update(|st|{st.slots.expired+=1;st.deadline_skips+=1;st.mid_skips+=1;});
-        if s.latest.lock().map_err(|_|"GPU mailbox poisoned")?.is_some(){return Ok(());}
+        if s.stopped()||s.latest.lock().map_err(|_|"GPU mailbox poisoned")?.is_some(){return Ok(());}
         if p.slot.action(Instant::now(),false,budget)==SlotAction::Drop{
             discard_pending(s,e,pending);return Ok(());
         }
     }
     let start=Instant::now();let mut gpu=-1.0;
-    let rc=e.draw_real(&p.frame,p.real_token,&mut gpu);
-    note_draw(s,rc,false,start.elapsed().as_secs_f64()*1000.0,gpu,p.frame.arrival,last);
+    let mut trace=[-1.;NATIVE];
+    let us=p.slot.expire.saturating_duration_since(start).as_micros() as u32;
+    let rc=e.draw_real(&p.frame,p.real_token,&mut gpu,us,&mut trace);
+    gate.draw_result(false,rc,Instant::now());
+    note_draw(s,rc,false,start.elapsed().as_secs_f64()*1000.0,gpu,&trace,p.frame.arrival,last);
     match rc{
         1=>{*pending=None;},
-        3=>{},
+        3|6=>{},
+        5=>{gate.missed(&mut p.slot,Instant::now());s.update(|st|{st.slots.real_expired+=1;st.real_skips+=1;});*pending=None;},
         0=>{s.update(|st|{st.active=false;st.real_skips+=1;});*pending=None;},
         _=>return Err(format!("Real Present failed: {rc}")),
     }
@@ -267,6 +293,7 @@ fn output(s:&Shared,control_finished:impl Fn()->bool,report:&mut logging::Report
     let mut last_serial=0;
     s.update(|st|st.tier=budget.tier());
     let mut pending:Option<Pending>=None;
+    let mut gate=OutputGate::default();
     let mut next_present_token=0u64;
     let mut last_present:Option<Instant>=None;
     let mut counts=[0u64;4];
@@ -277,11 +304,12 @@ fn output(s:&Shared,control_finished:impl Fn()->bool,report:&mut logging::Report
         let now=Instant::now();
         if now.duration_since(*log_at)>=Duration::from_secs(1){
             let elapsed=now.duration_since(*log_at).as_secs_f64();
-            let sample=if s.mode==Mode::X2 {engine.as_ref().map(|e|e.metrics())}else{None};
+            let mut trace=[-1.;NATIVE];
+            let sample=if s.mode==Mode::X2 {engine.as_ref().map(|e|e.metrics(&mut trace))}else{None};
             if let Some(sample)=&sample {
                 let [a,b]=sample.totals();
                 budget.sample(sample.id,sample.tier,[a,b]);
-                s.update(|st|{st.flow_gpu=a;st.warp_gpu=b;st.stages=sample.describe();});
+                s.update(|st|{st.path.observe(&trace);st.flow_gpu=a;st.warp_gpu=b;st.stages=sample.describe();});
             }
             // Take the snapshot under lock. Aggregate/format and enqueue outside it.
             let snap=if let Ok(mut st)=s.stats.lock(){
@@ -309,15 +337,15 @@ fn output(s:&Shared,control_finished:impl Fn()->bool,report:&mut logging::Report
                 next_poll=now+Duration::from_millis(8);
                 match e.poll(){
                     -1=>return Ok(()),x if x<0=>return Err("Overlay poll failed".into()),
-                    0=>{discard_pending(s,e,&mut pending);e.reset();clock.reset();budget.reset_timing();last_present=None;s.clear();
+                    0=>{discard_pending(s,e,&mut pending);e.reset();gate=OutputGate::default();clock.reset();budget.reset_timing();last_present=None;s.clear();
                         s.update(|st|{st.active=false;st.age_samples.reset();st.gap_samples.reset();st.status="Waiting for target focus".into();});
-                        s.wake.wait(Duration::from_millis(8));continue;}
+                        s.wake.wait(Duration::from_millis(8),None)?;continue;}
                     _=>{}
                 }
             }
             // Only a sustained outage hides the overlay, not a missing midpoint.
             if last_present.is_some_and(|t|t.elapsed()>clock.age_limit().max(Duration::from_millis(130))){
-                discard_pending(s,e,&mut pending);e.reset();clock.reset();budget.reset_timing();last_present=None;
+                discard_pending(s,e,&mut pending);e.reset();gate=OutputGate::default();clock.reset();budget.reset_timing();last_present=None;
                 s.update(|st|{st.active=false;st.age_samples.reset();st.gap_samples.reset();st.status="No fresh presents; game visible".into();});
             }
         }
@@ -336,7 +364,7 @@ fn output(s:&Shared,control_finished:impl Fn()->bool,report:&mut logging::Report
             }
             if engine.as_ref().is_none_or(|e|size!=frame.size||!e.compatible(&frame)){
                 if let Some(e)=&engine{discard_pending(s,e,&mut pending);s.update(|st|{st.engine_rebuilds+=1;st.age_samples.reset();st.gap_samples.reset();st.flow_gpu=-1.;st.warp_gpu=-1.;st.stages.clear();});}
-                drop(engine.take());clock.reset();budget.new_engine();last_present=None;size=frame.size;
+                drop(engine.take());gate=OutputGate::default();clock.reset();budget.new_engine();last_present=None;size=frame.size;
                 engine=Some(Engine::new(&frame,s)?);next_poll=Instant::now();
                 if frame.arrival.elapsed()>clock.age_limit(){s.update(|st|st.slots.stale_captures+=1);continue;}
                 match engine.as_ref().unwrap().poll(){-1=>return Ok(()),0=>continue,x if x<0=>return Err("Initial overlay poll failed".into()),_=>{}}
@@ -344,7 +372,10 @@ fn output(s:&Shared,control_finished:impl Fn()->bool,report:&mut logging::Report
             let e=engine.as_ref().unwrap();
             // A real frame that missed its slot is replaced by the newest one.
             let pressure=pending.is_some();
-            if let Some(p)=&pending{p.slot.replaced(&mut budget);}
+            if let Some(p)=&mut pending{
+                gate.missed(&mut p.slot,Instant::now());
+                p.slot.replaced(&mut budget);
+            }
             discard_pending(s,e,&mut pending);
             let contiguous=clock.pair_allowed(frame.arrival,frame.source_ticks,frame.serial==last_serial+1,pressure);
             last_serial=frame.serial;
@@ -355,15 +386,19 @@ fn output(s:&Shared,control_finished:impl Fn()->bool,report:&mut logging::Report
                 if !contiguous&&!pressure{budget.gap();}
                 // A reseed has no compute decision. Avoid touching the
                 // immediate context just to poll timestamps on this path.
-                if contiguous{
-                    let sample=e.metrics();
+                let mut trace=[-1.;NATIVE];
+                let check_at=Instant::now();
+                let allowed=gate.allows_compute(check_at);
+                if contiguous&&allowed{
+                    let sample=e.metrics(&mut trace);
                     budget.sample(sample.id,sample.tier,sample.totals());
                 }
                 let newer=s.latest.lock().map_err(|_|"GPU mailbox poisoned")?.is_some();
-                let d=scheduler::admit(&mut budget,frame.arrival.elapsed(),half,contiguous,newer,
-                    |tier,slack|e.submit(&frame,tier,s.debug,slack))?;
+                let d=gate.admit(&mut budget,frame.arrival.elapsed(),half,contiguous,newer,check_at,
+                    |tier,slack|e.submit(&frame,tier,s.debug,slack,&mut trace))?;
                 mid=d.mid();
                 s.update(|st|{
+                    st.path.observe(&trace);
                     st.slots.real+=1;
                     st.slots.pending_reseeds+=pressure as u64;
                     st.slots.superseded+=(d==Decision::Superseded) as u64;
@@ -379,7 +414,7 @@ fn output(s:&Shared,control_finished:impl Fn()->bool,report:&mut logging::Report
                 });
                 if !mid{
                     e.clear_pair();
-                    if e.submit(&frame,tier,s.debug,0)!=1{return Err("GPU reseed failed".into());}
+                    if e.submit(&frame,tier,s.debug,0,&mut trace)!=1{return Err("GPU reseed failed".into());}
                 }
             }else{s.update(|st|st.slots.real+=1);}
             let slot=Slot::new(tier,frame.arrival,half,clock.age_limit(),mid);
@@ -389,15 +424,19 @@ fn output(s:&Shared,control_finished:impl Fn()->bool,report:&mut logging::Report
             pending=Some(Pending{frame,slot,mid_token,real_token});
         }
         if let Some(e)=&engine{
-            service_pending(s,e,&mut pending,&mut last_present,&mut budget)?;
+            service_pending(s,e,&mut pending,&mut last_present,&mut budget,&mut gate)?;
         }
-        let wait=match &pending{
-            Some(p) if p.slot.mid=>retry_delay(p.slot.mid_deadline,Instant::now()).min(Duration::from_micros(500)),
-            Some(p) if p.slot.due<=Instant::now()=>Duration::from_micros(500),
-            Some(p)=>retry_delay(p.slot.due,Instant::now()),
-            None=>Duration::from_millis(8),
-        };
-        s.wake.wait(wait);
+        let now=Instant::now();
+        let (kind,mut wait)=gate.sleep(pending.as_ref().map(|p|&p.slot),now);
+        if engine.is_some(){wait=wait.min(pacing::retry_delay(next_poll,now));}
+        let credit=if kind==Sleep::Credit{engine.as_ref()}else{None};
+        let start=Instant::now();
+        let granted=s.wake.wait(wait,credit)?;
+        if granted{gate.credit_received();}
+        if kind!=Sleep::Idle{
+            let elapsed=start.elapsed();
+            s.update(|st|{st.path.sleep(kind,elapsed);st.slots.credit_wakes+=granted as u64;});
+        }
     }
     Ok(())
     })();
@@ -449,7 +488,7 @@ impl App{
         let s=Arc::new(Shared{api,hwnd:t.window.as_raw_hwnd() as usize,pid:t.pid,interval:Duration::from_secs_f64(1.0/self.fps.max(1) as f64),
             mode:self.mode,profile:self.profile,debug:self.debug,wake,stop:AtomicBool::new(false),latest:Mutex::new(None),stats:Mutex::new(Stats::default())});
         let state=s.clone();
-        logging::write(&format!("start HLSL 0.2.5 log_schema=2 source_cap={} mode={} profile={} debug={} GPU_ONLY=1",self.fps,self.mode.name(),self.profile.name(),self.debug));
+        logging::write(&format!("start HLSL 0.2.6 log_schema=3 source_cap={} mode={} profile={} debug={} GPU_ONLY=1",self.fps,self.mode.name(),self.profile.name(),self.debug));
         match thread::Builder::new().name("hlsl-output".into()).spawn(move||{
             let mut report=logging::Report::default();
             let mut log_at=Instant::now();
@@ -479,7 +518,7 @@ impl eframe::App for App{
         }
         egui::CentralPanel::default().show(ctx,|ui|{
             egui::ScrollArea::vertical().show(ui,|ui|{
-            ui.heading("LarpFG HLSL / 0.2.5 ALPHA");
+            ui.heading("LarpFG HLSL / 0.2.6 ALPHA");
             ui.small("Compact performance diagnostics");
             ui.label("Independent GPU-only engine. No RIFE / Vulkan / models.");
             ui.label("Borderless game. Ctrl+Shift+F11 stops overlay modes; use Stop for capture-only.");
@@ -512,7 +551,7 @@ impl eframe::App for App{
                 if let Ok(st)=s.stats.lock(){
                     ui.label(&st.status);
                     if !st.adapter.is_empty(){ui.label(st.adapter.as_str());}
-                    ui.label(format!("{} | WGC {:.1} | accepted {:.1} | real {:.1} + mid {:.1} FPS",s.mode.name(),st.capture_fps,st.accepted_fps,st.real_fps,st.mid_fps));
+                    ui.label(format!("{} | WGC {:.1} | accepted {:.1} | real {:.1} + mid {:.1} Presents/s",s.mode.name(),st.capture_fps,st.accepted_fps,st.real_fps,st.mid_fps));
                     ui.label(format!("Total overlay Presents/s {:.1} | busy attempts: real {} / mid {} | pending reseeds {}",
                         st.real_fps+st.mid_fps,st.slots.real_busy,st.slots.mid_busy,st.slots.pending_reseeds));
                     ui.label(format!("Midpoint Presents (incl. duplicates) {} | missed mid {} | missed real {} | mailbox replaced {}",st.mid,st.mid_skips,st.real_skips,st.overwritten));
@@ -520,7 +559,7 @@ impl eframe::App for App{
                         ui.label(format!("{} → {} | compute budget {:.2} ms | timing fresh {}",s.profile.name(),st.tier.name(),st.budget_ms,st.timing_fresh));
                         ui.label(format!("Estimate {:.2} ms | overload skips {} | deadlines {} ({} after dispatch) | switches {}",
                             st.estimate,st.budget_skips,st.deadline_skips,st.slots.expired,st.tier_switches));
-                        ui.label(format!("Slots: real {} | mid {} | dispatched {} ({} probes) | compute busy {} | output busy {}",
+                        ui.label(format!("Slots: real {} | mid {} | dispatched {} ({} probes) | compute busy {} | output guard {}",
                             st.slots.real,st.slots.mid,st.slots.submitted,st.slots.probes,st.gpu_busy,st.slots.no_slot));
                     }
                     ui.label(format!("GPU ms: capture {:.2} | Census/Flow {:.2} | Median/Gate/Warp {:.2} | copy {:.2}",st.capture_gpu,st.flow_gpu,st.warp_gpu,st.present_gpu));
@@ -538,6 +577,6 @@ impl eframe::App for App{
 }
 impl Drop for App{fn drop(&mut self){if let Some((s,_))=&self.session{s.request_stop();}}}
 fn main()->eframe::Result<()>{
-    logging::write("LarpFG HLSL 0.2.5 launched");
-    eframe::run_native("LarpFG HLSL 0.2.5 Alpha",eframe::NativeOptions::default(),Box::new(|_|Ok(Box::new(App::default()))))
+    logging::write("LarpFG HLSL 0.2.6 launched");
+    eframe::run_native("LarpFG HLSL 0.2.6 Alpha",eframe::NativeOptions::default(),Box::new(|_|Ok(Box::new(App::default()))))
 }

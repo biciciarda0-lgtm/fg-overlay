@@ -12,6 +12,7 @@ class GpuTimer {
     unsigned long long seq=0,last_seq=0;
     double last=-1; unsigned last_tag=0;
 public:
+    unsigned long long sequence() const {return last_seq;}
     double latest() const {return last;}
     unsigned sample_tag() const {return last_tag;}
     double poll(ID3D11DeviceContext* ctx) {
