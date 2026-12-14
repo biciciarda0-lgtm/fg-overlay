@@ -1,0 +1,51 @@
+# QWFG 1.0.0 validation
+
+## Automated checks
+
+On Windows x64 use recent Visual Studio 2022 C++ tools, Windows SDK and CMake 3.22+. From the repository root run the following commands. The build downloads the two pinned, SHA-256 checked source archives. The packaged executable needs neither download.
+
+```powershell
+cmake -S qwfg -B build -A x64
+cmake --build build --config Release --parallel 2
+ctest --test-dir build -C Release --output-on-failure
+cmake --install build --config Release --prefix package
+```
+
+- The scheduler tests run production `Source`, `Plan` and `Publication`. Nine deterministic 120-frame traces combine 30/60/72 caps with 60/120/144 Hz, jitter, ordered midpoint identity and refresh fallback. Separate cases exercise overload, unavailable worker, stale estimate, stalls, late completion, credit starvation, retry delay, invalid timestamps, expiry, cancellation on reset, fresh seed and stop. Pure capability tests reject LUID mismatches, missing import support, extent overflow and empty memory type intersections. They check fresh and cached mutex keys.
+- Windows WARP checks the bounded capture pool, copies, event recycling, and the real `consumeOutput` helper across two D3D11 devices. It rewrites the shared image and cancels the second copy, then verifies that the private result still contains the first pattern. An auto-reset event models a waitable credit racing a producer wake. A hidden control panel test checks startup and defaults without starting capture.
+- Linux CI uses Mesa Lavapipe with Khronos synchronization validation. The real interpolator runs on software at 320×192, 1280×720 and 1920×1080. Each run checks four scenes, two warm-ups and four measured pairs with valid Vulkan and host samples. The workflow also rejects silent CPU selection, checks the changed paths and verifies all extracted ZIP files against the install tree before testing the packaged EXE.
+- These checks do **not** exercise live WGC, an actual swap chain, Vulkan import of a D3D11 image, hybrid routing, click-through input, physical scanout or game performance. WARP and Lavapipe run independently.
+
+## Isolated hardware benchmark
+
+Open PowerShell in the extracted writable folder. Run the first two lines, read **qwfg-benchmark.log**, then replace 0 with the Vulkan index for the intended adapter. Verify the reported name each time. GUI device order may differ. Run each command separately.
+
+```powershell
+(Start-Process .\QWFG.exe -ArgumentList '--list-adapters' -Wait -PassThru).ExitCode
+Get-Content .\qwfg-benchmark.log -Tail 12
+(Start-Process .\QWFG.exe -ArgumentList '--benchmark --adapter 0 --720p' -Wait -PassThru).ExitCode
+(Start-Process .\QWFG.exe -ArgumentList '--benchmark --adapter 0 --1080p' -Wait -PassThru).ExitCode
+Get-Content .\qwfg-benchmark.log -Tail 32
+```
+
+Exit 0 means the command completed. Check valid counts separately. Exit 1 indicates failure, 3 a diagnostic fence failure. Hardware is required by default. Only an explicit CPU adapter with `--software --smoke --adapter N` can run a software smoke. Never use those times as hardware evidence.
+
+The workload is `post-bgra-v1`. A textured object moves eight pixels per pair past a post and reverses in a pre-uploaded eight-image loop. Consecutive sequence IDs allow previous-B reuse. One context runs phase 0.5. Full runs discard eight warm-ups, then measure 64 pairs. Vulkan timestamps surround Interpolate including the BGRA output blit. Valid bits and timestamp period handle rollover. Ambiguous intervals are rejected. Below 75% valid samples the summary reads unavailable. Host time includes submit and fence wait. Compare median and nearest-rank p95 only within the same workload, resolution, adapter, driver and power state. 1080p has 2.25 times the pixels of 720p. Earlier RGB10 and HLSL results have different paths and inputs.
+
+Before timing, the diagnostic alone reads back the generated image. Static mean absolute RGB8 error must be at most 1 level. Translation, partial occlusion and pan with a fixed reticle must differ from both inputs by more than 0.1 level and beat both the best endpoint and an equal blend against the synthetic midpoint. This is a whole-image check. It can miss local artifacts. During development the 320×192 pan at eight pixels returned an endpoint. The tiny smoke uses four pixels for that pan. Both HD pan tests retain eight pixels with identical thresholds. Do not infer robustness to fast camera turns or scene cuts.
+
+## Physical Minecraft A/B checklist
+
+1. Use AC power, one fixed display and driver, the same GPU power profile, render distance, world, weather, route, resource pack and FOV. Disable other frame generators. Use SDR borderless or windowed. Record the actual captured dimensions and display refresh. Start at a game cap of 60 on 144 Hz. Test 30/60 Hz or 72/144 Hz separately. Keep VSync and VRR settings fixed.
+2. Start with the RTX 5060 Laptop. Verify the game's adapter independently and select that device in QWFG. Repeat separately on the Radeon 780M if available. Record the game, QWFG and display adapter names separately. A device listed by the benchmark has not passed live interop.
+3. Run **QWFG closed**, **Capture only**, **Real only**, **X2 game overlay** in alternating order across at least three repetitions each. Warm up 15 seconds and measure the same 60 seconds in focus. Repeat the same steady pan past a fence, rapid turn, moving entity, UI and still view. Check the corner preview separately for doubled edges or a stuck frame. Use Ctrl+Shift+F11 to stop without alt-tabbing during the sample.
+4. Use an independent **game-process** frame-time measurement. Record mean FPS, 1% low and p95 frame time. Compute loss as `100 × (baseline FPS − mode FPS) / baseline FPS`. The target is below 10% for X2. A limiter can conceal lost headroom. Record cap misses, input feel and visible jitter too. Compare cumulative log deltas for the matching interval. Look at generated coverage, real age, gaps, credit pressure, copy, Flush and Present peaks. A successful Present does not establish unique content, visible refresh or input latency.
+5. Test stop during motion, switch focus away and back, minimize, resize, close the target and restart. Expect a hidden output during focus loss, a new real before interpolation resumes, and a stopped session on size change or closure. Check keyboard and pointer input reach the game. Stop on black, stuck or misaligned output. If an adapter fails to import, record the error and test capture-only and real-only separately.
+6. Share only reviewed excerpts from **qwfg.log** and **qwfg-benchmark.log** beside the EXE, with mode, resolution, refresh, game cap, driver, power state and independent game metrics. Remove any identifying information. No automatic uploads occur.
+
+| Adapter / mode | Game FPS | 1% low | p95 ms | Loss % | Real / generated Presents | Observations |
+| --- | --- | --- | --- | --- | --- | --- |
+| Baseline | | | | | n/a | |
+| Capture only | | | | | n/a | |
+| Real only | | | | | | |
+| X2 | | | | | | |

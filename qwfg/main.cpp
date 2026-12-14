@@ -52,12 +52,20 @@ constexpr VkImageSubresourceRange color{VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
 constexpr int phases[] = {0,1,2,3,4,3,2,1};
 constexpr unsigned ring = 8;
 std::ofstream file;
+std::filesystem::path activeLog;
+constexpr size_t logLimit=2'000'000;
 
 template<class... T> void report(const T&... fields) {
     std::ostringstream line;
     (line << ... << fields);
     std::cout << line.str() << std::endl;
-    if (file.is_open()) file << line.str() << std::endl;
+    if(file.is_open()){
+        auto bytes=line.str();
+        if(file.good() && size_t(file.tellp())+bytes.size()+2>logLimit){
+            file.close();file.open(activeLog,std::ios::trunc);
+        }
+        file<<bytes<<std::endl;
+    }
 }
 void require(bool condition, const std::string& message) {
     if (!condition) throw std::runtime_error(message);
@@ -236,7 +244,7 @@ struct Bench {
         require(api.vkEnumerateInstanceVersion && api.vkEnumerateInstanceVersion(&version)==VK_SUCCESS &&
                 version>=VK_API_VERSION_1_3,"Vulkan 1.3 loader required");
         VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
-        app.pApplicationName="LarpFG ZeroFG"; app.apiVersion=VK_API_VERSION_1_3;
+        app.pApplicationName="QWFG"; app.applicationVersion=VK_MAKE_API_VERSION(0,1,0,0); app.apiVersion=VK_API_VERSION_1_3;
         VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
         ci.pApplicationInfo=&app;
         check(api.vkCreateInstance(&ci,nullptr,&instance),"CreateInstance");
@@ -593,10 +601,10 @@ std::filesystem::path logPath(const char* name){
 #endif
 }
 void openLog(const char* name){
-    auto path=logPath(name);
+    auto path=logPath(name);activeLog=path;
     std::error_code ec;
     auto size=std::filesystem::file_size(path,ec);
-    file.open(path,!ec&&size>2'000'000?std::ios::trunc:std::ios::app);
+    file.open(path,!ec&&size>logLimit?std::ios::trunc:std::ios::app);
     require(file.good(),"Use a writable folder for local logs");
 }
 #ifdef _WIN32
