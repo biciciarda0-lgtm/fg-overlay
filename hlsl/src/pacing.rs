@@ -39,7 +39,9 @@ impl SourceClock {
             let d=source.or(host).unwrap();
             // A fast arrival tightens the current slot immediately. One slow
             // interval may only lengthen it through the smoothed estimate.
-            self.recent=d;
+            // A burst of delayed callbacks may be closer together than their
+            // WGC timestamps. Never extend a host slot past that spacing.
+            self.recent=d.min(host.unwrap());
             self.estimate=(self.estimate.mul_f64(0.8)+d.mul_f64(0.2))
                 .clamp(self.nominal.mul_f64(0.75),Duration::from_millis(100));
         }else{self.estimate=self.nominal;self.recent=self.nominal;}
@@ -47,7 +49,8 @@ impl SourceClock {
     }
     #[cfg(test)]
     fn observe(&mut self,when:Instant)->bool{self.pair_allowed(when,None,true,false)}
-    pub fn half(&self)->Duration {(self.estimate/2).clamp(Duration::from_millis(4),Duration::from_millis(45)).min(self.recent/2)}
+    pub fn window_half(&self)->Duration {(self.estimate/2).clamp(Duration::from_millis(4),Duration::from_millis(45))}
+    pub fn half(&self)->Duration {self.window_half().min(self.recent/2)}
     pub fn age_limit(&self)->Duration {self.estimate.mul_f64(3.0).clamp(Duration::from_millis(60),Duration::from_millis(150))}
 }
 pub fn real_due(arrival:Instant,half:Duration,has_midpoint:bool)->Instant {

@@ -1,8 +1,18 @@
-# LarpFG HLSL 0.2.3 Alpha — Adaptive Compute & GPU Benchmark Update
+# LarpFG HLSL 0.2.4 Alpha — Historical Regression & Real-Frame Performance Update
 
 Independent experimental Windows X2 frame interpolation. Reborn/RIFE and main are unchanged. No AI model downloads, Vulkan, ncnn, CUDA or TensorRT dependencies. Windows 10/11, WGC and DX11 feature level 11 hardware required. Extract the whole ZIP and run larpfg-hlsl.exe next to the DLL.
 
-Install the [Microsoft Visual C++ v14 Redistributable for x64](https://aka.ms/vs/17/release/vc_redist.x64.exe) for the native DLL and benchmark. Keep the matching 0.2.3 EXE and DLL together.
+Install the [Microsoft Visual C++ v14 Redistributable for x64](https://aka.ms/vs/17/release/vc_redist.x64.exe) for the native DLL and benchmark. Keep the matching 0.2.4 EXE and DLL together.
+
+## What changed in 0.2.4
+
+[Historical audit and laptop observations](HISTORY-v0.2.4.md) compare 0.1.2, 0.1.8.1, 0.2.0 and 0.2.3. The 0.2.4 EXE requires the matching DLL because two calls now carry host time limits.
+
+- **Newest real first.** Take the fresh mailbox frame before retrying an old real or midpoint. Check again before drawing. When a pending slot is displaced, the new real is due immediately. Absolute deadlines, one pending pair, the capture pool, the independent real path and nonblocking Present remain. A successful midpoint retains its real deadline.
+- **Deadline checks.** A short callback interval now limits the immediate slot even when the WGC delta is longer. Auto compares its one-second history with the smoothed interval. Rust passes the remaining admission margin into DX11. After acquiring the context, the engine can refuse a late dispatch, skip a late midpoint copy or abandon the midpoint before Present. The real frame can use the reserved slot. A native call already in progress cannot be cancelled.
+- **Auto.** Only completed midpoints and compute-related misses from the active tier enter the compute miss ratio. Three consecutive overload rejections, unfinished prior compute or misses last seen waiting for compute can lower the tier early. A late host arrival, a busy output slot or a displaced pending real interrupts that streak and inhibits promotion. A reseed creates no extra eligible miss. The active estimate ages out after two unsampled windows. Inactive estimates survive up to five unsampled windows so the three-window recovery test can consult them. Missing timings never promote. Focus/outage reset discards pending measurement history while retaining the compute completion fence.
+- **GPU setup.** Each dispatch replaces all shader resource slots. Clear unordered access views after every pass, then release shader resources and shader once at the end. No shader edits, new passes or CPU pixel access. Copy timers poll once per new copy. Ticket retries reuse the prepared buffer and sampled duration. Seeds, idle pair metrics and previously completed retries avoid redundant context locks. Keep capture and compute flushes for event progress.
+- **Coverage.** In addition to 45 single-pair comparisons, the offline WARP harness checks four 16-pair sequences (each fixed tier and a rotating tier), cached versus recomputed descriptors, prior motion and scene flags, packed HUD, cuts, changed pixels and cold reseeds. Deterministic Rust replays exercise the production scheduler. No physical performance result is implied.
 
 ## Measure your GPU offline
 
@@ -12,6 +22,21 @@ Extract the entire ZIP into a writable folder. Double-click **larpfg-benchmark.e
 .\larpfg-benchmark.exe --1440p
 ```
 
+### Hybrid laptops
+
+Run these commands from the extracted folder. Replace `0` with an index reported on **this machine**. Never assume a particular index corresponds to an RTX 5060 Laptop or Radeon 780M.
+
+```powershell
+.\larpfg-benchmark.exe --list-adapters
+.\larpfg-benchmark.exe --adapter 0
+.\larpfg-benchmark.exe --adapter 0 --1440p
+.\larpfg-benchmark.exe --adapter 0 --compare-setup
+```
+
+Enumeration lists DXGI hardware ordinals, names, vendor/device IDs and locally unique identifiers (LUIDs). Indices can have gaps and can change. Explicit selection verifies the created device's LUID. Invalid indices and creation errors fail without switching devices. The default still uses D3D11 hardware selection. Check the reported device in each log. Benchmark selection never changes WGC or enables cross-adapter frame generation.
+
+`--compare-setup` runs the 0.2.3 per-pass binding cleanup followed by 0.2.4 pair-end cleanup on identical shaders and inputs, with separate warmups. This compares native setup only. Thermal drift and fixed order can bias the comparison. GPU timestamps do not measure CPU call savings directly. For a whole-version comparison run each release from its own folder, match the actual adapter and resolution, and compare the same `pan-patch-hud-v1` workload and tier. Do not compare different adapters as a version change.
+
 The benchmark requests a hardware D3D11 device with feature level 11.0, prints the actual DXGI adapter and fails if hardware creation fails. WGC may choose a different device. The separate `--warp-smoke` command explicitly uses the software rasterizer at 128×96 with four warmup and four measured pairs per tier. These software timings cannot predict hardware performance.
 
 **How to compare runs.** Keep resolution, reported adapter, driver and power mode the same, close heavy background work, then run the same command three times. Compare the Total median and p95 for each tier together with the valid-pair count. Preserve the log if comparing versions. This is one synthetic workload. It excludes WGC, capture and presentation copies, Present, game contention, display scanout and input latency. Lower compute time alone cannot establish a change in game FPS.
@@ -20,12 +45,13 @@ The benchmark requests a hardware D3D11 device with feature level 11.0, prints t
 - The benchmark and DLL share shader bytecode, resource setup, cached Census, ping-pong history, dispatch order and timestamp boundaries. Four independent asynchronous query sets cover four consecutive pairs. A bounded batch drain happens outside the measured region. No pixels are read back. The live application continues to use nonblocking polls and a single in-flight compute pair.
 - Each valid batch of timestamps covers Census, Global, Match, Median + Scene, Detail, HUD and Warp. Total is calculated per pair from all seven intervals before computing statistics. Marker overhead is included. Median averages the two central values for even counts and p95 uses nearest rank. Disabled stages say `skipped`. Disjoint, incomplete or zero-total samples are excluded. Fewer than 75% valid pairs yields `unavailable`, with no CPU timing substitute.
 
-## 0.2.3 scheduling and diagnostics
+## Scheduling and diagnostics
 
-- All profiles use a separate per-tier average (50% newest sample) and decaying peak (75% retention), taking the larger for admission. Unique pair IDs are counted once. Old-tier and invalid results cannot promote a tier. Estimates expire after two unsampled one-second windows while active or three while inactive. A rebuild resets pair IDs and history.
-- Auto can step down after three consecutive missed opportunities before the next log update. Retries do not count as separate misses. The same window cannot cause a second downgrade. Promotion still requires three low-pressure windows with fresh timing and avoids a recently overloaded target. Manual tiers stay fixed.
+- All profiles use a separate per-tier average (50% newest sample) and decaying peak (75% retention), taking the larger for admission. Unique pair IDs are counted once. Old-tier and invalid results cannot promote a tier. Estimates expire after two unsampled one-second windows while active or five while inactive. A rebuild resets pair IDs and history.
+- Auto can step down after three consecutive compute-related misses before the next log update. Retries do not count as separate misses. The same window cannot cause a second downgrade. Promotion still requires three low-pressure windows with fresh timing and avoids a recently overloaded target. Manual tiers stay fixed.
 - A shorter observed source interval can immediately shorten the slot. A longer interval changes the estimate gradually. Host deadlines keep the guard and 0.75 ms minimum remaining-time check. Estimated overload allows at most one trial per eight denied opportunities with at least 2 ms remaining. A pending compute event or unavailable swap-chain slot still blocks dispatch. Real frames with no midpoint are due immediately.
 - `real_slots` and `mid_slots` count scheduled real frames and eligible midpoint opportunities. Seeds, pending-real reseeds and superseded inputs never enter midpoint admission. `mid_dispatches` includes `probe_dispatches`. `gpu_busy` counts unfinished prior compute, `output_slot_busy` counts unavailable presentation slots, and `budget_skips` counts estimated overload. `deadline_skips` includes `mid_expired_after_dispatch`. `mid_gpu_wait` and `present_busy` count retry responses, not dropped frames. Only successful Present calls count as output, including possible duplicates. A missing estimate is -1.
+- `total_present_fps` is successful real plus midpoint Presents per second, including duplicates. `real_busy_attempts` and `mid_busy_attempts` split output retries by slot. `pending_reseeds` counts replacements with an older slot still pending, outside the new midpoint opportunity count. `native_submit_late` is a subset of `deadline_skips`. Host draw times cover native attempts including availability checks and copy setup. GPU copy times are asynchronous samples and may repeat.
 - Constants are uploaded three times per pair (two Census levels and one shared block). The HLSL is unchanged from 0.2.2. The offline WARP harness compares the shared dispatch output byte-for-byte to the independent per-pass bindings on all 45 cases and retains the v0.2.1, temporal, scene-cut and HUD regressions. No physical GPU claims.
 
 ## 0.2.2 Alpha (historical)
@@ -43,16 +69,16 @@ The benchmark requests a hardware D3D11 device with feature level 11.0, prints t
 - A lost capture, mailbox overwrite or clock discontinuity reseeds motion and HUD history. Intentional source limiting does not count as loss. A newer frame supersedes a pending midpoint and gets an immediate real slot.
 - Midpoint Presents include duplicates such as scene-cut fallback. No pixel comparison or unique-frame count. Real and midpoint ages measure host time since capture callback. Pair IDs identify compute samples within each engine instance. The overlay UI and log identify the single WGC adapter.
 
-## Test the same scene with the same game settings
+## Repeatable live comparison
 
-Use a borderless game cap of 60 FPS (or 72 FPS on a 144-Hz display if the game can sustain it), select the matching source cap, and compare:
+Use AC power, the same laptop power mode, GPU routing, driver, display refresh, borderless resolution, graphics settings and repeatable in-game replay. Record the game GPU and the overlay's logged WGC adapter separately. Disable the motion diagnostic. Use a separate game frame-time counter for all four modes. Keep the same cap within a group and repeat groups at 30, 60 and, if supported, 72. Set the app's source limit to match the game cap.
 
-1. Baseline: without LarpFG running, record game FPS and stutter.
-2. Capture only: WGC + owned GPU frame copy, no shader dispatch or overlay. Start, focus the game for about 20 seconds, then use the app's Stop button.
-3. Real only: WGC + overlay, no optical flow/warp or midpoint generation. Ctrl+Shift+F11 stops this mode.
-4. X2 FG: full interpolation. Ctrl+Shift+F11 stops this mode.
+1. **Baseline** — close the overlay and collect the game's FPS and frame times.
+2. **Capture only** — repeat with WGC and ownership copies. Stop from the app.
+3. **Real only** — repeat with capture, overlay copy and presentation. Ctrl+Shift+F11 stops the overlay.
+4. **X2** — repeat with the chosen profile. Compare fixed profiles first, then Auto, recording its tier changes.
 
-Send larpfg-hlsl.log plus game FPS/visible smoothness in those modes. Present counters only count successful DXGI calls, not confirmed scanout refresh or game-render FPS. Timing is sampled; -1 denotes unavailable. No guarantee of increased FPS until physical GPU testing.
+Warm up for 15 seconds and measure the same following 60 seconds three times per mode. Save each run's `larpfg-hlsl.log` segment with version, cap, mode and adapter. Use differences of cumulative counts over that interval, not sums of the snapshots. Compare game frame times and median game FPS separately from captures, mailbox replacements, real and midpoint Presents, busy attempts, deadlines, host peaks, copy samples and p95 gaps. A source limit does not guarantee that rate. Present success cannot prove scanout or unique images. The shared GPU queue, lock contention, WGC and compositor can still delay output. Neither benchmark timing nor software tests validate gameplay speedups.
 
 ## 0.2.0 Alpha — adaptive temporal engine
 

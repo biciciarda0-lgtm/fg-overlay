@@ -304,7 +304,98 @@ bool valid_confidence(const Bytes& c){
 Bytes flat(UINT w,UINT h,uint8_t v){
     Bytes a(size_t(w)*h*4,v);for(size_t i=3;i<a.size();i+=4)a[i]=255;return a;
 }
+// Exercise the production ping-pong state, not just independent cold pairs.
+// The control keeps temporal history but always recomputes both Census inputs
+// and clears all bindings after each pass as in 0.2.3.
+void replay_pipeline(Harness& h,const Shaders& sh){
+    constexpr UINT w=105,height=77;
+    auto upload=[&](const Bytes& pixels){
+        auto f=lf::create_local(h.dev.Get(),w,height);
+        if(!f)throw std::runtime_error("sequence input");
+        h.ctx->UpdateSubresource(f->texture.Get(),0,nullptr,pixels.data(),4*w,0);
+        return f;
+    };
+    auto read=[&](const lf::Tex& tex,UINT bpp=4){
+        D3D11_TEXTURE2D_DESC d{};tex.tex->GetDesc(&d);
+        Texture t;t.w=d.Width;t.h=d.Height;t.bpp=bpp;t.tex=tex.tex;
+        return h.read(t);
+    };
+    auto same=[&](const lf::Tex& a,const lf::Tex& b,UINT bpp=4){
+        auto left=read(a,bpp),right=read(b,bpp);
+        if(left!=right)throw std::runtime_error("cached/full setup mismatch");
+        return left;
+    };
+    auto image=[&](int i){
+        if(i>=12)return shifted(pattern(w,height),w,height,4*(i-12),0);
+        auto pixels=flat(w,height,i>=10?110:40);
+        if(i<9)for(int k=0;k<3;++k)pixels[(32*w+48)*4+k]=255;
+        return pixels;
+    };
+    for(UINT mode=0;mode<4;++mode){
+        lf::ComputePipeline live,control;
+        std::string error;
+        auto first=upload(image(0));
+        for(auto* p:{&live,&control}){
+            p->dev=h.dev;p->ctx=h.ctx;p->w=w;p->h=height;
+            if(!p->init_compute(error))throw std::runtime_error(error);
+            p->previous=first;p->seeded=true;
+        }
+        lf::PairTimer unused;
+        lf::GpuTimer copy;
+        for(int i=1;i<=16;++i){
+            UINT tier=mode==3?UINT(i%3):mode;
+            if(i==13){
+                auto seed=upload(image(i-1));
+                for(auto* p:{&live,&control}){
+                    p->clear_pair();
+                    if(p->cached||p->hud_valid||p->prior_valid||p->previous||p->current)
+                        throw std::runtime_error("history survived reset");
+                    p->previous=seed;p->seeded=true;
+                }
+            }
+            if(live.cached!=(i!=1&&i!=13)||live.prior_valid!=live.cached)
+                throw std::runtime_error("unexpected cache state");
+            auto f=upload(image(i));
+            live.current=f;control.current=f;
+            control.cached=false;
+            live.dispatch(tier,0,unused);
+            control.dispatch<true>(tier,0,unused);
+            auto out=same(live.mid,control.mid);
+            same(live.coarseA,control.coarseA);same(live.coarseB,control.coarseB);
+            same(live.fineA,control.fineA);same(live.fineB,control.fineB);
+            same(live.filtered,control.filtered,16);same(live.filtered_conf,control.filtered_conf,16);
+            if(tier<2)same(live.detail_motion,control.detail_motion,16);
+            auto flag=same(live.scene_flag,control.scene_flag);
+            if(i==10&&(flag[0]!=1||out!=image(i)))throw std::runtime_error("cut fallback");
+            if(i==11&&read(live.prior_scene)[0]!=1)throw std::runtime_error("lost prior cut");
+            if(tier==0){
+                auto ages=same(live.hud_current,control.hud_current);
+                UINT age=ages[4*(16*((w+1)/2)+24)]&15u;
+                if((mode==0&&i==8&&age!=8)||(i==9&&age!=0)||(i==10&&age!=0)||
+                   (mode==0&&i==11&&age!=1)||(mode==3&&age>1))
+                    throw std::runtime_error("packed HUD history transition");
+            }
+            if(i==13&&out!=h.run(sh,w,height,image(12),image(13),tier).output)
+                throw std::runtime_error("reset differs from cold pair");
+            // Copy timer ring and the actual CopyResource path, offline only.
+            copy.poll(h.ctx.Get());
+            int q=copy.begin_after_poll(h.dev.Get(),h.ctx.Get());
+            h.ctx->CopyResource(control.mid.tex.Get(),live.mid.tex.Get());
+            copy.end(h.ctx.Get(),q);
+            if(read(control.mid)!=out||!std::isfinite(copy.poll(h.ctx.Get())))
+                throw std::runtime_error("copy regression");
+            live.advance();control.advance();
+            if(live.hud_valid!=(tier==0)||live.previous!=f||live.computed)
+                throw std::runtime_error("advance state");
+        }
+        std::printf("Shared sequence mode=%u pairs=16 cached=14 reset=1 passed\n",mode);
+    }
+}
 int wmain(int argc,wchar_t** argv){
+    const auto start=lf::HostDeadline::Clock::time_point{};
+    const lf::HostDeadline deadline(750,start);
+    if(deadline.expired(start+std::chrono::microseconds(749))||
+       !deadline.expired(start+std::chrono::microseconds(750)))return 1;
     lf::PresentTicket ticket;
     if(!ticket.needs_copy(0))return 1;
     ticket.copied(0);
@@ -319,6 +410,7 @@ int wmain(int argc,wchar_t** argv){
     if(argc!=8){std::fprintf(stderr,"usage: shader_test <v014.hlsl> <v015.hlsl> <v016.hlsl> <v017.hlsl> <v0181.hlsl> <v019.hlsl> <v021.hlsl>\n");return 2;}
     try{
         Harness h;auto ref=h.reference(argv[1],false),prior=h.reference(argv[2],true),latest=h.reference(argv[3],true),v017=h.reference(argv[4],true),v0181=h.reference(argv[5],true),v019=h.reference(argv[6],true,true),v021=h.reference(argv[7],true,true,true),opt=h.optimized();
+        replay_pipeline(h,opt);
         // Offline smoke test only. WARP may report disjoint timestamps.
         lf::PairTimer timer;
         timer.begin(h.dev.Get(),h.ctx.Get(),1,1);

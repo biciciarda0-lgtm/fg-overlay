@@ -42,14 +42,20 @@ impl History {
     fn estimate(self)->f64{self.average.max(self.peak)}
 }
 
+#[derive(Default)]
+struct Window {
+    slots:u64,misses:u64,output_pressure:bool,
+}
+
 pub struct BudgetController {
+    window:Window,
     profile:Profile,tier:Tier,good_windows:u8,denied:u8,
     history:[History;3],last_id:u64,miss_run:u8,fast_switch:bool,
     pub switches:u64,
 }
 impl BudgetController {
     pub fn new(profile:Profile)->Self {
-        Self{profile,tier:profile.initial(),good_windows:0,denied:0,
+        Self{window:Window::default(),profile,tier:profile.initial(),good_windows:0,denied:0,
             history:Default::default(),last_id:0,miss_run:0,fast_switch:false,switches:0}
     }
     // One native batch covers every stage. Never reapply the latest sample
@@ -67,6 +73,7 @@ impl BudgetController {
     pub fn estimate(&self)->f64 {self.history[self.tier as usize].estimate()}
     pub fn fresh(&self)->bool {self.history[self.tier as usize].fresh}
     pub fn reset_timing(&mut self){
+        self.window=Window::default();
         self.history=Default::default();self.good_windows=0;self.denied=0;
         self.miss_run=0;self.fast_switch=false;
     }
@@ -77,6 +84,7 @@ impl BudgetController {
     }
     fn change(&mut self,next:Tier)->bool{
         if self.tier==next{return false;}
+        self.window=Window::default();
         self.tier=next;self.switches+=1;
         self.good_windows=0;self.denied=0;self.miss_run=0;
         true
@@ -85,20 +93,34 @@ impl BudgetController {
     // the same slot and completions from a previous tier do not count.
     pub fn outcome(&mut self,tier:Tier,presented:bool){
         if self.profile!=Profile::Auto||tier!=self.tier{return;}
+        self.window.slots+=1;
+        self.window.misses+=(!presented) as u64;
         self.miss_run=if presented{0}else{self.miss_run.saturating_add(1)};
         if self.miss_run>=3&&!self.fast_switch&&self.change(self.tier.lower()){
             self.fast_switch=true;
         }
     }
-    pub fn gap(&mut self){self.miss_run=0;}
+    // A pending real or a busy swap chain is not a failed compute trial.
+    // It prevents promotion, but cannot select a cheaper shader by itself.
+    pub fn output_pressure(&mut self){
+        self.window.output_pressure=true;
+        self.gap();
+    }
+    pub fn gap(&mut self){self.miss_run=0;self.good_windows=0;}
+    pub fn finish_window(&mut self,half:Duration)->bool{
+        let Window{slots,misses,output_pressure}=std::mem::take(&mut self.window);
+        self.observe(half,slots,misses,output_pressure)
+    }
     // Once per second. Keep dormant tiers separate, expire old evidence
     // and never make a second change from the same window of misses.
-    pub fn observe(&mut self,half:Duration,slots:u64,missed:u64)->bool {
+    fn observe(&mut self,half:Duration,slots:u64,missed:u64,output_pressure:bool)->bool {
         let fresh=self.fresh().then(||self.estimate());
         for (i,h) in self.history.iter_mut().enumerate(){
             if !h.fresh{h.stale+=1;}
             h.fresh=false;
-            let ttl=if i==self.tier as usize{2}else{3};
+            // An overloaded target must survive the three promotion windows,
+            // but age out so an old sample cannot veto recovery forever.
+            let ttl=if i==self.tier as usize{2}else{5};
             if h.stale>=ttl{*h=History::default();}
         }
         if self.profile!=Profile::Auto{return false;}
@@ -106,7 +128,7 @@ impl BudgetController {
         let budget=Self::available_ms(half);
         let pressure=slots>=6&&missed.saturating_mul(5)>slots;
         let loaded=pressure||fresh.is_some_and(|v|v>budget*0.90);
-        let good=slots>=6&&missed.saturating_mul(20)<=slots&&fresh.is_some_and(|v|v<budget*0.50);
+        let good=!output_pressure&&slots>=6&&missed.saturating_mul(20)<=slots&&fresh.is_some_and(|v|v<budget*0.50);
         if loaded {
             self.good_windows=0;
             return self.change(self.tier.lower());
@@ -119,6 +141,11 @@ impl BudgetController {
             }
         }else{self.good_windows=0;}
         false
+    }
+    // Preserve exactly the admission margin across the native context lock.
+    pub fn slack_us(&self,age:Duration,half:Duration,a:Admission)->u32{
+        let minimum=if a==Admission::Probe{2.0}else{(self.estimate()/0.90).max(0.75)};
+        ((Self::available_ms(half)-age.as_secs_f64()*1000.0-minimum)*1000.0) as u32
     }
     pub fn admit(&mut self,age:Duration,half:Duration)->Admission {
         let remaining=Self::available_ms(half)-age.as_secs_f64()*1000.0;
@@ -137,13 +164,13 @@ mod tests {
     const HALF:Duration=Duration::from_millis(8);
     fn window(c:&mut BudgetController,slots:u64,missed:u64,ms:Option<f64>)->bool{
         if let Some(ms)=ms{c.sample(c.last_id+1,c.tier() as u32,[ms,0.]);}
-        c.observe(HALF,slots,missed)
+        c.observe(HALF,slots,missed,false)
     }
     #[test] fn automatic_degrades_then_recovers_with_hysteresis(){
         let mut c=BudgetController::new(Profile::Auto);
         assert_eq!(c.tier(),Tier::Balanced);
         assert!(window(&mut c,60,16,Some(8.0)));assert_eq!(c.tier(),Tier::Performance);
-        for _ in 0..2{assert!(!window(&mut c,60,0,Some(1.0)));}
+        for _ in 0..4{assert!(!window(&mut c,60,0,Some(1.0)));}
         assert!(window(&mut c,60,0,Some(1.0)));assert_eq!(c.tier(),Tier::Balanced);
         for _ in 0..2{assert!(!window(&mut c,60,0,Some(2.0)));}
         assert!(window(&mut c,60,0,Some(2.0)));assert_eq!(c.tier(),Tier::Quality);
@@ -221,7 +248,7 @@ mod tests {
         assert!(c.sample(10,1,[6.,3.]));
         assert!(!c.sample(10,1,[0.1,0.1]));
         assert!(!c.sample(9,1,[1.,1.]));
-        assert!(c.observe(HALF,60,0));
+        assert!(c.observe(HALF,60,0,false));
         assert_eq!(c.estimate(),0.);
         assert!(c.sample(11,2,[1.,1.]));
         assert!(!c.sample(12,1,[9.,9.]));
@@ -243,5 +270,26 @@ mod tests {
             }
             assert_eq!(c.tier(),p.initial());
         }
+    }
+    #[test] fn inactive_expensive_tier_survives_recovery_check_but_can_expire(){
+        let mut c=BudgetController::new(Profile::Auto);
+        assert!(c.sample(1,1,[4.,4.]));
+        assert!(c.finish_window(HALF));
+        for id in 2..=6{
+            for _ in 0..10{c.outcome(Tier::Performance,true);}
+            assert!(c.sample(id,2,[0.5,0.5]));
+            assert_eq!(c.finish_window(HALF),id==6);
+        }
+        assert_eq!(c.tier(),Tier::Balanced);
+        assert_eq!(c.estimate(),0.);
+    }
+    #[test] fn old_tier_outcomes_cannot_contaminate_window(){
+        let mut c=BudgetController::new(Profile::Auto);
+        for _ in 0..3{c.outcome(Tier::Balanced,false);}
+        assert!(!c.finish_window(HALF));
+        for _ in 0..20{c.outcome(Tier::Balanced,false);}
+        assert_eq!(c.window.slots,0);
+        assert!(!c.finish_window(HALF));
+        assert_eq!(c.switches,1);
     }
 }

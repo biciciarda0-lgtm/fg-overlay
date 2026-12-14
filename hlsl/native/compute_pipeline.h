@@ -67,14 +67,28 @@ struct ComputePipeline{
         prior_scene.make(dev.Get(),1,1,descriptor,true)&&detail_motion.make(dev.Get(),(w+7)/8,(h+7)/8,motion,true)&&
         hud_current.make(dev.Get(),(w+1)/2,(h+1)/2,descriptor,true)&&hud_previous.make(dev.Get(),(w+1)/2,(h+1)/2,descriptor,true);
     }
+    // Each pass replaces all 15 SRVs before setting UAVs. Clear every UAV
+    // immediately, then release SRVs and the shader once at the pair boundary.
+    // FullCleanup provides the 0.2.3 control in offline tests/benchmarks.
+    void clear_inputs(){
+        ID3D11ShaderResourceView* noneS[15]={};
+        ctx->CSSetShaderResources(0,15,noneS);
+        ctx->CSSetShader(nullptr,nullptr,0);
+    }
+    template<bool FullCleanup>
     void pass(ID3D11ComputeShader* shader,UINT x,UINT y,ID3D11ShaderResourceView* const* srvs,ID3D11UnorderedAccessView* const* uavs){
         ctx->CSSetShader(shader,nullptr,0);
         ctx->CSSetShaderResources(0,15,srvs);ctx->CSSetUnorderedAccessViews(0,7,uavs,nullptr);
         ctx->Dispatch((x+7)/8,(y+7)/8,1);
-        ID3D11ShaderResourceView* noneS[15]={};ID3D11UnorderedAccessView* noneU[7]={};
-        ctx->CSSetShaderResources(0,15,noneS);ctx->CSSetUnorderedAccessViews(0,7,noneU,nullptr);
-        ctx->CSSetShader(nullptr,nullptr,0);
+        ID3D11UnorderedAccessView* noneU[7]={};
+        if constexpr(FullCleanup){
+            ID3D11ShaderResourceView* noneS[15]={};
+            ctx->CSSetShaderResources(0,15,noneS);
+        }
+        ctx->CSSetUnorderedAccessViews(0,7,noneU,nullptr);
+        if constexpr(FullCleanup)ctx->CSSetShader(nullptr,nullptr,0);
     }
+    template<bool FullCleanup=false>
     void dispatch(UINT tier,UINT debug,PairTimer& compute){
         // Three constant uploads per pair: two Census levels and one block
         // shared by every subsequent dispatch. No other writer under the guard.
@@ -86,7 +100,7 @@ struct ComputePipeline{
             ID3D11ShaderResourceView* srvs[15]={previous->srv.Get(),current->srv.Get()};
             ID3D11UnorderedAccessView* uavs[7]={cached?nullptr:(divisor==8?coarseA.uav.Get():fineA.uav.Get()),divisor==8?coarseB.uav.Get():fineB.uav.Get()};
             ctx->UpdateSubresource(constants.Get(),0,nullptr,&p,0,0);
-            pass(census.Get(),lw,lh,srvs,uavs);
+            pass<FullCleanup>(census.Get(),lw,lh,srvs,uavs);
         }
         compute.mark(ctx.Get(),1);
         const bool use_detail=tier<2u;
@@ -97,51 +111,52 @@ struct ComputePipeline{
         {
             ID3D11ShaderResourceView* srvs[15]={previous->srv.Get(),current->srv.Get(),nullptr,nullptr,fineA.srv.Get(),fineB.srv.Get()};
             ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,global_candidates.uav.Get()};
-            pass(global_predict.Get(),32,1,srvs,uavs); // four 64-lane workgroups
+            pass<FullCleanup>(global_predict.Get(),32,1,srvs,uavs); // four 64-lane workgroups
         }
         {
             ID3D11ShaderResourceView* srvs[15]={nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,global_candidates.srv.Get()};
             ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,global_hint.uav.Get()};
-            pass(global_resolve.Get(),1,1,srvs,uavs); // GPU-only reduction
+            pass<FullCleanup>(global_resolve.Get(),1,1,srvs,uavs); // GPU-only reduction
         }
         compute.mark(ctx.Get(),2);
         {
             ID3D11ShaderResourceView* srvs[15]={previous->srv.Get(),current->srv.Get(),coarseA.srv.Get(),coarseB.srv.Get(),fineA.srv.Get(),fineB.srv.Get(),nullptr,nullptr,nullptr,global_hint.srv.Get()};
             ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,raw.uav.Get(),nullptr,raw_conf.uav.Get()};
-            pass(match.Get(),gw,gh,srvs,uavs);
+            pass<FullCleanup>(match.Get(),gw,gh,srvs,uavs);
         }
         compute.mark(ctx.Get(),3);
         {
             ID3D11ShaderResourceView* srvs[15]={nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,raw.srv.Get(),raw_conf.srv.Get()};
             ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,filtered.uav.Get(),nullptr,filtered_conf.uav.Get()};
-            pass(median.Get(),gw,gh,srvs,uavs);
+            pass<FullCleanup>(median.Get(),gw,gh,srvs,uavs);
         }
         {
             ID3D11ShaderResourceView* srvs[15]={nullptr,nullptr,coarseA.srv.Get(),coarseB.srv.Get(),nullptr,nullptr,filtered.srv.Get(),filtered_conf.srv.Get()};
             ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,nullptr,nullptr,nullptr,scene_flag.uav.Get()};
-            pass(scene_gate.Get(),1,1,srvs,uavs); // one group; result remains GPU-only
+            pass<FullCleanup>(scene_gate.Get(),1,1,srvs,uavs); // one group; result remains GPU-only
         }
         compute.mark(ctx.Get(),4);
         if(use_detail){
             ID3D11ShaderResourceView* srvs[15]={previous->srv.Get(),current->srv.Get(),nullptr,nullptr,nullptr,nullptr,filtered.srv.Get(),filtered_conf.srv.Get(),scene_flag.srv.Get(),nullptr,
                 prior_valid?prior_flow.srv.Get():nullptr,prior_valid?prior_conf.srv.Get():nullptr,prior_valid?prior_scene.srv.Get():nullptr};
             ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,detail_motion.uav.Get()};
-            pass(detail.Get(),(w+7)/8,(h+7)/8,srvs,uavs);
+            pass<FullCleanup>(detail.Get(),(w+7)/8,(h+7)/8,srvs,uavs);
         }
         compute.mark(ctx.Get(),5);
         if(pair_hud){
             ID3D11ShaderResourceView* srvs[15]={previous->srv.Get(),current->srv.Get(),nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,scene_flag.srv.Get(),
                 nullptr,nullptr,nullptr,nullptr,nullptr,hud_valid?hud_previous.srv.Get():nullptr};
             ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,nullptr,nullptr,nullptr,hud_current.uav.Get()};
-            pass(hud_age.Get(),(w+1)/2,(h+1)/2,srvs,uavs);
+            pass<FullCleanup>(hud_age.Get(),(w+1)/2,(h+1)/2,srvs,uavs);
         }
         compute.mark(ctx.Get(),6);
         {
             ID3D11ShaderResourceView* srvs[15]={previous->srv.Get(),current->srv.Get(),nullptr,nullptr,nullptr,nullptr,filtered.srv.Get(),filtered_conf.srv.Get(),scene_flag.srv.Get(),
                 nullptr,nullptr,nullptr,nullptr,use_detail?detail_motion.srv.Get():nullptr,pair_hud?hud_current.srv.Get():nullptr};
             ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,nullptr,mid.uav.Get()};
-            pass(warp.Get(),w,h,srvs,uavs);
+            pass<FullCleanup>(warp.Get(),w,h,srvs,uavs);
         }
+        if constexpr(!FullCleanup)clear_inputs();
         compute.mark(ctx.Get(),7);
         computed=true;
     }

@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <charconv>
+#include <optional>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -36,22 +38,79 @@ void check(HRESULT hr,const char* where){
         throw std::runtime_error(out.str());
     }
 }
-void device(lf::ComputePipeline& p,bool smoke){
+struct Options {
+    bool list=false,large=false,smoke=false,compare=false;
+    std::optional<UINT> adapter;
+};
+bool parse(int argc,char** argv,Options& o){
+    for(int i=1;i<argc;++i){
+        std::string arg=argv[i];
+        if(arg=="--list-adapters"&&argc==2)o.list=true;
+        else if(arg=="--warp-smoke"&&!o.smoke)o.smoke=true;
+        else if(arg=="--1440p"&&!o.large)o.large=true;
+        else if(arg=="--compare-setup"&&!o.compare)o.compare=true;
+        else if(arg=="--adapter"&&!o.adapter&&i+1<argc){
+            std::string value=argv[++i];
+            UINT index=0;
+            auto end=value.data()+value.size();
+            auto parsed=std::from_chars(value.data(),end,index);
+            if(parsed.ec!=std::errc{}||parsed.ptr!=end)return false;
+            o.adapter=index;
+        }else return false;
+    }
+    return !(o.smoke&&(o.large||o.adapter));
+}
+std::string describe(const DXGI_ADAPTER_DESC1& desc){
+    char name[512]{};
+    if(!WideCharToMultiByte(CP_UTF8,0,desc.Description,-1,name,sizeof(name),nullptr,nullptr))
+        throw std::runtime_error("Cannot decode adapter description");
+    std::ostringstream out;
+    out<<"adapter="<<name<<" vendor=0x"<<std::hex<<desc.VendorId<<" device=0x"<<desc.DeviceId
+       <<" luid="<<UINT(desc.AdapterLuid.HighPart)<<':'<<desc.AdapterLuid.LowPart;
+    return out.str();
+}
+// Use the actual DXGI ordinal, including any gaps due to software entries.
+ComPtr<IDXGIAdapter1> enumerate(const Options& o,DXGI_ADAPTER_DESC1& selected){
+    ComPtr<IDXGIFactory1> factory;
+    check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)),"CreateDXGIFactory1");
+    UINT found=0;
+    for(UINT i=0;;++i){
+        ComPtr<IDXGIAdapter1> adapter;
+        HRESULT hr=factory->EnumAdapters1(i,&adapter);
+        if(hr==DXGI_ERROR_NOT_FOUND)break;
+        check(hr,"EnumAdapters1");
+        DXGI_ADAPTER_DESC1 desc{};
+        check(adapter->GetDesc1(&desc),"GetDesc1");
+        if(desc.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)continue;
+        ++found;
+        if(o.list)emit("index="+std::to_string(i)+" "+describe(desc));
+        if(o.adapter&&*o.adapter==i){selected=desc;return adapter;}
+    }
+    if(o.adapter)throw std::runtime_error("No hardware adapter with this index. Run --list-adapters.");
+    emit("hardware_adapters="+std::to_string(found));
+    return {};
+}
+void device(lf::ComputePipeline& p,const Options& o){
+    DXGI_ADAPTER_DESC1 selected{};
+    ComPtr<IDXGIAdapter1> chosen;
+    if(o.adapter)chosen=enumerate(o,selected);
+    auto type=chosen?D3D_DRIVER_TYPE_UNKNOWN:o.smoke?D3D_DRIVER_TYPE_WARP:D3D_DRIVER_TYPE_HARDWARE;
     D3D_FEATURE_LEVEL level=D3D_FEATURE_LEVEL_11_0;
-    check(D3D11CreateDevice(nullptr,smoke?D3D_DRIVER_TYPE_WARP:D3D_DRIVER_TYPE_HARDWARE,
-          nullptr,0,&level,1,D3D11_SDK_VERSION,&p.dev,nullptr,&p.ctx),"D3D11CreateDevice");
+    check(D3D11CreateDevice(chosen.Get(),type,nullptr,0,&level,1,D3D11_SDK_VERSION,
+          &p.dev,nullptr,&p.ctx),"D3D11CreateDevice");
     ComPtr<IDXGIDevice> dx;ComPtr<IDXGIAdapter> adapter;ComPtr<IDXGIAdapter1> ad;
     check(p.dev.As(&dx),"DXGI device");
     check(dx->GetAdapter(&adapter),"GetAdapter");
     check(adapter.As(&ad),"DXGI adapter");
     DXGI_ADAPTER_DESC1 desc{};
     check(ad->GetDesc1(&desc),"GetDesc1");
-    char name[512]{};
-    if(!WideCharToMultiByte(CP_UTF8,0,desc.Description,-1,name,sizeof(name),nullptr,nullptr))
-        throw std::runtime_error("Cannot decode adapter description");
-    emit(std::string("adapter=")+name+(smoke?" driver=WARP software smoke":" driver=D3D11 hardware"));
-    if(!smoke&&(desc.Flags&DXGI_ADAPTER_FLAG_SOFTWARE))
+    if(!o.smoke&&(desc.Flags&DXGI_ADAPTER_FLAG_SOFTWARE))
         throw std::runtime_error("Software adapter rejected in hardware mode");
+    if(chosen&&(desc.AdapterLuid.LowPart!=selected.AdapterLuid.LowPart||
+               desc.AdapterLuid.HighPart!=selected.AdapterLuid.HighPart))
+        throw std::runtime_error("Created device does not match selected adapter");
+    emit(describe(desc)+(o.smoke?" driver=WARP software smoke":" driver=D3D11 hardware"));
+    if(!o.smoke)emit(o.adapter?"selection=DXGI index "+std::to_string(*o.adapter):"selection=system default");
 }
 
 // Pre-upload a looping pan, independently translating patch and fixed reticle.
@@ -98,6 +157,7 @@ std::pair<double,double> summary(std::vector<double> v){
     size_t n=v.size();
     return {(v[(n-1)/2]+v[n/2])*0.5,v[(95*n+99)/100-1]};
 }
+template<bool FullCleanup>
 void measure(lf::ComputePipeline& p,const Frames& frames,UINT tier,UINT warm,UINT count){
     ComPtr<ID3D11Query> done;
     D3D11_QUERY_DESC d{D3D11_QUERY_EVENT,0};
@@ -111,7 +171,7 @@ void measure(lf::ComputePipeline& p,const Frames& frames,UINT tier,UINT warm,UIN
             const UINT id=base+i+1;
             p.current=frames[id%frames.size()];
             timers[i].begin(p.dev.Get(),p.ctx.Get(),id,tier,true);
-            p.dispatch(tier,0,timers[i]);
+            p.dispatch<FullCleanup>(tier,0,timers[i]);
             p.advance();
         }
         drain(p.ctx.Get(),done.Get());
@@ -144,11 +204,12 @@ void measure(lf::ComputePipeline& p,const Frames& frames,UINT tier,UINT warm,UIN
 }
 }
 int main(int argc,char** argv){
-    const std::string mode=argc>1?argv[1]:"";
-    const bool smoke=mode=="--warp-smoke",large=mode=="--1440p";
-    if(argc>2||(argc==2&&!large&&!smoke)){
-        std::cerr<<"Usage: larpfg-benchmark.exe [--1440p | --warp-smoke]\n";return 2;
+    Options o;
+    if(!parse(argc,argv,o)){
+        std::cerr<<"Usage: larpfg-benchmark.exe --list-adapters | [--adapter N] [--1440p] [--compare-setup] | --warp-smoke [--compare-setup]\n";
+        return 2;
     }
+    const bool smoke=o.smoke,large=o.large;
     try{
         wchar_t path[32768]{};
         DWORD n=GetModuleFileNameW(nullptr,path,32768);
@@ -158,22 +219,33 @@ int main(int argc,char** argv){
         if(!log_file)throw std::runtime_error("Extract to a writable directory for larpfg-benchmark.log");
         SYSTEMTIME t{};GetSystemTime(&t);
         std::ostringstream header;
-        header<<"LarpFG HLSL 0.2.3 Alpha | UTC "<<t.wYear<<'-'<<t.wMonth<<'-'<<t.wDay<<' '
+        header<<"LarpFG HLSL 0.2.4 Alpha | UTC "<<t.wYear<<'-'<<t.wMonth<<'-'<<t.wDay<<' '
               <<t.wHour<<':'<<t.wMinute<<':'<<t.wSecond;
         emit(header.str());
         emit("Isolated synthetic compute only. Excludes WGC, game FPS, Present, scanout and input latency. WGC adapter may differ.");
+        if(o.list){
+            DXGI_ADAPTER_DESC1 unused{};
+            enumerate(o,unused);
+            return 0;
+        }
         if(smoke)emit("WARP SOFTWARE SMOKE ONLY. No hardware results.");
         if(summary({4,2,3,1})!=std::make_pair(2.5,4.0))throw std::runtime_error("Percentile self-test failed");
         lf::ComputePipeline p;
         p.w=smoke?128:large?2560:1920;p.h=smoke?96:large?1440:1080;
         const UINT warm=smoke?4:8,count=smoke?4:64;
-        device(p,smoke);
+        device(p,o);
         emit("scene=pan-patch-hud-v1 dimensions="+std::to_string(p.w)+"x"+std::to_string(p.h)+
              " warmup="+std::to_string(warm)+" measured="+std::to_string(count)+" batch=4");
         std::string error;
         if(!p.init_compute(error))throw std::runtime_error(error);
         auto frames=prepare(p);
-        for(UINT tier=0;tier<3;++tier)measure(p,frames,tier,warm,count);
+        if(o.compare){
+            emit("Same shader bytecode, native binding cleanup comparison only. Fixed order, separate warmups.");
+            emit("setup=v023-full-clear");
+            for(UINT tier=0;tier<3;++tier)measure<true>(p,frames,tier,warm,count);
+        }
+        emit("setup=v024-pair-clear");
+        for(UINT tier=0;tier<3;++tier)measure<false>(p,frames,tier,warm,count);
         emit("Benchmark complete. Results appended to larpfg-benchmark.log");
         return 0;
     }catch(const std::exception& e){

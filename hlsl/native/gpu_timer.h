@@ -12,7 +12,7 @@ class GpuTimer {
     unsigned long long seq=0,last_seq=0;
     double last=-1; unsigned last_tag=0;
 public:
-    unsigned long long sample_sequence() const {return last_seq;}
+    double latest() const {return last;}
     unsigned sample_tag() const {return last_tag;}
     double poll(ID3D11DeviceContext* ctx) {
         for(auto& s:slots) if(s.pending) {
@@ -20,16 +20,19 @@ public:
             UINT64 a=0,b=0;
             const UINT flag=D3D11_ASYNC_GETDATA_DONOTFLUSH;
             HRESULT rd=ctx->GetData(s.disjoint.Get(),&d,sizeof(d),flag);
+            if(rd==S_FALSE)continue;
+            if(FAILED(rd)){s.pending=false;continue;}
             HRESULT ra=ctx->GetData(s.start.Get(),&a,sizeof(a),flag);
             HRESULT rb=ctx->GetData(s.end.Get(),&b,sizeof(b),flag);
-            if(FAILED(rd)||FAILED(ra)||FAILED(rb)){s.pending=false;continue;}
-            if(rd!=S_OK||ra!=S_OK||rb!=S_OK) continue;
+            if(FAILED(ra)||FAILED(rb)){s.pending=false;continue;}
+            if(ra!=S_OK||rb!=S_OK) continue;
             s.pending=false;
             if(s.sequence>last_seq){last_seq=s.sequence;last_tag=s.tag;last=(!d.Disjoint&&d.Frequency&&b>=a)?1000.0*double(b-a)/double(d.Frequency):-1;}
         }
         return last;
     }
-    int begin(ID3D11Device* dev,ID3D11DeviceContext* ctx,unsigned tag=0,UINT64 pair=0) {
+    // Both copy paths poll once immediately before calling this method.
+    int begin_after_poll(ID3D11Device* dev,ID3D11DeviceContext* ctx,unsigned tag=0,UINT64 pair=0) {
         if(disabled) return -1;
         if(!initialized){
             for(auto& s:slots){
@@ -40,7 +43,6 @@ public:
             }
             initialized=true;
         }
-        poll(ctx);
         for(int i=0;i<int(slots.size());++i)if(!slots[i].pending){
             auto& s=slots[i];s.sequence=pair?pair:++seq;s.tag=tag;
             ctx->Begin(s.disjoint.Get());ctx->End(s.start.Get());return i;
@@ -65,6 +67,7 @@ class PairTimer {
     UINT64 id=0;
     UINT tier=0;
 public:
+    bool outstanding() const {return pending;}
     UINT64 completed=0;
     UINT profile=~0u;
     double ms[7]={-1,-1,-1,-1,-1,-1,-1};

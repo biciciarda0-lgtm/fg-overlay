@@ -64,7 +64,7 @@ struct Producer{
                 if(FAILED(hr)){f.reset();continue;}
                 f->pending=false;
             }
-            int q=timer.begin(dev.Get(),ctx.Get());
+            int q=timer.begin_after_poll(dev.Get(),ctx.Get());
             D3D11_BOX box{0,0,0,w,h,1};
             ctx->CopySubresourceRegion(f->texture.Get(),0,0,0,0,source,0,&box);
             timer.end(ctx.Get(),q);ctx->End(f->copied.Get());f->pending=true;
@@ -204,24 +204,36 @@ struct Engine:lf::ComputePipeline{
         if(FAILED(hr))return -2;
         query_pending=false;return 1;
     }
-    int submit(const lf::LocalRef& f,UINT settings=0){
+    int submit(const lf::LocalRef& f,UINT settings=0,UINT slack_us=~0u){
+        lf::HostDeadline deadline(slack_us);
         const UINT tier=(std::min)(settings&255u,2u);const UINT debug=(settings>>8)&1u;
         ComPtr<ID3D11Device> source;f->texture->GetDevice(&source);
         if(source.Get()!=dev.Get()||f->width!=w||f->height!=h)return -3;
-        Guard guard(multi.Get());
         if(computed)return -2;
+        // Output-thread state only. A real fallback need not acquire the
+        // WGC context lock to retain a reference to an already owned frame.
         if(!seeded){previous=f;seeded=true;cached=false;return 1;}
-        int r=ready();if(r<=0)return r==0?3:r;
+        if(query_pending){
+            Guard guard(multi.Get());
+            int r=ready();if(r<=0)return r==0?3:r;
+        }
         // Reserve a presentation slot before spending GPU time on a midpoint.
         int slot=acquire_slot();
         if(slot!=1)return slot==3?4:slot; // 3 = prior compute, 4 = no output slot
+        Guard guard(multi.Get());
+        if(deadline.expired())return 5;
         current=f;
         ++pair_id;
         compute.begin(dev.Get(),ctx.Get(),pair_id,tier);
         dispatch(tier,debug,compute);
         ctx->End(event.Get());ctx->Flush();query_pending=true;return 2;
     }
-    void reset(){hide();clear_pair();}
+    void reset(){
+        hide();clear_pair();
+        // Old measurements cannot become fresh after a focus/outage reset.
+        // The separate compute completion event must still gate new work.
+        if(compute.completed||compute.outstanding())compute=lf::PairTimer{};
+    }
     // The explicit multithread lock protects only immediate-context commands.
     // DXGI/DComp calls (including Present) never run inside this outer lock.
     int acquire_slot(){
@@ -233,7 +245,7 @@ struct Engine:lf::ComputePipeline{
         }
         return 1;
     }
-    int present_texture(ID3D11Texture2D* texture,uint64_t token,double* gpu_ms){
+    int present_texture(ID3D11Texture2D* texture,uint64_t token,double* gpu_ms,const lf::HostDeadline* deadline=nullptr){
         if(!foreground(target,pid)){hide();return 0;}
         int slot=acquire_slot();
         if(slot!=1)return slot;
@@ -245,16 +257,18 @@ struct Engine:lf::ComputePipeline{
             if(FAILED(swap->GetBuffer(0,IID_PPV_ARGS(&back))))return -2;
             {
                 Guard guard(multi.Get());
+                if(deadline&&deadline->expired())return 5;
                 *gpu_ms=present_timer.poll(ctx.Get());
-                int q=present_timer.begin(dev.Get(),ctx.Get());
+                int q=present_timer.begin_after_poll(dev.Get(),ctx.Get());
                 ctx->CopyResource(back.Get(),texture);
                 present_timer.end(ctx.Get(),q);
             }
             present_ticket.copied(token);
         }else{
-            Guard guard(multi.Get());
-            *gpu_ms=present_timer.poll(ctx.Get());
+            // Same prepared ticket. Poll again only on the next new copy.
+            *gpu_ms=present_timer.latest();
         }
+        if(deadline&&deadline->expired())return 5;
         HRESULT hr=swap->Present(1,DXGI_PRESENT_DO_NOT_WAIT);
         if(hr==DXGI_ERROR_WAS_STILL_DRAWING)return 3;
         present_ticket.invalidate();
@@ -264,10 +278,11 @@ struct Engine:lf::ComputePipeline{
         if(!shown){ShowWindow(window,SW_SHOWNOACTIVATE);shown=true;}
         return 1;
     }
-    int draw_mid(uint64_t token,double* gpu_ms){
+    int draw_mid(uint64_t token,double* gpu_ms,UINT remaining_us){
+        lf::HostDeadline deadline(remaining_us);
         if(!computed)return -2;
-        {Guard guard(multi.Get());int r=ready();if(r<=0)return r==0?4:r;}
-        return present_texture(mid.tex.Get(),token,gpu_ms);
+        if(query_pending){Guard guard(multi.Get());int r=ready();if(r<=0)return r==0?4:r;}
+        return present_texture(mid.tex.Get(),token,gpu_ms,&deadline);
     }
     int draw_real(const lf::LocalRef& frame,uint64_t token,double* gpu_ms){
         if(!frame||frame->width!=w||frame->height!=h)return -3;
@@ -296,7 +311,7 @@ API void* lf_engine_create(void* frame,uintptr_t hwnd,uint32_t pid,UINT enable_f
     }catch(...){msg(info,cap,"Native initialization exception");return nullptr;}
 }
 API int lf_engine_submit(void* e,void* frame){if(!e||!frame)return -2;return static_cast<Engine*>(e)->submit(*static_cast<lf::LocalRef*>(frame));}
-API int lf_engine_submit_v023(void* e,void* frame,UINT tier){if(!e||!frame)return -2;return static_cast<Engine*>(e)->submit(*static_cast<lf::LocalRef*>(frame),tier);}
+API int lf_engine_submit_v024(void* e,void* frame,UINT tier,UINT slack_us){if(!e||!frame)return -2;return static_cast<Engine*>(e)->submit(*static_cast<lf::LocalRef*>(frame),tier,slack_us);}
 API int lf_engine_compatible(void* e,void* frame){
     if(!e||!frame)return 0;
     auto* p=static_cast<Engine*>(e);const auto& f=*static_cast<lf::LocalRef*>(frame);
@@ -305,7 +320,7 @@ API int lf_engine_compatible(void* e,void* frame){
     return source.Get()==p->dev.Get()?1:0;
 }
 API int lf_engine_poll(void* e){return e?static_cast<Engine*>(e)->poll():-2;}
-API int lf_engine_draw_mid(void* e,uint64_t token,double* gpu_ms){return e&&gpu_ms?static_cast<Engine*>(e)->draw_mid(token,gpu_ms):-2;}
+API int lf_engine_draw_mid_v024(void* e,uint64_t token,double* gpu_ms,UINT remaining_us){return e&&gpu_ms?static_cast<Engine*>(e)->draw_mid(token,gpu_ms,remaining_us):-2;}
 API int lf_engine_draw_real(void* e,void* frame,uint64_t token,double* gpu_ms){return e&&frame&&gpu_ms?static_cast<Engine*>(e)->draw_real(*static_cast<lf::LocalRef*>(frame),token,gpu_ms):-2;}
 API void lf_engine_clear_pair(void* e){if(e)static_cast<Engine*>(e)->clear_pair();}
 API void* lf_wake_create(){auto* w=new(std::nothrow) Wake();if(w&&!w->event){delete w;return nullptr;}return w;}
@@ -316,9 +331,9 @@ API void lf_engine_advance(void* e){if(e)static_cast<Engine*>(e)->advance();}
 API void lf_engine_reset(void* e){if(e)static_cast<Engine*>(e)->reset();}
 API void lf_engine_metrics_v022(void* e,double* ms,uint64_t* id,UINT* tier){
     if(!e||!ms||!id||!tier)return;
-    auto* p=static_cast<Engine*>(e);Guard guard(p->multi.Get());
+    auto* p=static_cast<Engine*>(e);
     auto& sample=p->compute;
-    sample.poll(p->ctx.Get());
+    if(sample.outstanding()){Guard guard(p->multi.Get());sample.poll(p->ctx.Get());}
     std::copy_n(sample.ms,7,ms);
     *id=sample.completed;*tier=sample.profile;
 }

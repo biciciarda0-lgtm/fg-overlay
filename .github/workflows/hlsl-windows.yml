@@ -1,4 +1,4 @@
-name: HLSL 0.2.3 Alpha Windows
+name: HLSL 0.2.4 Alpha Windows
 on:
   push:
     branches: [larpfg-hlsl]
@@ -42,18 +42,28 @@ jobs:
       - name: Smoke test standalone benchmark on software D3D11
         timeout-minutes: 3
         run: |
-          & ./native-build/Release/larpfg-benchmark.exe --warp-smoke
+          $bench = './native-build/Release/larpfg-benchmark.exe'
+          & $bench --list-adapters
+          if ($LASTEXITCODE -ne 0) { throw 'Adapter enumeration failed' }
+          $PSNativeCommandUseErrorActionPreference = $false
+          & $bench --adapter 4294967295
+          if ($LASTEXITCODE -ne 1) { throw 'Invalid hardware selection must fail' }
+          & $bench --warp-smoke --adapter 0
+          if ($LASTEXITCODE -ne 2) { throw 'Hardware and WARP flags must be mutually exclusive' }
+          & $bench --warp-smoke --compare-setup
           if ($LASTEXITCODE -ne 0) { throw 'Benchmark failed' }
           $lines = Get-Content ./native-build/Release/larpfg-benchmark.log
           if (!($lines -match 'driver=WARP software smoke') -or !($lines -match 'dimensions=128x96 warmup=4 measured=4')) { throw 'Expected WARP smoke only' }
+          if (!($lines -match '^hardware_adapters=') -or !($lines -match '^ERROR No hardware adapter')) { throw 'Enumeration or invalid-index handling failed' }
+          if (!($lines -match '^setup=v023-full-clear$') -or !($lines -match '^setup=v024-pair-clear$')) { throw 'Missing setup comparison' }
           foreach ($tierName in 'Quality','Balanced','Performance') {
-            if (!($lines -match "^profile=$tierName valid_pairs=[0-4]/4$")) { throw "Missing $tierName benchmark result" }
+            if (@($lines -match "^profile=$tierName valid_pairs=[0-4]/4$").Count -ne 2) { throw "Missing $tierName benchmark result" }
           }
           foreach ($stage in 'Census','Global','Match','MedianScene','Detail','HUD','Warp','Total') {
             $rows = @($lines -match "^  $stage (median_ms=[0-9.]+ p95_ms=[0-9.]+|unavailable|skipped)$")
-            if ($rows.Count -ne 3) { throw "Missing $stage results" }
+            if ($rows.Count -ne 6) { throw "Missing $stage results" }
             $skips = if ($stage -eq 'Detail') { 1 } elseif ($stage -eq 'HUD') { 2 } else { 0 }
-            if (@($rows -match ' skipped$').Count -ne $skips) { throw "Incorrect $stage skip count" }
+            if (@($rows -match ' skipped$').Count -ne (2 * $skips)) { throw "Incorrect $stage skip count" }
           }
       - run: rustup update stable
       - uses: Swatinem/rust-cache@v2
@@ -64,8 +74,8 @@ jobs:
       - name: Package independent alpha
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target/release/larpfg-hlsl.exe,native-build/Release/larpfg_hlsl.dll,native-build/Release/larpfg-benchmark.exe,README.md,LICENSE dist/
-          $expected = 'larpfg-hlsl.exe','larpfg_hlsl.dll','larpfg-benchmark.exe','README.md','LICENSE'
+          Copy-Item target/release/larpfg-hlsl.exe,native-build/Release/larpfg_hlsl.dll,native-build/Release/larpfg-benchmark.exe,README.md,LICENSE,HISTORY-v0.2.4.md dist/
+          $expected = 'larpfg-hlsl.exe','larpfg_hlsl.dll','larpfg-benchmark.exe','README.md','LICENSE','HISTORY-v0.2.4.md'
           $files = Get-ChildItem dist -File
           if (Compare-Object $expected $files.Name) { throw 'Unexpected ZIP contents' }
           if ($files | Where-Object Length -eq 0) { throw 'Empty file in package' }
@@ -80,19 +90,19 @@ jobs:
           Get-ChildItem dist | Select-Object Name,Length
       - uses: actions/upload-artifact@v4
         with:
-          name: larpfg-hlsl-v0.2.3-alpha-windows
+          name: larpfg-hlsl-v0.2.4-alpha-windows
           path: hlsl/dist/
           if-no-files-found: error
   publish-alpha:
     needs: build
-    if: github.event_name == 'push' && github.ref == 'refs/heads/larpfg-hlsl' && needs.build.outputs.version == '0.2.3'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/larpfg-hlsl' && needs.build.outputs.version == '0.2.4'
     runs-on: windows-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: larpfg-hlsl-v0.2.3-alpha-windows
+          name: larpfg-hlsl-v0.2.4-alpha-windows
           path: package
       - name: Publish tested Windows ZIP as prerelease
         shell: pwsh
@@ -100,17 +110,27 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          $tag = 'larpfg-hlsl-v0.2.3-alpha'
+          $tag = 'larpfg-hlsl-v0.2.4-alpha'
           gh release view $tag --repo $env:GH_REPO *> $null
           if ($LASTEXITCODE -eq 0) { Write-Host "Release already exists; leaving it unchanged."; exit 0 }
-          Compress-Archive -Path package/* -DestinationPath LarpFG-HLSL-v0.2.3-alpha.zip
+          Compress-Archive -Path package/* -DestinationPath LarpFG-HLSL-v0.2.4-alpha.zip
+          Expand-Archive -Path LarpFG-HLSL-v0.2.4-alpha.zip -DestinationPath verified
+          $expected = Get-ChildItem package -File
+          if ($expected.Count -ne 6 -or (Compare-Object $expected.Name (Get-ChildItem verified -File).Name)) { throw 'ZIP contents differ' }
+          foreach ($file in $expected) {
+            if ((Get-FileHash $file.FullName).Hash -ne (Get-FileHash (Join-Path verified $file.Name)).Hash) { throw "ZIP mismatch $($file.Name)" }
+          }
+          $head = gh api "repos/$env:GH_REPO/branches/larpfg-hlsl" --jq .commit.sha
+          if ($LASTEXITCODE -ne 0 -or $head -ne $env:GITHUB_SHA) { throw 'Branch moved since build' }
+          $tags = gh api "repos/$env:GH_REPO/git/matching-refs/tags/$tag" --jq '.[].ref'
+          if ($LASTEXITCODE -ne 0 -or $tags -contains "refs/tags/$tag") { throw 'Cannot confirm unused tag' }
           $notes = @'
           Experimental independent Windows X2 alpha (DX11 / HLSL / Rust).
-          Adaptive Compute & GPU Benchmark Update. Per-tier GPU history, faster Auto response and separate slot diagnostics. Requires Microsoft Visual C++ v14 Redistributable (x64).
-          Run larpfg-benchmark.exe for isolated 1080p compute or add --1440p. Results append to larpfg-benchmark.log. No game or network needed. Benchmark results do not measure game FPS, scanout or input latency. The selected adapter can differ from WGC.
+          Historical Regression & Real-Frame Performance Update. Newest real first, separate compute and output pressure, fewer DX11 state changes and cached-pair regressions. Requires Microsoft Visual C++ v14 Redistributable (x64).
+          Run larpfg-benchmark.exe for 1080p or add --1440p. Use --list-adapters, --adapter N and optional --compare-setup for isolated comparisons. Results append to larpfg-benchmark.log. No game or network needed. Benchmark results do not measure game FPS, scanout or input latency. The selected adapter can differ from WGC.
           Windows build, Rust tests, WARP regressions and software benchmark smoke passed. Real GPU performance and game compatibility are not verified.
           Extract the full archive and run larpfg-hlsl.exe. X3 and dual-GPU are not included.
           '@
           $notes | Set-Content release-notes.md -Encoding utf8
-          gh release create $tag LarpFG-HLSL-v0.2.3-alpha.zip --repo $env:GH_REPO --target $env:GITHUB_SHA --title 'LarpFG HLSL v0.2.3 Alpha' --notes-file release-notes.md --prerelease --latest=false
+          gh release create $tag LarpFG-HLSL-v0.2.4-alpha.zip --repo $env:GH_REPO --target $env:GITHUB_SHA --title 'LarpFG HLSL v0.2.4 Alpha' --notes-file release-notes.md --prerelease --latest=false
           if ($LASTEXITCODE -ne 0) { throw 'GitHub prerelease publication failed; the build artifact remains available' }
