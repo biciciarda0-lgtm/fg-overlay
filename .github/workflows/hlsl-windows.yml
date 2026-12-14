@@ -40,6 +40,6 @@ jobs:
           Get-ChildItem dist | Select-Object Name,Length
       - uses: actions/upload-artifact@v4
         with:
-          name: larpfg-hlsl-v0.1.0-alpha-windows
+          name: larpfg-hlsl-v0.1.1-alpha-windows
           path: hlsl/dist/
           if-no-files-found: error

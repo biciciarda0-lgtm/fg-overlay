@@ -6,6 +6,12 @@ file(READ "${CMAKE_CURRENT_SOURCE_DIR}/flow.hlsl" FLOW_SOURCE)
 configure_file(shader_source.h.in shader_source.h @ONLY)
 add_library(larpfg_hlsl SHARED engine.cpp)
 add_executable(shader_check shader_check.cpp)
+add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/compiled_shaders.h"
+  COMMAND $<TARGET_FILE:shader_check> "${CMAKE_CURRENT_BINARY_DIR}/compiled_shaders.h"
+  DEPENDS shader_check "${CMAKE_CURRENT_SOURCE_DIR}/flow.hlsl"
+  VERBATIM)
+add_custom_target(compile_shaders DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/compiled_shaders.h")
+add_dependencies(larpfg_hlsl compile_shaders)
 foreach(target larpfg_hlsl shader_check)
     target_include_directories(${target} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
     target_compile_definitions(${target} PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)

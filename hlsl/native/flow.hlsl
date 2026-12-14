@@ -35,7 +35,7 @@ uint census(int2 p,bool first) {
 [numthreads(8,8,1)]
 void Census(uint3 id:SV_DispatchThreadID) {
     if(any(id.xy>=level.xy)) return;
-    CA[id.xy]=census(int2(id.xy),true);
+    if(level.w==0) CA[id.xy]=census(int2(id.xy),true);
     CB[id.xy]=census(int2(id.xy),false);
 }
 uint descriptor(int2 p,bool fine,bool first) {
@@ -63,6 +63,8 @@ int2 match_tile(int2 center,bool forward) {
     int2 q=center/8;
     int2 best=int2(0,0);
     float score=cost(q,best,false,forward);
+    // Exact/near-exact local agreement: avoid costly search on static tiles.
+    if(score<0.10 && cost(center/4,int2(0,0),true,forward)<0.10) return int2(0,0);
     [loop] for(int y=-2;y<=2;++y) [loop] for(int x=-2;x<=2;++x) {
         int2 d=int2(x,y)*2;
         float s=cost(q,d,false,forward);
@@ -79,7 +81,7 @@ int2 match_tile(int2 center,bool forward) {
     // Include zero explicitly to avoid inventing motion on repeated texture.
     float zero=cost(q,int2(0,0),true,forward);
     if(zero<score){score=zero;best=int2(0,0);}
-    [loop] for(int y=-2;y<=2;++y) [loop] for(int x=-2;x<=2;++x) {
+    [loop] for(int y=-1;y<=1;++y) [loop] for(int x=-1;x<=1;++x) {
         int2 d=origin+int2(x,y);
         float s=cost(q,d,true,forward);
         if(s<score){score=s;best=d;}
@@ -109,7 +111,7 @@ void Median(uint3 id:SV_DispatchThreadID) {
     Flow[id.xy]=values[4];
 }
 float4 motion_at(float2 p) {
-    float2 uv=(p/16.0)/float2(dims.zw);
+    float2 uv=((p+0.5)/16.0)/float2(dims.zw);
     return Motion.SampleLevel(LinearClamp,uv,0);
 }
 float3 color_at(float2 p,bool first) {

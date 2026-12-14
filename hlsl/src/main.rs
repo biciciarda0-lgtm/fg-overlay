@@ -161,10 +161,12 @@ fn output(s:&Shared,control_finished:impl Fn()->bool)->Result<(),String>{
         if submitted==1{previous=Some(frame.arrival);continue;}
         if submitted!=2{continue;}
         let Some(a)=prev else{e.reset();previous=None;shown=false;continue;};
-        s.update(|st|st.generated+=1);
+        // GPU work submitted; completion is counted only once the event is ready and a midpoint can be presented.
         let gap=half_gap(a,frame.arrival);
         let steps:&[i32]=if shown{&[1,2]}else{&[0,1,2]};
-        let mut due=Instant::now();
+        // Carry cadence across pairs instead of restarting the clock at every pair.
+        let now=Instant::now();
+        let mut due=if shown {last_present.map_or(now,|t| (t+gap).max(now))} else {now};
         let mut success=true;
         for &step in steps{
             while Instant::now()<due&&!s.stopped(){
@@ -184,7 +186,7 @@ fn output(s:&Shared,control_finished:impl Fn()->bool)->Result<(),String>{
                 match rc{
                     1=>{
                         last_present=Some(Instant::now());
-                        s.update(|st|{if step==1{st.mid+=1;}else{st.real+=1;}st.present_gpu=gpu_ms;st.present_host=started.elapsed().as_secs_f64()*1000.0;st.active=true;st.status="X2 presenting (GPU only)".into();});
+                        s.update(|st|{if step==1{st.mid+=1;st.generated+=1;}else{st.real+=1;}st.present_gpu=gpu_ms;st.present_host=started.elapsed().as_secs_f64()*1000.0;st.active=true;st.status="X2 presenting (GPU only)".into();});
                         break;
                     },
                     3=>{thread::sleep(Duration::from_millis(1));},
@@ -232,7 +234,7 @@ impl App{
         let s=Arc::new(Shared{api,hwnd:t.window.as_raw_hwnd() as usize,pid:t.pid,interval:Duration::from_secs_f64(1.0/self.fps.max(1) as f64),
             stop:AtomicBool::new(false),latest:Mutex::new(None),stats:Mutex::new(Stats::default())});
         let state=s.clone();
-        logging::write(&format!("start HLSL 0.1.0 source_cap={} GPU_ONLY=1",self.fps));
+        logging::write(&format!("start HLSL 0.1.1 source_cap={} GPU_ONLY=1",self.fps));
         match thread::Builder::new().name("hlsl-output".into()).spawn(move||{
             let result=run(t.window,state.clone());
             let status=match result{Ok(())=>"Stopped".into(),Err(e)=>format!("Error: {e}")};
@@ -249,7 +251,7 @@ impl eframe::App for App{
             if let Some((s,h))=self.session.take(){let _=h.join();if let Ok(st)=s.stats.lock(){self.status=st.status.clone();}}
         }
         egui::CentralPanel::default().show(ctx,|ui|{
-            ui.heading("LarpFG HLSL / 0.1.0 ALPHA");
+            ui.heading("LarpFG HLSL / 0.1.1 ALPHA");
             ui.label("Independent GPU-only X2 prototype. No RIFE / Vulkan / models.");
             ui.label("Borderless window mode. Ctrl+Shift+F11 stops FG.");
             ui.add_enabled_ui(self.session.is_none(),|ui|{
@@ -266,7 +268,7 @@ impl eframe::App for App{
                 if let Ok(st)=s.stats.lock(){
                     ui.label(&st.status);
                     ui.label(format!("{} | WGC {:.1} | real {:.1} | generated present {:.1} FPS",if st.active{"FG ACTIVE"}else{"FG NOT PRESENTING"},st.capture_fps,st.real_fps,st.mid_fps));
-                    ui.label(format!("Generated {} / successfully presented {} | dropped {}",st.generated,st.mid,st.dropped));
+                    ui.label(format!("Completed midpoint presents {} / successfully presented {} | dropped {}",st.generated,st.mid,st.dropped));
                     ui.label(format!("GPU ms: capture {:.2} | Census/Flow {:.2} | Median/Warp {:.2} | copy {:.2}",st.capture_gpu,st.flow_gpu,st.warp_gpu,st.present_gpu));
                     ui.small("Counters are successful Present calls, not verified monitor refreshes. -1 = no timestamp result.");
                 }
@@ -283,6 +285,6 @@ mod tests{
     #[test]fn half_gap_is_bounded(){let a=Instant::now();assert_eq!(half_gap(a,a+Duration::from_millis(32)),Duration::from_millis(16));assert_eq!(half_gap(a,a),Duration::from_millis(5));assert_eq!(half_gap(a,a+Duration::from_millis(200)),Duration::from_millis(50));}
 }
 fn main()->eframe::Result<()>{
-    logging::write("LarpFG HLSL 0.1.0 launched");
+    logging::write("LarpFG HLSL 0.1.1 launched");
     eframe::run_native("LarpFG HLSL",eframe::NativeOptions::default(),Box::new(|_|Ok(Box::new(App::default()))))
 }

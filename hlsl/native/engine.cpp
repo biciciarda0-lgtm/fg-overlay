@@ -1,6 +1,7 @@
 // WGC producer / same-adapter GPU-only consumer. No frame Map, staging or CPU pixels.
 #include <windows.h>
 #include <d3d11.h>
+#include <d3d11_4.h>
 #include <dxgi1_3.h>
 #include <dcomp.h>
 #include <dwmapi.h>
@@ -11,9 +12,9 @@
 #include <new>
 #include <cstring>
 #include <cstdio>
-#include "shared_frame.h"
+#include "local_frame.h"
 #include "gpu_timer.h"
-#include "shaders.h"
+#include "compiled_shaders.h"
 using Microsoft::WRL::ComPtr;
 #define API extern "C" __declspec(dllexport)
 namespace {
@@ -24,34 +25,48 @@ bool foreground(HWND hwnd,DWORD pid){
     DWORD actual=0; HWND fg=GetForegroundWindow();
     return IsWindow(hwnd)&&GetWindowThreadProcessId(hwnd,&actual)&&actual==pid&&IsWindowVisible(hwnd)&&!IsIconic(hwnd)&&fg&&GetAncestor(fg,GA_ROOT)==hwnd;
 }
+struct Guard {
+    ID3D11Multithread* lock;
+    explicit Guard(ID3D11Multithread* m):lock(m){if(lock)lock->Enter();}
+    ~Guard(){if(lock)lock->Leave();}
+};
 struct Producer{
     ComPtr<ID3D11Device> device;
-    std::array<lf::SharedRef,5> pool;
+    ComPtr<ID3D11Multithread> multi;
+    std::array<lf::LocalRef,6> pool;
     UINT w=0,h=0;
     lf::GpuTimer timer;
-    void* push(ID3D11Texture2D* source,ID3D11DeviceContext* ctx,UINT width,UINT height,double* gpu_ms){
+    void* push(ID3D11Texture2D* source,ID3D11DeviceContext* supplied,UINT width,UINT height,double* gpu_ms){
         D3D11_TEXTURE2D_DESC d{};source->GetDesc(&d);
         if(d.Format!=DXGI_FORMAT_R8G8B8A8_UNORM||d.SampleDesc.Count!=1||d.ArraySize!=1||
            !width||!height||width>d.Width||height>d.Height||width>3840||height>2160)return nullptr;
         ComPtr<ID3D11Device> dev;source->GetDevice(&dev);
+        ComPtr<ID3D11DeviceContext> ctx;dev->GetImmediateContext(&ctx);
+        if(!ctx||ctx.Get()!=supplied)return nullptr;
         if(dev.Get()!=device.Get()||w!=width||h!=height){
             for(auto& f:pool)f.reset();
+            multi.Reset();if(FAILED(ctx.As(&multi)))return nullptr;
+            multi->SetMultithreadProtected(TRUE);
+            if(!multi->GetMultithreadProtected())return nullptr;
             device=dev;w=width;h=height;timer=lf::GpuTimer();
         }
-        *gpu_ms=timer.poll(ctx);
+        Guard guard(multi.Get());
+        *gpu_ms=timer.poll(ctx.Get());
         for(auto& f:pool){
-            if(!f)f=lf::create_shared(dev.Get(),w,h);
+            if(!f)f=lf::create_local(dev.Get(),w,h);
             if(!f||f.use_count()!=1)continue;
-            HRESULT acquired=f->mutex->AcquireSync(f->published?1:0,0);
-            if(acquired==WAIT_ABANDONED){f.reset();continue;}
-            if(acquired!=S_OK)continue;
-            int q=timer.begin(dev.Get(),ctx);
+            if(f->pending){
+                HRESULT hr=ctx->GetData(f->copied.Get(),nullptr,0,D3D11_ASYNC_GETDATA_DONOTFLUSH);
+                if(hr==S_FALSE)continue;
+                if(FAILED(hr)){f.reset();continue;}
+                f->pending=false;
+            }
+            int q=timer.begin(dev.Get(),ctx.Get());
             D3D11_BOX box{0,0,0,w,h,1};
             ctx->CopySubresourceRegion(f->texture.Get(),0,0,0,0,source,0,&box);
-            timer.end(ctx,q);ctx->Flush();
-            if(f->mutex->ReleaseSync(1)!=S_OK){f.reset();return nullptr;}
-            f->published=true;
-            return new(std::nothrow) lf::SharedRef(f);
+            timer.end(ctx.Get(),q);ctx->End(f->copied.Get());f->pending=true;
+            ctx->Flush(); // publish promptly; event limits outstanding capture copies
+            return new(std::nothrow) lf::LocalRef(f);
         }
         return nullptr;
     }
@@ -84,18 +99,21 @@ struct Engine{
     HWND target=nullptr,window=nullptr;DWORD pid=0;bool hotkey=false,shown=false,seeded=false,computed=false,query_pending=false;
     UINT w=0,h=0,gw=0,gh=0; RECT position{};
     ComPtr<ID3D11Device> dev;ComPtr<ID3D11DeviceContext> ctx;
+    ComPtr<ID3D11Multithread> multi;
+    lf::LocalRef previous,current;
+    bool cached=false;
     ComPtr<IDXGISwapChain1> swap;ComPtr<IDCompositionDevice> composition;
     ComPtr<IDCompositionTarget> target_visual;ComPtr<IDCompositionVisual> visual;ComPtr<IDCompositionScaleTransform> scale;
     HANDLE latency=nullptr;
-    Tex previous,current,mid,coarseA,coarseB,fineA,fineB,raw,filtered;
+    Tex mid,coarseA,coarseB,fineA,fineB,raw,filtered;
     ComPtr<ID3D11ComputeShader> census,match,median,warp;
     ComPtr<ID3D11Buffer> constants;ComPtr<ID3D11SamplerState> sampler;
     ComPtr<ID3D11Query> event;
     lf::GpuTimer flow_timer,warp_timer,present_timer;
-    LUID luid{};
+    bool latency_granted=false;
     ~Engine(){
         hide();
-        if(ctx){ctx->ClearState();ctx->Flush();}
+        if(ctx){Guard guard(multi.Get());ctx->Flush();}
         if(target_visual)target_visual->SetRoot(nullptr);
         if(composition)composition->Commit();
         if(latency)CloseHandle(latency);
@@ -127,22 +145,20 @@ struct Engine{
         }
         return 1;
     }
-    bool init(const lf::SharedFrame& f,HWND hwnd,DWORD owner,std::string& error){
-        target=hwnd;pid=owner;w=f.width;h=f.height;luid=f.luid;
-        ComPtr<ID3D11Device> capture;f.texture->GetDevice(&capture);
+    bool init(const lf::LocalFrame& f,HWND hwnd,DWORD owner,std::string& error){
+        target=hwnd;pid=owner;w=f.width;h=f.height;
+        f.texture->GetDevice(&dev);dev->GetImmediateContext(&ctx);
         ComPtr<IDXGIDevice> source_dxgi;ComPtr<IDXGIAdapter> adapter;
-        if(FAILED(capture.As(&source_dxgi))||FAILED(source_dxgi->GetAdapter(&adapter))||
-           FAILED(D3D11CreateDevice(adapter.Get(),D3D_DRIVER_TYPE_UNKNOWN,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,nullptr,0,D3D11_SDK_VERSION,&dev,nullptr,&ctx))){
-            error="Same-adapter D3D11 creation failed";return false;
+        if(FAILED(ctx.As(&multi))||!multi->GetMultithreadProtected()||
+           FAILED(dev.As(&source_dxgi))||FAILED(source_dxgi->GetAdapter(&adapter))){
+            error="WGC device/context unavailable";return false;
         }
         if(dev->GetFeatureLevel()<D3D_FEATURE_LEVEL_11_0){error="D3D feature level 11 required";return false;}
-        const char* entries[]={"Census","Match","Median","Warp"};
-        ComPtr<ID3D11ComputeShader>* shaders[]={&census,&match,&median,&warp};
-        for(int i=0;i<4;++i){
-            ComPtr<ID3DBlob> code;
-            if(FAILED(compile_flow(entries[i],code,error))||FAILED(dev->CreateComputeShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,shaders[i]->ReleaseAndGetAddressOf()))){
-                error=std::string(entries[i])+": "+error;return false;
-            }
+        if(FAILED(dev->CreateComputeShader(shader_Census,sizeof(shader_Census),nullptr,&census))||
+           FAILED(dev->CreateComputeShader(shader_Match,sizeof(shader_Match),nullptr,&match))||
+           FAILED(dev->CreateComputeShader(shader_Median,sizeof(shader_Median),nullptr,&median))||
+           FAILED(dev->CreateComputeShader(shader_Warp,sizeof(shader_Warp),nullptr,&warp))){
+            error="Precompiled compute shader creation failed";return false;
         }
         D3D11_BUFFER_DESC bd{};bd.ByteWidth=sizeof(Params);bd.Usage=D3D11_USAGE_DEFAULT;bd.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
         D3D11_SAMPLER_DESC sd{};sd.Filter=D3D11_FILTER_MIN_MAG_MIP_LINEAR;sd.AddressU=sd.AddressV=sd.AddressW=D3D11_TEXTURE_ADDRESS_CLAMP;
@@ -182,14 +198,14 @@ struct Engine{
         }
         DXGI_ADAPTER_DESC ad{};adapter->GetDesc(&ad);
         char name[256]{};WideCharToMultiByte(CP_UTF8,0,ad.Description,-1,name,sizeof(name),nullptr,nullptr);
-        error=std::string(name)+" | DX11 HLSL | overlay exclusion="+(excluded?"yes":"unavailable");
+        error=std::string(name)+" | single WGC D3D11 device | overlay exclusion="+(excluded?"yes":"unavailable");
         return true;
     }
     bool textures(){
         gw=(w+15)/16;gh=(h+15)/16;
         UINT cw=(w+7)/8,ch=(h+7)/8,fw=(w+3)/4,fh=(h+3)/4;
         auto rgba=DXGI_FORMAT_R8G8B8A8_UNORM,descriptor=DXGI_FORMAT_R32_UINT,motion=DXGI_FORMAT_R32G32B32A32_FLOAT;
-        return previous.make(dev.Get(),w,h,rgba,false)&&current.make(dev.Get(),w,h,rgba,false)&&mid.make(dev.Get(),w,h,rgba,true)&&
+        return mid.make(dev.Get(),w,h,rgba,true)&&
         coarseA.make(dev.Get(),cw,ch,descriptor,true)&&coarseB.make(dev.Get(),cw,ch,descriptor,true)&&
         fineA.make(dev.Get(),fw,fh,descriptor,true)&&fineB.make(dev.Get(),fw,fh,descriptor,true)&&
         raw.make(dev.Get(),gw,gh,motion,true)&&filtered.make(dev.Get(),gw,gh,motion,true);
@@ -211,25 +227,20 @@ struct Engine{
         if(FAILED(hr))return -2;
         query_pending=false;return 1;
     }
-    int submit(const lf::SharedFrame& f){
-        if(f.luid.LowPart!=luid.LowPart||f.luid.HighPart!=luid.HighPart||f.width!=w||f.height!=h)return -3;
+    int submit(const lf::LocalRef& f){
+        ComPtr<ID3D11Device> source;f->texture->GetDevice(&source);
+        if(source.Get()!=dev.Get()||f->width!=w||f->height!=h)return -3;
+        Guard guard(multi.Get());
         int r=ready();if(r<=0)return r==0?3:r;
         if(computed)return -2;
-        ComPtr<ID3D11Texture2D> source;ComPtr<IDXGIKeyedMutex> mutex;
-        if(FAILED(dev->OpenSharedResource(f.handle,IID_PPV_ARGS(&source)))||FAILED(source.As(&mutex)))return -2;
-        HRESULT acquired=mutex->AcquireSync(1,0);
-        if(acquired==WAIT_TIMEOUT)return 3;
-        if(acquired!=S_OK)return -2;
-        ctx->CopyResource(current.tex.Get(),source.Get());
-        ctx->Flush();
-        if(mutex->ReleaseSync(1)!=S_OK)return -2;
-        if(!seeded){std::swap(previous,current);seeded=true;return 1;}
+        if(!seeded){previous=f;seeded=true;cached=false;return 1;}
+        current=f;
         int q=flow_timer.begin(dev.Get(),ctx.Get());
         for(UINT divisor:{8u,4u}){
             UINT lw=(w+divisor-1)/divisor,lh=(h+divisor-1)/divisor;
-            Params p{w,h,gw,gh,lw,lh,divisor,0};
-            ID3D11ShaderResourceView* srvs[7]={previous.srv.Get(),current.srv.Get()};
-            ID3D11UnorderedAccessView* uavs[4]={divisor==8?coarseA.uav.Get():fineA.uav.Get(),divisor==8?coarseB.uav.Get():fineB.uav.Get()};
+            Params p{w,h,gw,gh,lw,lh,divisor,cached?1u:0u};
+            ID3D11ShaderResourceView* srvs[7]={previous->srv.Get(),current->srv.Get()};
+            ID3D11UnorderedAccessView* uavs[4]={cached?nullptr:(divisor==8?coarseA.uav.Get():fineA.uav.Get()),divisor==8?coarseB.uav.Get():fineB.uav.Get()};
             pass(census.Get(),lw,lh,p,srvs,uavs);
         }
         Params p{w,h,gw,gh,0,0,0,0};
@@ -246,30 +257,35 @@ struct Engine{
             pass(median.Get(),gw,gh,p,srvs,uavs);
         }
         {
-            ID3D11ShaderResourceView* srvs[7]={previous.srv.Get(),current.srv.Get(),nullptr,nullptr,nullptr,nullptr,filtered.srv.Get()};
+            ID3D11ShaderResourceView* srvs[7]={previous->srv.Get(),current->srv.Get(),nullptr,nullptr,nullptr,nullptr,filtered.srv.Get()};
             ID3D11UnorderedAccessView* uavs[4]={nullptr,nullptr,nullptr,mid.uav.Get()};
             pass(warp.Get(),w,h,p,srvs,uavs);
         }
         warp_timer.end(ctx.Get(),q);
         ctx->End(event.Get());ctx->Flush();query_pending=true;computed=true;return 2;
     }
-    void advance(){if(computed){std::swap(previous,current);computed=false;}}
-    void reset(){hide();seeded=false;computed=false;}
+    void advance(){if(computed){previous=std::move(current);std::swap(coarseA,coarseB);std::swap(fineA,fineB);cached=true;computed=false;}}
+    void reset(){hide();seeded=false;computed=false;cached=false;previous.reset();current.reset();}
     int draw(int step,double* gpu_ms){
         int active=poll();if(active<=0)return active;
         if(!computed)return -2;
-        int r=ready();if(r<=0)return r==0?3:r;
-        DWORD wait=WaitForSingleObject(latency,0);
-        if(wait==WAIT_TIMEOUT)return 3;
-        if(wait!=WAIT_OBJECT_0)return -2;
+        {Guard guard(multi.Get());int r=ready();if(r<=0)return r==0?3:r;}
+        if(!latency_granted){
+            DWORD wait=WaitForSingleObject(latency,0);
+            if(wait==WAIT_TIMEOUT)return 3;
+            if(wait!=WAIT_OBJECT_0)return -2;
+            latency_granted=true;
+        }
+        Guard guard(multi.Get());
         ComPtr<ID3D11Texture2D> back;
         if(FAILED(swap->GetBuffer(0,IID_PPV_ARGS(&back))))return -2;
         *gpu_ms=present_timer.poll(ctx.Get());
         int q=present_timer.begin(dev.Get(),ctx.Get());
-        ctx->CopyResource(back.Get(),step==0?previous.tex.Get():step==1?mid.tex.Get():current.tex.Get());
+        ctx->CopyResource(back.Get(),step==0?previous->texture.Get():step==1?mid.tex.Get():current->texture.Get());
         present_timer.end(ctx.Get(),q);back.Reset();
         HRESULT hr=swap->Present(1,DXGI_PRESENT_DO_NOT_WAIT);
         if(hr==DXGI_ERROR_WAS_STILL_DRAWING)return 3;
+        latency_granted=false;
         if(hr==DXGI_STATUS_OCCLUDED){hide();return 0;}
         if(FAILED(hr))return -2;
         if(!shown){ShowWindow(window,SW_SHOWNOACTIVATE);shown=true;}
@@ -284,21 +300,21 @@ API void* lf_producer_push(void* p,void* texture,void* context,UINT w,UINT h,dou
     if(!p||!texture||!context||!gpu_ms)return nullptr;
     try{return static_cast<Producer*>(p)->push(static_cast<ID3D11Texture2D*>(texture),static_cast<ID3D11DeviceContext*>(context),w,h,gpu_ms);}catch(...){return nullptr;}
 }
-API void lf_frame_release(void* f){delete static_cast<lf::SharedRef*>(f);}
+API void lf_frame_release(void* f){delete static_cast<lf::LocalRef*>(f);}
 API void* lf_engine_create(void* frame,uintptr_t hwnd,uint32_t pid,char* info,int cap){
     if(!frame)return nullptr;
     try{
         auto e=std::make_unique<Engine>();std::string status;
-        if(!e->init(**static_cast<lf::SharedRef*>(frame),reinterpret_cast<HWND>(hwnd),pid,status)){msg(info,cap,status.c_str());return nullptr;}
+        if(!e->init(**static_cast<lf::LocalRef*>(frame),reinterpret_cast<HWND>(hwnd),pid,status)){msg(info,cap,status.c_str());return nullptr;}
         msg(info,cap,status.c_str());return e.release();
     }catch(...){msg(info,cap,"Native initialization exception");return nullptr;}
 }
-API int lf_engine_submit(void* e,void* frame){if(!e||!frame)return -2;return static_cast<Engine*>(e)->submit(**static_cast<lf::SharedRef*>(frame));}
+API int lf_engine_submit(void* e,void* frame){if(!e||!frame)return -2;return static_cast<Engine*>(e)->submit(*static_cast<lf::LocalRef*>(frame));}
 API int lf_engine_poll(void* e){return e?static_cast<Engine*>(e)->poll():-2;}
 API int lf_engine_draw(void* e,int step,double* gpu_ms){return e&&gpu_ms&&step>=0&&step<=2?static_cast<Engine*>(e)->draw(step,gpu_ms):-2;}
 API void lf_engine_advance(void* e){if(e)static_cast<Engine*>(e)->advance();}
 API void lf_engine_reset(void* e){if(e)static_cast<Engine*>(e)->reset();}
 API void lf_engine_metrics(void* e,double* flow,double* warp){
-    if(e&&flow&&warp){auto* p=static_cast<Engine*>(e);*flow=p->flow_timer.poll(p->ctx.Get());*warp=p->warp_timer.poll(p->ctx.Get());}
+    if(e&&flow&&warp){auto* p=static_cast<Engine*>(e);Guard guard(p->multi.Get());*flow=p->flow_timer.poll(p->ctx.Get());*warp=p->warp_timer.poll(p->ctx.Get());}
 }
 API void lf_engine_destroy(void* e){delete static_cast<Engine*>(e);}
