@@ -1,8 +1,19 @@
-# LarpFG ZeroFG 0.1.0 Experimental
+# LarpFG ZeroFG 0.2.0 Experimental
 
-Standalone Windows x64 validation of [ZeroFG 1.3.0](https://github.com/hy300leosquizz-ctrl/ZeroFG/tree/1e4b887c535d68d94051a9603026d04f60994e0b). The program generates synthetic pictures, interpolates them on one Vulkan device and checks the results. No game, capture, overlay, presentation, D3D11 interop, model or network connection is involved. This version cannot change game FPS.
+Windows x64 experimental live preview and standalone validation of [ZeroFG 1.3.0](https://github.com/hy300leosquizz-ctrl/ZeroFG/tree/1e4b887c535d68d94051a9603026d04f60994e0b). The program generates synthetic pictures, interpolates them on one Vulkan device and checks the results. The isolated benchmark involves no capture, presentation or interop. The new Windows preview below captures a user-selected window, generates intermediate frames and displays those frames in a separate window. It is NOT an X2 game FG or overlay.
 
-## Run
+## Experimental live preview (Windows)
+ 
+1. Extract every file to a writable folder, launch the game or a moving test window in windowed/borderless mode, then run **run-live-preview.bat**.
+2. Select the source by its numeric index in the console. The preview shows generated intermediate frames only; do not select the console or resize/minimize the source. Close the preview or press Esc to stop. Closing or resizing the source ends the session.
+3. Share the latest log section (`larpfg-zerofg-benchmark.log`) if there is an error or unexpected visual behavior. No frame pixels or window titles are written to the log. The BAT pauses at exit.
+4. The default adapter is the qualifying discrete GPU. Use `larpfg-zerofg.exe --live --adapter N` after listing adapters if needed.
+
+Architecture: Windows Graphics Capture BGRA8 -> D3D11 GPU-only copy into NT-handle/keyed-mutex texture -> same-adapter Vulkan external memory import -> GPU blit into two RGB10 inputs -> ReallyZero/Compat -> GPU blit to a second shared BGRA8 texture -> D3D11 flip-model swap chain. No staging texture or CPU pixel mapping in this path. D3D11 and Vulkan are matched by LUID; no silent fallback or cross-adapter copy. Requires Vulkan 1.3 plus external_memory_win32 and win32_keyed_mutex. GPU-to-GPU copies and format conversions are not literally zero-copy. One submission and fence per input, vsynced generated-only preview; deliberately not a production low-latency or frame-paced X2 pipeline. Windows CI compiles and tests CLI, not actual WGC/interop runtime. Driver support and real-game performance are unverified.
+
+The live log summarizes CPU capture/copy submission and Present durations, GPU flow timestamps, fence waits and generated/presented counts every five seconds and at shutdown. These are not game FPS measurements. Window resize, incompatible external memory and synchronization failures stop instead of falling back to RAM. As this is an experimental SDR preview, HDR is out of scope.
+
+## Run offline benchmark
 
 1. Extract the entire ZIP to a writable folder. Install a current Vulkan-capable graphics driver. The executable uses the Windows system Vulkan loader and static MSVC runtime. No separate Vulkan SDK is needed.
 2. Double-click **run-benchmark.bat** to list devices and run 720p. Automatic selection prefers the first qualifying discrete GPU, then integrated hardware. Check the selected name. The first run may take time to compile driver pipelines.
@@ -46,3 +57,4 @@ On Linux omit `-A x64` and configure with `-DCMAKE_BUILD_TYPE=Release`. The CPU-
 ## Licenses
 
 The wrapper is MIT (LICENSE). ZeroFG and Vulkan headers are used under Apache-2.0. See NOTICE and the packaged licenses directory for attribution and license texts. The Windows driver and system loader are not redistributed.
+

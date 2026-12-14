@@ -1,10 +1,21 @@
 // SPDX-License-Identifier: MIT
-// Offline validation only. One queue, one completed submission per sample.
-#include <zerofg/zerofg.h>
-#include <vulkan/vulkan.hpp>
+// Offline benchmark and Windows-only live preview; one completed submission per sample.
 #ifdef _WIN32
 #include <windows.h>
-#else
+#define VK_USE_PLATFORM_WIN32_KHR
+#include <d3d11.h>
+#include <d3d11_4.h>
+#include <dxgi1_2.h>
+#include <windows.graphics.capture.interop.h>
+#include <windows.graphics.directx.direct3d11.interop.h>
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Graphics.Capture.h>
+#include <winrt/Windows.Graphics.DirectX.h>
+#include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
+#endif
+#include <zerofg/zerofg.h>
+#include <vulkan/vulkan.hpp>
+#ifndef _WIN32
 #include <dlfcn.h>
 #endif
 #include <algorithm>
@@ -312,8 +323,7 @@ struct Bench {
         check(api.vkCreateImageView(device,&vi,nullptr,&d.view),"CreateImageView");
     }
 
-    void prepare(const Options& o) {
-        w=o.w; h=o.h; bytes=VkDeviceSize(w)*h*4;
+    void prepareDevice(bool interop=false) {
         float priority=0.5f;
         VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
         qi.queueFamilyIndex=gpu.family; qi.queueCount=1; qi.pQueuePriorities=&priority;
@@ -323,6 +333,21 @@ struct Bench {
         enabled.shaderStorageImageExtendedFormats=VK_TRUE;
         VkDeviceCreateInfo ci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,&f};
         ci.queueCreateInfoCount=1; ci.pQueueCreateInfos=&qi; ci.pEnabledFeatures=&enabled;
+#ifdef _WIN32
+        const char* interopExt[]={VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME,VK_KHR_WIN32_KEYED_MUTEX_EXTENSION_NAME};
+        if (interop) {
+            uint32_t count=0;
+            check(api.vkEnumerateDeviceExtensionProperties(gpu.id,nullptr,&count,nullptr),"Extension count");
+            std::vector<VkExtensionProperties> available(count);
+            check(api.vkEnumerateDeviceExtensionProperties(gpu.id,nullptr,&count,available.data()),"Extensions");
+            for (auto name:interopExt)
+                require(std::any_of(available.begin(),available.end(),[&](auto& e){return std::strcmp(e.extensionName,name)==0;}),
+                        std::string("Missing live interop extension ")+name);
+            ci.enabledExtensionCount=2; ci.ppEnabledExtensionNames=interopExt;
+        }
+#else
+        require(!interop,"Windows interop is unavailable");
+#endif
         check(api.vkCreateDevice(gpu.id,&ci,nullptr,&device),"CreateDevice");
         api.init(instance,get,device);
         api.vkGetDeviceQueue(device,gpu.family,0,&queue);
@@ -339,6 +364,10 @@ struct Bench {
             query.queryType=VK_QUERY_TYPE_TIMESTAMP; query.queryCount=2;
             check(api.vkCreateQueryPool(device,&query,nullptr,&queries),"CreateQueryPool");
         }
+    }
+    void prepare(const Options& o) {
+        w=o.w; h=o.h; bytes=VkDeviceSize(w)*h*4;
+        prepareDevice();
         VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         bi.size=bytes; bi.usage=VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         check(api.vkCreateBuffer(device,&bi,nullptr,&staging),"CreateBuffer");
@@ -349,6 +378,9 @@ struct Bench {
         check(api.vkMapMemory(device,host,0,bytes,0,&mapped),"Map staging");
         for (auto& t:frames) texture(t,false);
         texture(out,true);
+        prepareEngine();
+    }
+    void prepareEngine() {
         zerofg::CreateInfo z;
         z.vulkan={instance,gpu.id,device,get};
         z.mode=zerofg::Mode::kReallyZero;
@@ -371,18 +403,18 @@ struct Bench {
         bi.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         check(api.vkBeginCommandBuffer(cmd,&bi),"BeginCommandBuffer");
     }
-    double submit() {
+    double submit(const void* next=nullptr, uint64_t timeout=90'000'000'000ull) {
         check(api.vkEndCommandBuffer(cmd),"EndCommandBuffer");
         check(api.vkResetFences(device,1,&fence),"ResetFences");
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-        si.commandBufferCount=1; si.pCommandBuffers=&cmd;
+        si.pNext=next; si.commandBufferCount=1; si.pCommandBuffers=&cmd;
         auto start=Clock::now();
         check(api.vkQueueSubmit(queue,1,&si,fence),"QueueSubmit");
-        auto rc=api.vkWaitForFences(device,1,&fence,VK_TRUE,90'000'000'000ull);
+        auto rc=api.vkWaitForFences(device,1,&fence,VK_TRUE,timeout);
         if (rc!=VK_SUCCESS) {
             // Never destroy potentially in-flight objects or wait unboundedly
             // in device teardown. End this standalone diagnostic process.
-            report("ERROR fence wait VkResult=",int(rc)," (90 s limit). Aborting");
+            report("ERROR fence wait VkResult=",int(rc)," (bounded timeout). Aborting");
             std::_Exit(3);
         }
         return std::chrono::duration<double,std::milli>(Clock::now()-start).count();
@@ -501,16 +533,26 @@ struct Bench {
         report("Interpolation completed. Isolated diagnostic only. No game FPS or presentation measurement.");
     }
 };
+#ifdef _WIN32
+#include "live_preview.inl"
+#endif
 } // namespace
 
 int main(int argc,char** argv) {
     try {
         if (argc==2 && argv[1]=="--help"sv) {
-            report("LarpFG ZeroFG 0.1.0 Experimental\n--list-adapters | --self-test | [--adapter N] [--720p | --1080p | --smoke]\nCPU validation only: --software --smoke --adapter N");
+            report("LarpFG ZeroFG 0.2.0 Experimental\n--list-adapters | --self-test | [--adapter N] [--720p | --1080p | --smoke]\nCPU validation only: --software --smoke --adapter N\nWindows: --live [--adapter N] (generated-frame preview)");
             return 0;
         }
         if (argc==2 && argv[1]=="--self-test"sv) { selfTest(); return 0; }
+#ifdef _WIN32
+        bool live=argc>=2 && argv[1]=="--live"sv;
+        Options o=live?parse(argc-1,argv+1):parse(argc,argv);
+        require(!live || (!o.list && !o.smoke && !o.software && (argc==2 || (argc==4 && argv[2]=="--adapter"sv))),
+                "Use --live [--adapter N]");
+#else
         auto o=parse(argc,argv);
+#endif
         auto path=std::filesystem::path("larpfg-zerofg-benchmark.log");
 #ifdef _WIN32
         std::wstring exe(32768,L'\0');
@@ -521,11 +563,17 @@ int main(int argc,char** argv) {
 #endif
         file.open(path,std::ios::app);
         require(file.good(),"Cannot open larpfg-zerofg-benchmark.log. Use a writable directory");
-        report("\nLarpFG ZeroFG 0.1.0 Experimental | upstream 1.3.0 + cleanup barrier | unix_s=",
+        report("\nLarpFG ZeroFG 0.2.0 Experimental | upstream 1.3.0 + cleanup barrier | unix_s=",
                std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()));
         Bench bench;
         bench.open();
-        if (bench.select(o)) { bench.prepare(o); bench.run(o.smoke); }
+        if (bench.select(o)) {
+#ifdef _WIN32
+            if (live) runLive(bench);
+            else
+#endif
+            { bench.prepare(o); bench.run(o.smoke); }
+        }
         require(file.good(),"Failed writing benchmark log");
         return 0;
     } catch (const std::exception& e) {
@@ -533,3 +581,4 @@ int main(int argc,char** argv) {
         return 1;
     }
 }
+
