@@ -1,4 +1,4 @@
-# LarpFG HLSL 0.1.4 alpha
+# LarpFG HLSL 0.1.5 alpha
 
 Independent experimental Windows X2 frame interpolation. Reborn/RIFE and main are unchanged. No AI model downloads, Vulkan, ncnn, CUDA or TensorRT dependencies. Windows 10/11, WGC and DX11 feature level 11 hardware required. Extract the whole ZIP and run larpfg-hlsl.exe next to the DLL.
 
@@ -12,6 +12,12 @@ Use a borderless game cap of 60 FPS (or 72 FPS on a 144-Hz display if the game c
 4. X2 FG: full interpolation. Ctrl+Shift+F11 stops this mode.
 
 Send larpfg-hlsl.log plus game FPS/visible smoothness in those modes. Present counters only count successful DXGI calls, not confirmed scanout refresh or game-render FPS. Timing is sampled; -1 denotes unavailable. No guarantee of increased FPS until physical GPU testing.
+
+## 0.1.5 coherent camera predictor and fractional fine refinement
+
+A GPU-only GlobalPredict compute pass uses the existing 1/4 Census descriptors. A single 256-thread group evaluates a bounded +/-16-cell (64 full-pixel) translation search on 36 distributed samples and reduces the cost to a 1x1 GPU texture. Only sufficiently reliable predictions become additional local fine-search candidates; local costs and zero-motion protection still decide each tile. In non-exact, well-constrained fine matches, a bounded quadratic fit to adjacent candidate scores gives fractional motion (up to +/-2 full pixels). No readback or new live CPU pixel arrays. Timing includes GlobalPredict in Census/Flow. Global translation is not an affine rotation/zoom model; local 16px blocks remain and adaptive block sizing is deferred pending evidence. Extra work is fixed-size, but actual GPU time and gameplay smoothness are unverified.
+
+The WARP regression harness uses a frozen v0.1.4 reference. It keeps the static, scene-cut and local-change checks, verifies global hint direction and midpoint MAE against synthetic translated ground truth, exercises faster camera motion and fractional refinement, and preserves descriptor equivalence. Gradual confidence/fallback is not a guarantee of safe interpolation in every game.
 
 ## 0.1.4 motion reliability and conservative scene fallback
 

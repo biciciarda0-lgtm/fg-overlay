@@ -9,12 +9,14 @@ Texture2D<uint> FineB : register(t5);
 Texture2D<float4> Motion : register(t6);
 Texture2D<float4> Confidence : register(t7);
 Texture2D<uint> SceneFlag : register(t8);
+Texture2D<float4> GlobalHint : register(t9);
 RWTexture2D<uint> CA : register(u0);
 RWTexture2D<uint> CB : register(u1);
 RWTexture2D<float4> Flow : register(u2);
 RWTexture2D<float4> Image : register(u3);
 RWTexture2D<float4> ConfidenceOut : register(u4);
 RWTexture2D<uint> SceneOut : register(u5);
+RWTexture2D<float4> GlobalOut : register(u6);
 SamplerState LinearClamp : register(s0);
 cbuffer Params : register(b0) {
     uint4 dims; // output w,h; motion grid w,h
@@ -92,6 +94,62 @@ float cost(Patch source,int2 p,int2 delta,bool fine,bool forward) {
     sum+=descriptor_cost(source.last,target.last);
     return sum+0.035*float(abs(delta.x)+abs(delta.y));
 }
+// GPU-only coarse camera predictor at the existing 1/4 descriptor resolution.
+// Search +/-16 fine cells (64 full pixels) using 36 distributed samples.
+// One 256-lane group; local moving objects still compete with this hint below.
+groupshared float GlobalScore[256];
+groupshared uint GlobalIndex[256];
+float global_cost(int2 d) {
+    int2 sz=(int2(dims.xy)+3)/4;
+    float sum=0;uint count=0;
+    [loop] for(int y=0;y<6;++y) [loop] for(int x=0;x<6;++x) {
+        int2 p=min(int2((2*x+1)*sz.x/12,(2*y+1)*sz.y/12),sz-1);
+        int2 q=p+d;
+        if(any(q<0)||any(q>=sz)) continue;
+        sum+=descriptor_cost(FineA.Load(int3(p,0)),FineB.Load(int3(q,0)));
+        ++count;
+    }
+    if(count<18) return 1e6;
+    // Normalize for overlap. Slightly prefer larger overlap and smaller motion.
+    return sum/float(count)+0.025*float(36-count)+0.0125*float(abs(d.x)+abs(d.y));
+}
+int2 global_delta(uint k) {
+    return int2(int(k%33)-16,int(k/33)-16);
+}
+bool prefer_global(float a,uint ai,float b,uint bi) {
+    if(a!=b) return a<b;
+    int2 da=global_delta(ai),db=global_delta(bi);
+    int la=abs(da.x)+abs(da.y),lb=abs(db.x)+abs(db.y);
+    return la!=lb?la<lb:ai<bi;
+}
+[numthreads(16,16,1)]
+void GlobalPredict(uint lane:SV_GroupIndex) {
+    float best=1e6;uint index=544u; // zero displacement
+    [loop] for(uint k=lane;k<1089u;k+=256u) {
+        float cost=global_cost(global_delta(k));
+        if(prefer_global(cost,k,best,index)){best=cost;index=k;}
+    }
+    GlobalScore[lane]=best;GlobalIndex[lane]=index;
+    GroupMemoryBarrierWithGroupSync();
+    [unroll] for(uint stride=128;stride>0;stride>>=1) {
+        if(lane<stride&&prefer_global(GlobalScore[lane+stride],GlobalIndex[lane+stride],GlobalScore[lane],GlobalIndex[lane])){
+            GlobalScore[lane]=GlobalScore[lane+stride];GlobalIndex[lane]=GlobalIndex[lane+stride];
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if(lane==0) {
+        int2 d=global_delta(GlobalIndex[0]);
+        float score=GlobalScore[0],zero=global_cost(int2(0,0));
+        float trust=(1.0-smoothstep(1.4,4.0,score))*smoothstep(0.4,2.5,zero-score);
+        GlobalOut[uint2(0,0)]=float4(float2(d),trust,score);
+    }
+}
+float subpixel_offset(float minus,float center,float plus) {
+    float denom=minus+plus-2.0*center;
+    // Refine only a proper local minimum, not an edge/invalid candidate.
+    if(minus>=1e5||plus>=1e5||minus<center||plus<center||denom<0.1) return 0.0;
+    return clamp(0.5*(minus-plus)/denom,-0.5,0.5);
+}
 float3 match_tile(int2 center,bool forward) {
     int2 q=center/8;
     Patch coarse=patch_at(q,false,forward);
@@ -123,11 +181,36 @@ float3 match_tile(int2 center,bool forward) {
         float s=cost(fine,fq,d,true,forward);
         if(s<score){score=s;best=d;}
     }
+    // Compare the coherent camera prediction against the local fine cost.
+    // A global hint can recover a displacement missed by the sparse coarse search.
+    float4 hint=GlobalHint.Load(int3(0,0,0));
+    if(hint.z>=0.3) {
+        int2 d=int2(hint.xy)*(forward?1:-1);
+        float s=cost(fine,fq,d,true,forward);
+        if(s<score||(hint.z>0.8&&s<=score+0.10)){score=s;best=d;}
+        // A small local neighborhood accommodates independently moving objects.
+        [unroll] for(int k=0;k<4;++k) {
+            int2 offset=k==0?int2(-1,0):k==1?int2(1,0):k==2?int2(0,-1):int2(0,1);
+            int2 candidate=d+offset;
+            float v=cost(fine,fq,candidate,true,forward);
+            if(v<score){score=v;best=candidate;}
+        }
+    }
     // The best cross-patch cost measures residual disagreement. Moving matches
     // with tiny improvement over zero displacement get reduced confidence.
     float trust=1.0-smoothstep(10.0,28.0,score);
     if(any(best!=0)) trust*=lerp(0.45,1.0,saturate((zero-score)/3.0));
-    return float3(float2(best*4),trust);
+    float2 refined=float2(best);
+    // Quadratic interpolation of the fine-cost minimum (up to +/-2 full pixels).
+    // Preserve exact matches and zero-motion UI; reject poorly constrained minima.
+    if(any(best!=0)&&trust>=0.55&&score>1.0) {
+        float l=cost(fine,fq,best+int2(-1,0),true,forward);
+        float r=cost(fine,fq,best+int2(1,0),true,forward);
+        float u=cost(fine,fq,best+int2(0,-1),true,forward);
+        float d=cost(fine,fq,best+int2(0,1),true,forward);
+        refined+=float2(subpixel_offset(l,score,r),subpixel_offset(u,score,d));
+    }
+    return float3(refined*4.0,trust);
 }
 [numthreads(8,8,1)]
 void Match(uint3 id:SV_DispatchThreadID) {

@@ -4,7 +4,7 @@
 int main(int argc,char** argv){
     std::ofstream out;
     if(argc>1){out.open(argv[1],std::ios::trunc);if(!out)return 2;out<<"#pragma once\n";}
-    const char* entries[]={"Census","Match","Median","SceneGate","Warp"};
+    const char* entries[]={"Census","GlobalPredict","Match","Median","SceneGate","Warp"};
     for(auto entry:entries){
         Microsoft::WRL::ComPtr<ID3DBlob> code;
         std::string error;

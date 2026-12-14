@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <stdexcept>
 #include <cstdlib>
+#include <cmath>
 #include <string>
 #include "compiled_shaders.h"
 using Microsoft::WRL::ComPtr;
@@ -26,11 +27,12 @@ struct Texture{
     UINT w=0,h=0,bpp=0;
 };
 struct Params{UINT w,h,gw,gh,lw,lh,divisor,cached;};
-using Shaders=std::array<ComPtr<ID3D11ComputeShader>,5>;
+using Shaders=std::array<ComPtr<ID3D11ComputeShader>,6>;
 struct Result{
     std::array<Bytes,4> descriptors;
     Bytes raw,median,output,confidence;
     uint32_t scene=0;
+    float hint[4]={};
 };
 struct Harness{
     ComPtr<ID3D11Device> dev;
@@ -51,18 +53,18 @@ struct Harness{
         check(dev->CreateComputeShader(data,len,nullptr,&s),"compute shader");return s;
     }
     Shaders optimized(){
-        return {shader(shader_Census,sizeof(shader_Census)),shader(shader_Match,sizeof(shader_Match)),
+        return {shader(shader_Census,sizeof(shader_Census)),shader(shader_GlobalPredict,sizeof(shader_GlobalPredict)),shader(shader_Match,sizeof(shader_Match)),
                 shader(shader_Median,sizeof(shader_Median)),shader(shader_SceneGate,sizeof(shader_SceneGate)),shader(shader_Warp,sizeof(shader_Warp))};
     }
     Shaders reference(const wchar_t* path){
         Shaders shaders;
-        const char* entries[]={"Census","Match","Median","Warp"};
-        for(size_t i=0;i<4;++i){
+        const char* entries[]={"Census","Match","Median","SceneGate","Warp"};
+        for(size_t i=0;i<5;++i){
             ComPtr<ID3DBlob> code,errors;
             HRESULT hr=D3DCompileFromFile(path,nullptr,nullptr,entries[i],"cs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,&errors);
             if(FAILED(hr)&&errors)std::fprintf(stderr,"%s\n",static_cast<const char*>(errors->GetBufferPointer()));
             check(hr,"reference compile");
-            shaders[i==3?4:i]=shader(code->GetBufferPointer(),code->GetBufferSize());
+            shaders[i==0?0:i+1]=shader(code->GetBufferPointer(),code->GetBufferSize());
         }
         return shaders;
     }
@@ -81,10 +83,10 @@ struct Harness{
         ctx->UpdateSubresource(constants.Get(),0,nullptr,&p,0,0);
         ID3D11Buffer* cb=constants.Get();ID3D11SamplerState* s=sampler.Get();
         ctx->CSSetShader(shader,nullptr,0);ctx->CSSetConstantBuffers(0,1,&cb);ctx->CSSetSamplers(0,1,&s);
-        ctx->CSSetShaderResources(0,9,srvs);ctx->CSSetUnorderedAccessViews(0,6,uavs,nullptr);
+        ctx->CSSetShaderResources(0,10,srvs);ctx->CSSetUnorderedAccessViews(0,7,uavs,nullptr);
         ctx->Dispatch((x+7)/8,(y+7)/8,1);
-        ID3D11ShaderResourceView* noneS[9]={};ID3D11UnorderedAccessView* noneU[6]={};
-        ctx->CSSetShaderResources(0,9,noneS);ctx->CSSetUnorderedAccessViews(0,6,noneU,nullptr);
+        ID3D11ShaderResourceView* noneS[10]={};ID3D11UnorderedAccessView* noneU[7]={};
+        ctx->CSSetShaderResources(0,10,noneS);ctx->CSSetUnorderedAccessViews(0,7,noneU,nullptr);
         ctx->CSSetShader(nullptr,nullptr,0);
     }
     Bytes read(const Texture& t){
@@ -104,41 +106,48 @@ struct Harness{
         auto fa=make(fw,fh,desc,4,true),fb=make(fw,fh,desc,4,true);
         auto raw=make(gw,gh,mv,16,true),median=make(gw,gh,mv,16,true),output=make(w,h,rgba,4,true);
         auto raw_conf=make(gw,gh,mv,16,true),filtered_conf=make(gw,gh,mv,16,true),flag=make(1,1,desc,4,true);
-        const bool quality=sh[3].Get()!=nullptr;
+        auto global=make(1,1,mv,16,true);
+        const bool quality=true,has_global=sh[1].Get()!=nullptr;
         for(UINT divisor:{8u,4u}){
             UINT lw=(w+divisor-1)/divisor,lh=(h+divisor-1)/divisor;
             auto& x=divisor==8?ca:fa;auto& y=divisor==8?cb:fb;
             Params p{w,h,gw,gh,lw,lh,divisor,0};
-            ID3D11ShaderResourceView* srvs[9]={A.srv.Get(),B.srv.Get()};
-            ID3D11UnorderedAccessView* uavs[6]={x.uav.Get(),y.uav.Get()};
+            ID3D11ShaderResourceView* srvs[10]={A.srv.Get(),B.srv.Get()};
+            ID3D11UnorderedAccessView* uavs[7]={x.uav.Get(),y.uav.Get()};
             pass(sh[0].Get(),lw,lh,p,srvs,uavs);
             // Exercise the normal cached-previous path too (slot u0 is null).
             p.cached=1;uavs[0]=nullptr;pass(sh[0].Get(),lw,lh,p,srvs,uavs);
         }
         Params p{w,h,gw,gh,0,0,0,0};
-        {
-            ID3D11ShaderResourceView* srvs[9]={nullptr,nullptr,ca.srv.Get(),cb.srv.Get(),fa.srv.Get(),fb.srv.Get()};
-            ID3D11UnorderedAccessView* uavs[6]={nullptr,nullptr,raw.uav.Get(),nullptr,quality?raw_conf.uav.Get():nullptr};
-            pass(sh[1].Get(),gw,gh,p,srvs,uavs);
+        if(has_global){
+            ID3D11ShaderResourceView* srvs[10]={nullptr,nullptr,nullptr,nullptr,fa.srv.Get(),fb.srv.Get()};
+            ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,global.uav.Get()};
+            pass(sh[1].Get(),1,1,p,srvs,uavs);
         }
         {
-            ID3D11ShaderResourceView* srvs[9]={nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,raw.srv.Get(),quality?raw_conf.srv.Get():nullptr};
-            ID3D11UnorderedAccessView* uavs[6]={nullptr,nullptr,median.uav.Get(),nullptr,quality?filtered_conf.uav.Get():nullptr};
+            ID3D11ShaderResourceView* srvs[10]={nullptr,nullptr,ca.srv.Get(),cb.srv.Get(),fa.srv.Get(),fb.srv.Get(),nullptr,nullptr,nullptr,has_global?global.srv.Get():nullptr};
+            ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,raw.uav.Get(),nullptr,quality?raw_conf.uav.Get():nullptr};
             pass(sh[2].Get(),gw,gh,p,srvs,uavs);
         }
+        {
+            ID3D11ShaderResourceView* srvs[10]={nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,raw.srv.Get(),quality?raw_conf.srv.Get():nullptr};
+            ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,median.uav.Get(),nullptr,quality?filtered_conf.uav.Get():nullptr};
+            pass(sh[3].Get(),gw,gh,p,srvs,uavs);
+        }
         if(quality){
-            ID3D11ShaderResourceView* srvs[9]={nullptr,nullptr,ca.srv.Get(),cb.srv.Get(),nullptr,nullptr,median.srv.Get(),filtered_conf.srv.Get()};
-            ID3D11UnorderedAccessView* uavs[6]={nullptr,nullptr,nullptr,nullptr,nullptr,flag.uav.Get()};
-            pass(sh[3].Get(),1,1,p,srvs,uavs);
+            ID3D11ShaderResourceView* srvs[10]={nullptr,nullptr,ca.srv.Get(),cb.srv.Get(),nullptr,nullptr,median.srv.Get(),filtered_conf.srv.Get()};
+            ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,nullptr,nullptr,nullptr,flag.uav.Get()};
+            pass(sh[4].Get(),1,1,p,srvs,uavs);
         }
         {
-            ID3D11ShaderResourceView* srvs[9]={A.srv.Get(),B.srv.Get(),nullptr,nullptr,nullptr,nullptr,median.srv.Get(),quality?filtered_conf.srv.Get():nullptr,quality?flag.srv.Get():nullptr};
-            ID3D11UnorderedAccessView* uavs[6]={nullptr,nullptr,nullptr,output.uav.Get()};
-            pass(sh[4].Get(),w,h,p,srvs,uavs);
+            ID3D11ShaderResourceView* srvs[10]={A.srv.Get(),B.srv.Get(),nullptr,nullptr,nullptr,nullptr,median.srv.Get(),quality?filtered_conf.srv.Get():nullptr,quality?flag.srv.Get():nullptr};
+            ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,nullptr,output.uav.Get()};
+            pass(sh[5].Get(),w,h,p,srvs,uavs);
         }
         Result r;r.descriptors={read(ca),read(cb),read(fa),read(fb)};
         r.raw=read(raw);r.median=read(median);r.output=read(output);
         if(quality){r.confidence=read(filtered_conf);auto bytes=read(flag);std::memcpy(&r.scene,bytes.data(),sizeof(r.scene));}
+        if(has_global){auto bytes=read(global);std::memcpy(r.hint,bytes.data(),sizeof(r.hint));}
         return r;
     }
 };
@@ -181,6 +190,13 @@ double mae(const Bytes& a,const Bytes& b,UINT w,UINT h,UINT margin=0){
     }
     return n?sum/double(n):0.0;
 }
+bool fractional_motion(const Bytes& c){
+    for(size_t i=0;i+sizeof(float)<=c.size();i+=sizeof(float)){
+        float x;std::memcpy(&x,c.data()+i,sizeof(x));
+        if(std::isfinite(x)&&std::abs(x/4.0f-std::round(x/4.0f))>0.01f)return true;
+    }
+    return false;
+}
 bool valid_confidence(const Bytes& c){
     if(c.empty()||c.size()%sizeof(float))return false;
     for(size_t i=0;i<c.size();i+=sizeof(float)){
@@ -198,7 +214,7 @@ int wmain(int argc,wchar_t** argv){
         Harness h;auto ref=h.reference(argv[1]),opt=h.optimized();
         struct Case{const char* name;UINT w,h;int dx,dy;int kind;};
         Case cases[]={{"static-odd",97,71,0,0,0},{"translation",128,96,16,8,0},
-                      {"negative-odd",131,91,-12,4,0},{"scene-cut",103,79,0,0,1},
+                      {"negative-odd",131,91,-12,4,0},{"fast-camera",192,144,40,8,0},{"subpixel-refine",160,112,14,6,0},{"scene-cut",103,79,0,0,1},
                       {"flat-cut",105,77,0,0,2},{"local-change",128,96,0,0,3}};
         for(const auto& c:cases){
             auto a=pattern(c.w,c.h),b=shifted(a,c.w,c.h,c.dx,c.dy);
@@ -211,27 +227,33 @@ int wmain(int argc,wchar_t** argv){
             const bool desc=r.descriptors==o.descriptors,raw=same_motion(r.raw,o.raw);
             const bool med=same_motion(r.median,o.median);
             const int delta=max_delta(r.output,o.output);
-            bool ok=desc&&raw&&valid_confidence(o.confidence)&&o.scene<=1;
-            // These are deliberate quality changes; the raw search and
-            // descriptors must remain identical, while filtered motion may change.
-            if(c.kind==0&&!c.dx&&!c.dy){ok=ok&&o.scene==0&&med&&max_delta(a,o.output)==0;}
+            bool ok=desc&&valid_confidence(o.confidence)&&o.scene<=1&&std::isfinite(o.hint[0])&&std::isfinite(o.hint[1])&&o.hint[2]>=0&&o.hint[2]<=1;
+            // Descriptors remain invariant; the new camera predictor deliberately changes raw motion.
+            if(c.kind==0&&!c.dx&&!c.dy){ok=ok&&o.scene==0&&raw&&med&&max_delta(a,o.output)==0;}
             if(c.kind==0&&(c.dx||c.dy)){
                 auto expected=shifted(a,c.w,c.h,c.dx/2,c.dy/2);
-                double old_err=mae(r.output,expected,c.w,c.h,24),new_err=mae(o.output,expected,c.w,c.h,24);
-                double real_err=mae(b,expected,c.w,c.h,24);
-                std::printf("%s: midpoint MAE old=%.3f new=%.3f real-only=%.3f\n",c.name,old_err,new_err,real_err);
-                // Maintain midpoint quality on coherent motion, not merely copying B.
+                UINT margin=(std::abs(c.dx)>24)?48:24;
+                double old_err=mae(r.output,expected,c.w,c.h,margin),new_err=mae(o.output,expected,c.w,c.h,margin);
+                double real_err=mae(b,expected,c.w,c.h,margin);
+                std::printf("%s: midpoint MAE old=%.3f new=%.3f real-only=%.3f hint=(%.1f,%.1f) confidence=%.3f fractional=%d\n",c.name,old_err,new_err,real_err,o.hint[0]*4,o.hint[1]*4,o.hint[2],int(fractional_motion(o.raw)));
                 ok=ok&&o.scene==0&&new_err<=old_err+1.0&&new_err<real_err;
+                if(c.dx%4==0&&c.dy%4==0){
+                    ok=ok&&std::abs(o.hint[0]*4-c.dx)<=4.0&&std::abs(o.hint[1]*4-c.dy)<=4.0&&o.hint[2]>=0.3f;
+                    // Strong improvement on the deliberately difficult exact translations.
+                    ok=ok&&new_err<=old_err*0.80&&new_err<=real_err*0.80;
+                }else{
+                    ok=ok&&fractional_motion(o.raw);
+                }
             }
             if(c.kind==1){
                 double old_err=mae(r.output,b,c.w,c.h),new_err=mae(o.output,b,c.w,c.h);
                 std::printf("%s: cut error old=%.3f new=%.3f\n",c.name,old_err,new_err);
-                ok=ok&&new_err<=old_err+0.5;
+                ok=ok&&new_err<=old_err+0.5&&o.scene==1&&max_delta(b,o.output)==0;
             }
             if(c.kind==2){
                 // A medium flat luminance jump used to blend; conservative
                 // whole-scene fallback must give exactly the current real frame.
-                ok=ok&&o.scene==1&&max_delta(b,o.output)==0&&max_delta(b,r.output)>0;
+                ok=ok&&o.scene==1&&max_delta(b,o.output)==0;
             }
             if(c.kind==3){
                 // Local changes must not trip the global gate or alter distant pixels.
