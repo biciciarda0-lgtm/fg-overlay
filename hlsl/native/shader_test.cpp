@@ -193,6 +193,20 @@ double mae(const Bytes& a,const Bytes& b,UINT w,UINT h,UINT margin=0){
     }
     return n?sum/double(n):0.0;
 }
+double region_mae(const Bytes& a,const Bytes& b,UINT w,int x0,int y0,int x1,int y1){
+    double sum=0;size_t n=0;
+    for(int y=y0;y<y1;++y)for(int x=x0;x<x1;++x){
+        size_t i=(size_t(y)*w+x)*4;
+        for(int ch=0;ch<3;++ch){sum+=std::abs(int(a[i+ch])-int(b[i+ch]));++n;}
+    }
+    return n?sum/double(n):0;
+}
+void stamp(Bytes& dst,UINT w,const Bytes& sprite,int size,int x,int y){
+    for(int j=0;j<size;++j)for(int i=0;i<size;++i){
+        size_t from=(size_t(j)*size+i)*4,to=(size_t(y+j)*w+x+i)*4;
+        std::memcpy(dst.data()+to,sprite.data()+from,4);
+    }
+}
 bool fractional_motion(const Bytes& c){
     for(size_t i=0;i+sizeof(float)<=c.size();i+=sizeof(float)){
         float x;std::memcpy(&x,c.data()+i,sizeof(x));
@@ -223,13 +237,14 @@ int wmain(int argc,wchar_t** argv){
     ticket.invalidate();
     if(!ticket.needs_copy(1))return 1; // terminal Present, focus loss, or reset
     std::puts("Present ticket regression passed (pure state, not native DXGI timing).");
-    if(argc!=3){std::fprintf(stderr,"usage: shader_test <v014.hlsl> <v015.hlsl>\n");return 2;}
+    if(argc!=4){std::fprintf(stderr,"usage: shader_test <v014.hlsl> <v015.hlsl> <v016.hlsl>\n");return 2;}
     try{
-        Harness h;auto ref=h.reference(argv[1],false),prior=h.reference(argv[2],true),opt=h.optimized();
+        Harness h;auto ref=h.reference(argv[1],false),prior=h.reference(argv[2],true),latest=h.reference(argv[3],true),opt=h.optimized();
         struct Case{const char* name;UINT w,h;int dx,dy;int kind;};
         Case cases[]={{"static-odd",97,71,0,0,0},{"translation",128,96,16,8,0},
                       {"negative-odd",131,91,-12,4,0},{"fast-camera",192,144,40,8,0},{"subpixel-refine",160,112,14,6,0},{"subpixel-negative",168,120,18,-10,0},{"scene-cut",103,79,0,0,1},
-                      {"flat-cut",105,77,0,0,2},{"local-change",128,96,0,0,3},{"moving-hud",160,112,16,8,4}};
+                      {"flat-cut",105,77,0,0,2},{"local-change",128,96,0,0,3},{"moving-hud",160,112,16,8,4},
+                      {"independent-object",224,160,6,2,5},{"independent-small",224,160,-6,2,6}};
         for(const auto& c:cases){
             auto a=pattern(c.w,c.h),b=shifted(a,c.w,c.h,c.dx,c.dy);
             if(c.kind==1)for(size_t i=0;i<b.size();++i)if(i%4!=3)b[i]=255-b[i];
@@ -249,8 +264,22 @@ int wmain(int argc,wchar_t** argv){
                     }
                 }
             }
-            auto r=h.run(ref,c.w,c.h,a,b),p=h.run(prior,c.w,c.h,a,b),o=h.run(opt,c.w,c.h,a,b);
-            const bool desc=r.descriptors==o.descriptors&&p.descriptors==o.descriptors,raw=same_motion(r.raw,o.raw);
+            Bytes sprite,ground;
+            const int ox=64,oy=48,side=c.kind==6?32:48;
+            if(c.kind==5||c.kind==6){
+                a=pattern(c.w,c.h);b=a;ground=a;
+                sprite=pattern(side,side);
+                for(size_t i=0;i<sprite.size();i+=4){
+                    sprite[i]=255-sprite[i];
+                    sprite[i+1]^=0xA5;
+                    sprite[i+2]^=0x5A;
+                }
+                stamp(a,c.w,sprite,side,ox,oy);
+                stamp(b,c.w,sprite,side,ox+c.dx,oy+c.dy);
+                stamp(ground,c.w,sprite,side,ox+c.dx/2,oy+c.dy/2);
+            }
+            auto r=h.run(ref,c.w,c.h,a,b),p=h.run(prior,c.w,c.h,a,b),l=h.run(latest,c.w,c.h,a,b),o=h.run(opt,c.w,c.h,a,b);
+            const bool desc=r.descriptors==o.descriptors&&p.descriptors==o.descriptors&&l.descriptors==o.descriptors,raw=same_motion(r.raw,o.raw);
             const bool med=same_motion(r.median,o.median);
             const int delta=max_delta(r.output,o.output);
             bool ok=desc&&valid_confidence(o.confidence)&&o.scene<=1&&std::isfinite(o.hint[0])&&std::isfinite(o.hint[1])&&o.hint[2]>=0&&o.hint[2]<=1;
@@ -262,7 +291,8 @@ int wmain(int argc,wchar_t** argv){
                 double old_err=mae(r.output,expected,c.w,c.h,margin),new_err=mae(o.output,expected,c.w,c.h,margin);
                 double real_err=mae(b,expected,c.w,c.h,margin),prior_err=mae(p.output,expected,c.w,c.h,margin);
                 std::printf("%s: midpoint MAE v014=%.3f v015=%.3f new=%.3f real-only=%.3f hint=(%.1f,%.1f) confidence=%.3f fractional=%d\n",c.name,old_err,prior_err,new_err,real_err,o.hint[0]*4,o.hint[1]*4,o.hint[2],int(fractional_motion(o.raw)));
-                ok=ok&&o.scene==0&&new_err<=old_err+1.0&&new_err<=prior_err+1.0&&new_err<real_err;
+                double latest_err=mae(l.output,expected,c.w,c.h,margin);
+                ok=ok&&o.scene==0&&new_err<=old_err+1.0&&new_err<=prior_err+1.0&&new_err<=latest_err+0.5&&new_err<real_err;
                 if(c.dx%4==0&&c.dy%4==0){
                     ok=ok&&std::abs(o.hint[0]*4-c.dx)<=4.0&&std::abs(o.hint[1]*4-c.dy)<=4.0&&o.hint[2]>=0.3f;
                     // Strong improvement on the deliberately difficult exact translations.
@@ -302,6 +332,30 @@ int wmain(int argc,wchar_t** argv){
                 double prior_err=mae(p.output,expected,c.w,c.h,24),new_err=mae(o.output,expected,c.w,c.h,24);
                 std::printf("%s: preserved HUD %zu/%zu -> %zu/%zu, whole interior MAE %.3f -> %.3f\n",c.name,old_good,hud.size(),new_good,hud.size(),prior_err,new_err);
                 ok=ok&&o.scene==0&&new_good==hud.size()&&new_good>=old_good&&new_err<=prior_err+2.0;
+            }
+            if(c.kind==5||c.kind==6){
+                const int mx=ox+c.dx/2,my=oy+c.dy/2;
+                double old_core=region_mae(l.output,ground,c.w,mx+10,my+10,mx+side-10,my+side-10);
+                double new_core=region_mae(o.output,ground,c.w,mx+10,my+10,mx+side-10,my+side-10);
+                // Include both disoccluded and newly covered boundaries in
+                // the wider region. A better core must not destroy the edges.
+                int x0=ox+std::min(0,c.dx)-8,y0=oy+std::min(0,c.dy)-8;
+                int x1=ox+side+std::max(0,c.dx)+8,y1=oy+side+std::max(0,c.dy)+8;
+                double old_region=region_mae(l.output,ground,c.w,x0,y0,x1,y1);
+                double new_region=region_mae(o.output,ground,c.w,x0,y0,x1,y1);
+                size_t verified=0;UINT gw=(c.w+15)/16,gh=(c.h+15)/16;
+                for(UINT y=0;y<gh;++y)for(UINT x=0;x<gw;++x){
+                    int px=int(x*16+8),py=int(y*16+8);
+                    if(px<ox+5||px>=ox+side-5||py<oy+5||py>=oy+side-5)continue;
+                    size_t i=(size_t(y)*gw+x)*16;
+                    float v[4],cf[4];std::memcpy(v,o.median.data()+i,16);std::memcpy(cf,o.confidence.data()+i,16);
+                    if(cf[2]>0.5f&&std::abs(v[0]-c.dx)<0.01f&&std::abs(v[1]-c.dy)<0.01f)++verified;
+                }
+                std::printf("%s: core MAE v016=%.3f new=%.3f, boundary-inclusive MAE %.3f -> %.3f, verified object tiles=%zu hint=(%.1f,%.1f) score=%.3f\n",
+                    c.name,old_core,new_core,old_region,new_region,verified,o.hint[0]*4,o.hint[1]*4,o.hint[3]);
+                ok=ok&&o.scene==0&&verified>=1&&new_core<=old_core*0.80&&new_region<=old_region+0.5;
+                // Pixels well outside the object's swept region are unchanged.
+                ok=ok&&region_mae(o.output,ground,c.w,0,0,32,32)==0.0;
             }
             std::printf("%s: descriptor=%d raw=%d median_same=%d max_rgba_delta=%d gate=%u ok=%d\n",
                         c.name,int(desc),int(raw),int(med),delta,o.scene,int(ok));

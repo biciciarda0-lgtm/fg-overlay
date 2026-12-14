@@ -341,7 +341,7 @@ impl App{
         let s=Arc::new(Shared{api,hwnd:t.window.as_raw_hwnd() as usize,pid:t.pid,interval:Duration::from_secs_f64(1.0/self.fps.max(1) as f64),
             mode:self.mode,wake,stop:AtomicBool::new(false),latest:Mutex::new(None),stats:Mutex::new(Stats::default())});
         let state=s.clone();
-        logging::write(&format!("start HLSL 0.1.6 source_cap={} mode={} GPU_ONLY=1",self.fps,self.mode.name()));
+        logging::write(&format!("start HLSL 0.1.7 source_cap={} mode={} GPU_ONLY=1",self.fps,self.mode.name()));
         match thread::Builder::new().name("hlsl-output".into()).spawn(move||{
             let result=run(t.window,state.clone());
             let status=match result{Ok(())=>"Stopped".into(),Err(e)=>format!("Error: {e}")};
@@ -360,7 +360,7 @@ impl eframe::App for App{
             if let Some((s,h))=self.session.take(){let _=h.join();if let Ok(st)=s.stats.lock(){self.status=st.status.clone();}}
         }
         egui::CentralPanel::default().show(ctx,|ui|{
-            ui.heading("LarpFG HLSL / 0.1.6 ALPHA");
+            ui.heading("LarpFG HLSL / 0.1.7 ALPHA");
             ui.label("Independent GPU-only engine. No RIFE / Vulkan / models.");
             ui.label("Borderless game. Ctrl+Shift+F11 stops overlay modes; use Stop for capture-only.");
             ui.add_enabled_ui(self.session.is_none(),|ui|{
@@ -393,6 +393,6 @@ impl eframe::App for App{
 }
 impl Drop for App{fn drop(&mut self){if let Some((s,_))=&self.session{s.request_stop();}}}
 fn main()->eframe::Result<()>{
-    logging::write("LarpFG HLSL 0.1.6 launched");
+    logging::write("LarpFG HLSL 0.1.7 launched");
     eframe::run_native("LarpFG HLSL",eframe::NativeOptions::default(),Box::new(|_|Ok(Box::new(App::default()))))
 }

@@ -1,4 +1,4 @@
-# LarpFG HLSL 0.1.6 alpha
+# LarpFG HLSL 0.1.7 alpha
 
 Independent experimental Windows X2 frame interpolation. Reborn/RIFE and main are unchanged. No AI model downloads, Vulkan, ncnn, CUDA or TensorRT dependencies. Windows 10/11, WGC and DX11 feature level 11 hardware required. Extract the whole ZIP and run larpfg-hlsl.exe next to the DLL.
 
@@ -12,6 +12,12 @@ Use a borderless game cap of 60 FPS (or 72 FPS on a 144-Hz display if the game c
 4. X2 FG: full interpolation. Ctrl+Shift+F11 stops this mode.
 
 Send larpfg-hlsl.log plus game FPS/visible smoothness in those modes. Present counters only count successful DXGI calls, not confirmed scanout refresh or game-render FPS. Timing is sampled; -1 denotes unavailable. No guarantee of increased FPS until physical GPU testing.
+
+## 0.1.7 independently moving objects
+
+When the global RGB predictor reports an approximately unchanged scene with exactly zero translation, changed local tiles can try an independent bidirectional full-resolution RGB search (bounded +/-8 pixels). Five source taps stay in registers. Expanding two-pixel rings stop early for a near-exact verified match; an eight-candidate odd-pixel refinement is available if needed. An independent four-point diagonal check must agree before the selected vector earns the verified flag. Unchanged Census blocks and verified static or moving regions resist median suppression; unverified blocks keep the previous Census/median fallback. This aims to reduce smearing of smaller objects into stationary backgrounds without applying the extra search to coherent moving-camera tiles. Worst case is 88 candidates per direction per eligible changed tile, plus validation; no new dispatches, textures, dependency, or CPU pixel access. Physical GPU cost is not yet established. The motion grid remains 16 pixels, arbitrary occlusion and large independent movement remain unresolved.
+
+WARP regression now keeps the v0.1.4/0.1.5 references, additionally freezes v0.1.6, and tests 48px and 32px independently translating textured foreground objects over a stationary textured background. The tests require verified foreground vectors, improved interior midpoint error, preserved distant background, and no material regression in the region including occlusion boundaries.
 
 ## 0.1.6 pixel-precision camera motion and thin static HUD protection
 

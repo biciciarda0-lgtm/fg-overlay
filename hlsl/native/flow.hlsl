@@ -198,21 +198,100 @@ float local_rgb_cost(int2 center,int2 delta,bool forward) {
     }
     return count>=3?sum/float(count):1e6;
 }
+// A stationary global scene permits a tightly bounded, independent-motion
+// search only for tiles whose endpoint cross actually changed. Source taps
+// are cached in registers; each candidate costs five destination loads.
+struct LocalRGBPatch {float3 c,l,r,u,d;};
+float3 full_rgb(int2 p,bool first) {
+    return first?A.Load(int3(p,0)).rgb:B.Load(int3(p,0)).rgb;
+}
+LocalRGBPatch local_rgb_patch(int2 p,bool first) {
+    LocalRGBPatch a;
+    a.c=full_rgb(p,first);
+    a.l=full_rgb(p+int2(-5,0),first);
+    a.r=full_rgb(p+int2(5,0),first);
+    a.u=full_rgb(p+int2(0,-5),first);
+    a.d=full_rgb(p+int2(0,5),first);
+    return a;
+}
+float cached_rgb_cost(LocalRGBPatch a,int2 p,bool first) {
+    return (rgb_error(a.c,full_rgb(p,first))+
+            rgb_error(a.l,full_rgb(p+int2(-5,0),first))+
+            rgb_error(a.r,full_rgb(p+int2(5,0),first))+
+            rgb_error(a.u,full_rgb(p+int2(0,-5),first))+
+            rgb_error(a.d,full_rgb(p+int2(0,5),first)))*0.2;
+}
+float diagonal_cost(int2 p,int2 d,bool forward) {
+    float sum=0;
+    [unroll] for(int y=-3;y<=3;y+=6) [unroll] for(int x=-3;x<=3;x+=6) {
+        int2 q=p+int2(x,y);
+        sum+=rgb_error(full_rgb(q,forward),full_rgb(q+d,!forward));
+    }
+    return sum*0.25;
+}
+bool stationary_hint(float4 hint) {
+    return all(hint.xy==0.0)&&hint.w<=0.075;
+}
+// Only an exact/near-exact cross AND a separate diagonal check may set
+// the verified flag. Failure is a normal fall-through to Census.
+float4 independent_match(int2 center,bool forward) {
+    if(any(center<13)||any(center>=int2(dims.xy)-13))return 0.0;
+    LocalRGBPatch source=local_rgb_patch(center,forward);
+    float still=cached_rgb_cost(source,center,!forward);
+    if(still<=0.006) {
+        if(diagonal_cost(center,int2(0,0),forward)<=0.012)return float4(0,0,1,1);
+        return 0.0;
+    }
+    // Do not run a second search for faint/noisy changes.
+    if(still<0.045)return 0.0;
+    float best=still;int2 delta=int2(0,0);
+    // Expanding square rings cover +/-8 pixels in steps of two, at most
+    // 80 candidates. Stop at a verified near-exact candidate.
+    [loop] for(int ring=2;ring<=8;ring+=2) {
+        [loop] for(int y=-ring;y<=ring;y+=2) [loop] for(int x=-ring;x<=ring;x+=2) {
+            if(max(abs(x),abs(y))!=ring)continue;
+            int2 d=int2(x,y);
+            float v=cached_rgb_cost(source,center+d,!forward);
+            if(v<best){best=v;delta=d;}
+        }
+        if(best<=0.006&&diagonal_cost(center,delta,forward)<=0.012)break;
+    }
+    // At most eight odd-pixel proposals around the best even displacement.
+    int2 origin=delta;
+    if(best>0.006) {
+        [unroll] for(int y=-1;y<=1;++y) [unroll] for(int x=-1;x<=1;++x) {
+            if(x==0&&y==0)continue;
+            int2 d=origin+int2(x,y);
+            if(any(abs(d)>8))continue;
+            float v=cached_rgb_cost(source,center+d,!forward);
+            if(v<best){best=v;delta=d;}
+        }
+    }
+    if(any(delta!=0)&&best<=0.012&&still-best>=0.035&&diagonal_cost(center,delta,forward)<=0.018)
+        return float4(float2(delta),1,1);
+    return 0.0;
+}
 float subpixel_offset(float minus,float center,float plus) {
     float denom=minus+plus-2.0*center;
     // Refine only a proper local minimum, not an edge/invalid candidate.
     if(minus>=1e5||plus>=1e5||minus<center||plus<center||denom<0.1) return 0.0;
     return clamp(0.5*(minus-plus)/denom,-0.5,0.5);
 }
-float3 match_tile(int2 center,bool forward) {
+float4 match_tile(int2 center,bool forward) {
     int2 q=center/8;
     Patch coarse=patch_at(q,false,forward);
     int2 best=int2(0,0);
     float score=cost(coarse,q,best,false,forward);
     int2 fq=center/4;
     Patch fine=patch_at(fq,true,forward);
-    if(score<0.10 && cost(fine,fq,int2(0,0),true,forward)<0.10) return float3(0,0,1);
     float4 hint=GlobalHint.Load(int3(0,0,0));
+    bool stationary=stationary_hint(hint);
+    if(score<0.10 && cost(fine,fq,int2(0,0),true,forward)<0.10)
+        return float4(0,0,1,stationary?1.0:0.0);
+    if(stationary) {
+        float4 local=independent_match(center,forward);
+        if(local.w>0.5)return local;
+    }
     // A locally verified, high-confidence camera translation can bypass
     // the costly block search. Low confidence/independent motion keeps it.
     if(hint.z>=0.70) {
@@ -221,8 +300,8 @@ float3 match_tile(int2 center,bool forward) {
             float camera=local_rgb_cost(center,pixel,forward);
             if(camera<=0.018) {
                 float still=local_rgb_cost(center,int2(0,0),forward);
-                if(still>camera+0.025) return float3(float2(pixel),hint.z);
-                if(still<=0.008) return float3(0,0,1);
+                if(still>camera+0.025) return float4(float2(pixel),hint.z,0);
+                if(still<=0.008) return float4(0,0,1,0);
             }
         }
     }
@@ -277,16 +356,16 @@ float3 match_tile(int2 center,bool forward) {
         float d=cost(fine,fq,best+int2(0,1),true,forward);
         refined+=float2(subpixel_offset(l,score,r),subpixel_offset(u,score,d));
     }
-    return float3(refined*4.0,trust);
+    return float4(refined*4.0,trust,0);
 }
 [numthreads(8,8,1)]
 void Match(uint3 id:SV_DispatchThreadID) {
     if(any(id.xy>=dims.zw)) return;
     int2 p=min(int2(id.xy)*16+8,int2(dims.xy)-1);
-    float3 forward=match_tile(p,true);
-    float3 backward=match_tile(p,false);
+    float4 forward=match_tile(p,true);
+    float4 backward=match_tile(p,false);
     Flow[id.xy]=float4(forward.xy,backward.xy);
-    ConfidenceOut[id.xy]=float4(forward.z,backward.z,0,0);
+    ConfidenceOut[id.xy]=float4(forward.z,backward.z,forward.w,backward.w);
 }
 void compare_exchange(inout float4 a,inout float4 b) {
     float4 lo=min(a,b),hi=max(a,b);a=lo;b=hi;
@@ -295,7 +374,8 @@ void compare_exchange(inout float4 a,inout float4 b) {
 void Median(uint3 id:SV_DispatchThreadID) {
     if(any(id.xy>=dims.zw)) return;
     float4 v[9];
-    float2 trust=Confidence.Load(int3(id.xy,0)).xy;
+    float4 evidence=Confidence.Load(int3(id.xy,0));
+    float2 trust=evidence.xy;
     [unroll] for(int y=0;y<3;++y) [unroll] for(int x=0;x<3;++x) {
         int2 p=clamp(int2(id.xy)+int2(x-1,y-1),int2(0,0),int2(dims.zw)-1);
         v[y*3+x]=Motion.Load(int3(p,0));
@@ -320,12 +400,12 @@ void Median(uint3 id:SV_DispatchThreadID) {
     // toward a different foreground/background vector. Large changes to less
     // reliable centers reduce trust; the warp can then use the clean side.
     float df=length(center.xy-filtered.xy),db=length(center.zw-filtered.zw);
-    if(trust.x>0.8&&df>6.0&&support.x>=2) filtered.xy=center.xy;
+    if(evidence.z>0.5||(trust.x>0.8&&df>6.0&&support.x>=2)) filtered.xy=center.xy;
     else trust.x*=1.0-0.60*smoothstep(4.0,20.0,df);
-    if(trust.y>0.8&&db>6.0&&support.y>=2) filtered.zw=center.zw;
+    if(evidence.w>0.5||(trust.y>0.8&&db>6.0&&support.y>=2)) filtered.zw=center.zw;
     else trust.y*=1.0-0.60*smoothstep(4.0,20.0,db);
     Flow[id.xy]=filtered;
-    ConfidenceOut[id.xy]=float4(trust,0,0);
+    ConfidenceOut[id.xy]=float4(trust,evidence.zw);
 }
 // An image-wide reliability gate over 64 evenly spaced motion tiles.
 // This is deliberately conservative: a cut, large illumination jump, or
