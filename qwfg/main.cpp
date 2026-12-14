@@ -103,7 +103,7 @@ Options parse(int argc, char** argv) {
 
 // An object moves 8 px per pair, reversing at the ends of an eight-frame loop.
 // The pattern moves with the object. A stationary post hides its leading edge.
-Pixels scene(unsigned w, unsigned h, int shift) {
+Pixels scene(unsigned w, unsigned h, int shift, bool pan=false) {
     Pixels data(size_t(w)*h);
     for (int y=0;y<int(h);++y) for (int x=0;x<int(w);++x) {
         int u=x-int(w)/4-shift, v=y-int(h)/4;
@@ -115,6 +115,14 @@ Pixels scene(unsigned w, unsigned h, int shift) {
         }
         int post=x-(int(w)/4+int(w)/3+12);
         if (post>=0 && post<12 && y>int(h)/6 && y<int(h)*5/6) { r=60;g=800;b=400; }
+        if(pan){
+            int sx=x-shift+64;
+            int tile=(sx/15*47+y/9*103+(sx/12)*(y/16))&255;
+            r=200+tile*3;g=80+((sx/16^y/20)&1)*520;b=800-2*tile;
+            // A fixed reticle sits in front of the moving background.
+            int dx=std::abs(x-int(w)/2),dy=std::abs(y-int(h)/2);
+            if(std::max(dx,dy)<18&&std::min(dx,dy)<2)r=g=b=1023;
+        }
         data[size_t(y)*w+x]=(b>>2)|((g>>2)<<8)|((r>>2)<<16)|0xff000000u;
     }
     return data;
@@ -182,7 +190,7 @@ struct Bench {
     VkBuffer staging{};
     VkDeviceMemory host{};
     void* mapped{};
-    std::array<Texture,ring+1> frames{}; // last is a separate static duplicate
+    std::array<Texture,ring+3> frames{}; // extra static duplicate and camera pair
     Texture out;
     std::unique_ptr<zerofg::Interpolator> engine;
     unsigned w=0,h=0;
@@ -455,10 +463,15 @@ struct Bench {
         r.imageExtent={w,h,1}; r.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};
         return r;
     }
+    int offset(unsigned i)const{
+        // On the tiny diagnostic, scale pan motion to the narrower viewport.
+        int step=(i>ring && w<640)?4:8;
+        return step*phases[i%ring];
+    }
     void upload() {
         auto r=region();
         for (unsigned i=0;i<frames.size();++i) {
-            auto pixels=scene(w,h,8*phases[i%ring]);
+            auto pixels=scene(w,h,offset(i),i>ring);
             std::memcpy(mapped,pixels.data(),bytes);
             begin();
             if (!i) transition(out.desc,VK_IMAGE_LAYOUT_GENERAL);
@@ -490,16 +503,19 @@ struct Bench {
         auto prev=frames[a].desc, next=frames[b].desc;
         prev.sequence=sequence; next.sequence=sequence+1;
         begin();
+        return execute(prev,next,out.desc,measure);
+    }
+    Sample execute(const zerofg::Image& prev,const zerofg::Image& next,const zerofg::Image& dst,
+                   bool measure,const void* keys=nullptr,void (*release)(void*)=nullptr,void* context=nullptr){
+        // Both live and offline records have the same device memory dependency.
+        // Imported-image ownership and host fence completion do not cover the
+        // engine's private pyramid, flow history and indirect scratch buffers.
         // Serialize scratch reuse across records on the same queue, before timing.
         VkMemoryBarrier reuse{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         reuse.srcAccessMask=VK_ACCESS_MEMORY_WRITE_BIT;
         reuse.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
         api.vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                                  0,1,&reuse,0,nullptr,0,nullptr);
-        return execute(prev,next,out.desc,measure);
-    }
-    Sample execute(const zerofg::Image& prev,const zerofg::Image& next,const zerofg::Image& dst,
-                   bool measure,const void* keys=nullptr,void (*release)(void*)=nullptr,void* context=nullptr){
         const bool stamps=queries && measure;
         if (stamps) {
             api.vkCmdResetQueryPool(cmd,queries,0,2);
@@ -521,15 +537,16 @@ struct Bench {
     void validate(const char* label,unsigned a,unsigned b,uint64_t seq) {
         pair(a,b,seq);
         auto pixels=readback();
-        int x=8*phases[a%ring], y=8*phases[b%ring];
-        auto truth=scene(w,h,(x+y)/2), left=scene(w,h,x), right=scene(w,h,y);
+        int x=offset(a), y=offset(b);
+        bool pan=a>ring;
+        auto truth=scene(w,h,(x+y)/2,pan), left=scene(w,h,x,pan), right=scene(w,h,y,pan);
         double error=mae(pixels,truth), da=mae(pixels,left), db=mae(pixels,right);
         Pixels blend(left.size());
         for(size_t i=0;i<left.size();++i)for(unsigned shift:{0u,8u,16u})
             blend[i]|=((((left[i]>>shift)&255)+((right[i]>>shift)&255)+1)/2)<<shift;
         double naive=mae(truth,blend);
         double endpoint=std::min(mae(truth,left),mae(truth,right));
-        report("validation=",label," rgb8_mae_to_truth=",error," best_endpoint_mae=",endpoint,
+        report("validation=",label," step_px=",y-x," rgb8_mae_to_truth=",error," best_endpoint_mae=",endpoint,
                " naive_blend_mae=",naive," distance_A=",da," distance_B=",db);
         if (x==y) require(error<=1,"Static output mismatch");
         else require(error<std::min(endpoint,naive) && da>0.1 && db>0.1,"Motion output invalid or copied endpoint");
@@ -542,6 +559,7 @@ struct Bench {
         validate("static",0,ring,1);
         validate("translation",0,1,10);
         validate("occlusion",1,2,11);
+        validate("camera_pan_reticle",ring+1,ring+2,20);
         report("Offline checks passed. Starting warm sequence");
         std::vector<double> gpuTimes,hostTimes;
         for (unsigned i=0;i<warm+count;++i) {
@@ -595,6 +613,7 @@ int command(int argc,char** argv){
         }
         if(argc==2 && argv[1]=="--self-test"sv){selfTest();return 0;}
 #ifdef _WIN32
+        if(argc==2 && argv[1]=="--ui-test"sv)return gui(true);
         if(argc==2 && argv[1]=="--warp-test"sv){warpTest();return 0;}
 #endif
         bool bench=argc>=2 && argv[1]=="--benchmark"sv;

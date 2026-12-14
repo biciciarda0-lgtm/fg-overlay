@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <optional>
@@ -18,6 +19,21 @@ inline bool doubleRate(unsigned cap,unsigned refresh){
     return refresh>=2*cap-1;
 }
 
+// Single producer gives each accepted frame a unique ID across focus resets.
+// Only publish under the same mutex as cancel and arm. The worker can check
+// wanted without holding that mutex while recording/draining a job.
+struct Publication {
+    std::atomic<Id> wanted{0};
+    Id ready=0;
+    void arm(Id id){ready=0;wanted=id;}
+    void cancel(){arm(0);}
+    bool accepts(Id id)const{return id!=0 && wanted.load()==id;}
+    bool finish(Id id,bool timely){
+        if(!accepts(id))return false;
+        if(timely)ready=id;
+        return true;
+    }
+};
 struct Source {
     Us interval, last=0, target=0;
     Id serial=0;
@@ -42,13 +58,13 @@ struct Source {
 // Exactly one ordered output ticket. The worker's result is identified by B.
 // A worker completion cannot itself advance the presentation cursor.
 struct Plan {
-    Us step,refreshStep,midDue=0,cutoff=0,realDue=0,expiry=0,retry=0;
+    Us step,midDue=0,cutoff=0,realDue=0,expiry=0,retry=0;
     Us cost=0,costAt=0,cool=0;
     unsigned failures=0,backoff=0;
     Frame last{}, pending{};
     bool mid=false,creditMissing=false,enabled,stopped=false,afterMid=false;
     explicit Plan(unsigned cap,unsigned hz,bool x2):
-        step(period(cap)),refreshStep(period(hz?hz:cap)),enabled(x2&&doubleRate(cap,hz)){}
+        step(period(cap)),enabled(x2&&doubleRate(cap,hz)){}
     void reset(){
         last={};pending={};mid=creditMissing=afterMid=false;
         retry=cost=cool=costAt=0; failures=backoff=0;
@@ -102,7 +118,7 @@ struct Plan {
         if(mid)return now>=midDue && completed==pending.id?Kind::mid:Kind::wait;
         return now>=realDue?Kind::real:Kind::wait;
     }
-    Us sleep(Us now)const{
+    Us sleep(Us now,Id ready=0)const{
         Us until=now+8000;
         if(pending.id){
             until=std::min(until,expiry);
@@ -110,6 +126,7 @@ struct Plan {
             if(!creditMissing){
                 Us due=std::max(retry,mid?midDue:realDue);
                 if(due>now)until=std::min(until,due);
+                else if(!mid||pending.id==ready)until=now;
                 // If due but the worker has not finished, its event wakes us.
             }
         }
@@ -129,9 +146,8 @@ struct Plan {
         }
         if(k==Kind::mid){
             mid=false;afterMid=true;
-            // A delayed Present must not manufacture a second immediate
-            // slot. Keep the original deadline if it still has headroom.
-            realDue=std::max(realDue,now+std::min(step/4,refreshStep/2));
+            // A slow native Present must not slide the real deadline.
+            // A new grant is still required for the real.
         }else{
             if(afterMid){failures=0;cool=0;}
             last=pending; pending={};afterMid=false;

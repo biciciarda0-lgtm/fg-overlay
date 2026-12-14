@@ -22,10 +22,10 @@ export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_
 export MESA_SHADER_CACHE_DIR="$tmp/cache"
 "$exe" --list-adapters | grep 'type=Cpu'
 if "$exe" --benchmark --smoke; then echo "Silent CPU fallback"; exit 1; fi
-for size in --720p --1080p; do
-    "$exe" --benchmark --adapter 0 --software --smoke "$size" 2>&1 | tee smoke.txt
+for size in "" --720p --1080p; do
+    "$exe" --benchmark --adapter 0 --software --smoke $size 2>&1 | tee smoke.txt
     grep -q 'llvmpipe.*SOFTWARE SMOKE ONLY' smoke.txt
-    test "$(grep -c '^validation=' smoke.txt)" = 3
+    test "$(grep -c '^validation=' smoke.txt)" = 4
     grep -q '^vulkan_timestamp valid=4/4 median_ms=' smoke.txt
     grep -q '^host_submit_and_fence_wait valid=4/4 median_ms=' smoke.txt
     if grep -Ei 'validation error|VUID-|SYNC-HAZARD|ERROR' smoke.txt; then exit 1; fi

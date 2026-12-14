@@ -8,8 +8,8 @@ struct Grant {
         require(r==WAIT_OBJECT_0||r==WAIT_TIMEOUT,"Swap-chain credit failed");
         return held=(r==WAIT_OBJECT_0);
     }
-    void wait(Session& s,Plan& p,HANDLE credit,HANDLE timer){
-        auto us=p.sleep(nowUs());
+    void wait(Session& s,Plan& p,HANDLE credit,HANDLE timer,Id ready=0){
+        auto us=p.sleep(nowUs(),ready);
         LARGE_INTEGER due{};due.QuadPart=-10*us;
         bool armed=timer&&SetWaitableTimer(timer,&due,0,nullptr,nullptr,FALSE);
         HANDLE handles[]={s.stop.h.get(),s.wake.h.get(),nullptr,nullptr};
@@ -146,8 +146,9 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
     winrt::handle timer(CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS));
     Us start=nowUs(),lastReport=start,lastSuccess=0,nextCheck=0;
     bool active=false;
+    Us validFrom=0;
     auto reset=[&](){
-        display.hide();p.reset();previous.reset();current.reset();s.take();
+        worker.cancel();validFrom=nowUs();display.hide();p.reset();previous.reset();current.reset();s.take();
         lastSuccess=0;
         s.count([](Metrics& m){m.last=0;++m.paused;});
     };
@@ -174,11 +175,14 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
             s.state(L"Paused  /  focus the selected window");
             display.grant.wait(s,p,nullptr,timer.get());continue;
         }
-        if(!active){active=true;s.state(L"Active  /  waiting for source");}
+        if(!active){active=true;validFrom=nowUs();s.state(L"Active  /  waiting for source");}
         if(lastSuccess&&now-lastSuccess>std::max<Us>(150000,p.step*4)){
             reset();s.state(L"Output hidden  /  waiting for fresh frames");
         }
         auto next=s.take();
+        if(next&&next->frame.source<validFrom){
+            next.reset();s.count([](Metrics& m){++m.stale;});
+        }
         Id ready=worker.poll(p,now);
         if(next&&!show){
             s.state(L"Capture only  /  no presentation");continue;
@@ -187,6 +191,7 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
             bool replacing=bool(current);
             auto decision=p.take(next->frame,nowUs(),worker.available());
             if(decision!=Admission::stale){
+                if(replacing)worker.cancel();
                 current=next;
                 if(decision==Admission::generate)
                     worker.start({previous,current,p.cutoff});
@@ -201,7 +206,7 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
         if(current&&!s.newer()){
             bool wasMid=p.mid;
             auto kind=p.action(nowUs(),ready);
-            if(wasMid&&!p.mid)s.count([](Metrics& m){++m.late;});
+            if(wasMid&&!p.mid){worker.cancel();s.count([](Metrics& m){++m.late;});}
             if(kind==Kind::expired){
                 s.count([](Metrics& m){++m.stale;});current.reset();
             }else if(kind==Kind::mid||kind==Kind::real){
@@ -224,14 +229,14 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                         s.cfg.mode==Mode::real?L"Active  /  real only":L"Real only  /  refresh below X2 target");
                 }else if(result==Draw::late){
                     s.count([&](Metrics& m){if(mid)++m.late;else ++m.stale;});
-                    if(!mid)current.reset();
+                    if(mid)worker.cancel();else current.reset();
                     continue;
                 }
             }
         }
-        display.grant.wait(s,p,display.latency.get(),timer.get());
+        display.grant.wait(s,p,display.latency.get(),timer.get(),ready);
     }
-    p.stop();display.hide();
+    worker.cancel();p.stop();display.hide();
 }
 
 void runSession(Session& s){
@@ -303,6 +308,47 @@ void warpTest(){
     require(same,"Capture copy mismatch");
     held[0].reset();
     require(bool(pool.publish(src.get(),{})),"Completed slot was not recycled");
+    // Two independent WARP devices exercise the actual NT-handle and
+    // keyed output consumer. No physical D3D11/Vulkan interop is implied.
+    com_ptr<ID3D11Device> peer;
+    com_ptr<ID3D11DeviceContext> other;
+    hr(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        nullptr,0,D3D11_SDK_VERSION,peer.put(),nullptr,other.put()),"Second WARP device");
+    D3D11_TEXTURE2D_DESC sd{};src->GetDesc(&sd);
+    sd.MiscFlags=D3D11_RESOURCE_MISC_SHARED_NTHANDLE|D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+    sd.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;
+    com_ptr<ID3D11Texture2D> shared,remote;
+    hr(g.dev->CreateTexture2D(&sd,nullptr,shared.put()),"WARP keyed texture");
+    HANDLE raw=nullptr;
+    hr(shared.as<IDXGIResource1>()->CreateSharedHandle(nullptr,
+        DXGI_SHARED_RESOURCE_READ|DXGI_SHARED_RESOURCE_WRITE,nullptr,&raw),"WARP share");
+    winrt::handle nt(raw);
+    hr(peer.as<ID3D11Device1>()->OpenSharedResource1(nt.get(),__uuidof(ID3D11Texture2D),remote.put_void()),"WARP open");
+    auto writer=shared.as<IDXGIKeyedMutex>(),reader=remote.as<IDXGIKeyedMutex>();
+    com_ptr<ID3D11Texture2D> destination,verify;
+    src->GetDesc(&sd);
+    hr(peer->CreateTexture2D(&sd,nullptr,destination.put()),"WARP private result");
+    hr(peer->CreateTexture2D(&d,nullptr,verify.put()),"WARP result readback");
+    for(int pass=0;pass<2;++pass){
+        require(writer->AcquireSync(0,1000)==S_OK,"WARP key 0");
+        g.ctx->CopyResource(shared.get(),src.get());g.ctx->Flush();
+        hr(writer->ReleaseSync(1),"WARP release 1");
+        require(reader->AcquireSync(1,1000)==S_OK,"WARP key 1");
+        auto copied=consumeOutput(other.get(),pass?nullptr:destination.get(),remote.get(),reader.get());
+        require((copied>=0)==(pass==0),"Cancelled output copied");
+        // Replacing the shared bytes must not change the private result.
+        if(!pass){
+            std::vector<uint32_t> blank(pattern.size());
+            g.ctx->UpdateSubresource(src.get(),0,nullptr,blank.data(),g.w*4,0);
+        }
+    }
+    other->CopyResource(verify.get(),destination.get());
+    hr(other->Map(verify.get(),0,D3D11_MAP_READ,0,&view),"WARP result map");
+    for(unsigned y=0;y<g.h;++y)same&=!memcmp(static_cast<char*>(view.pData)+view.RowPitch*y,
+        pattern.data()+y*g.w,4*g.w);
+    other->Unmap(verify.get(),0);
+    require(same,"Keyed output stale or overwritten");
+    report("WARP two-device keyed output and cancellation passed");
     Session session(Config{});
     Plan p(60,144,true);
     Event credit;

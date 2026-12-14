@@ -238,27 +238,40 @@ struct App {
         return DefWindowProcW(hwnd,m,w,l);
     }
 };
-int gui(){
+int gui(bool test=false){
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     Apartment apartment;
     App app;
     try{
-        openLog("qwfg.log");
+        if(!test)openLog("qwfg.log");
         WNDCLASSW wc{};wc.lpfnWndProc=App::proc;wc.hInstance=GetModuleHandleW(nullptr);
         wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);wc.lpszClassName=L"QWFG.Control.1";
         require(RegisterClassW(&wc)!=0,"Window class failed");
         app.dpi=GetDpiForSystem();
+        RECT area{};
+        if(SystemParametersInfoW(SPI_GETWORKAREA,0,&area,0)){
+            auto usable=std::min<LONG>(area.right-area.left-30,area.bottom-area.top-72);
+            app.dpi=std::clamp(int(usable*96/708),72,app.dpi);
+        }
         RECT r=app.box(0,0,700,708);
         DWORD style=WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX;
         AdjustWindowRectExForDpi(&r,style,FALSE,0,app.dpi);
         auto h=CreateWindowExW(0,wc.lpszClassName,L"QWFG 1.0.0   /   External frame generation",
             style,CW_USEDEFAULT,CW_USEDEFAULT,r.right-r.left,r.bottom-r.top,nullptr,nullptr,wc.hInstance,&app);
         require(h!=nullptr,"Cannot open control panel");
-        app.init();ShowWindow(h,SW_SHOW);
+        app.init();
+        if(test){
+            bool defaults=App::selected(app.targets)==0&&App::selected(app.modes)==0&&
+                App::selected(app.rates)==1&&SendMessageW(app.modes,CB_GETCOUNT,0,0)==4&&!app.session;
+            DestroyWindow(h);
+            report("Hidden UI startup test, source unselected, no capture");
+            return defaults?0:1;
+        }
+        ShowWindow(h,SW_SHOW);
         MSG msg{};
         while(GetMessageW(&msg,nullptr,0,0)>0){
             if(!IsDialogMessageW(h,&msg)){TranslateMessage(&msg);DispatchMessageW(&msg);}
         }
         return 0;
-    }catch(const std::exception& e){MessageBoxA(nullptr,e.what(),"QWFG startup",MB_ICONERROR);return 1;}
+    }catch(const std::exception& e){if(!test)MessageBoxA(nullptr,e.what(),"QWFG startup",MB_ICONERROR);return 1;}
 }

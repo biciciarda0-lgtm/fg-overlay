@@ -94,6 +94,18 @@ struct SharedImage {
     }
     void unlock(uint64_t key){hr(mutex->ReleaseSync(key),"DXGI shared release");}
 };
+// All accesses to a shared texture are bracketed by the keyed mutex.
+// Flush submits the read on the D3D queue. The keyed handoff, not Flush,
+// orders the next writer. Only the worker may execute this transaction.
+Us consumeOutput(ID3D11DeviceContext* ctx,ID3D11Texture2D* dst,ID3D11Texture2D* shared,IDXGIKeyedMutex* mutex){
+    Us cost=-1;
+    if(dst){
+        ctx->CopyResource(dst,shared);
+        Us t=nowUs();ctx->Flush();cost=nowUs()-t;
+    }
+    hr(mutex->ReleaseSync(0),"Output key release");
+    return cost;
+}
 struct Job {Real a,b;Us deadline;};
 struct Interop {
     Bench vk;
@@ -132,9 +144,12 @@ struct Interop {
         for(auto& i:self.input)i.barrier(false,false);
         self.output.barrier(false,true);
     }
-    bool generate(Session& s,Graphics& g,const Job& job){
-        auto t=nowUs();
-        if(t+500>=job.deadline||!s.running())return false;
+    bool generate(Session& s,Graphics& g,const Job& job,const Publication& pub){
+        auto fresh=[&](Us margin){
+            return pub.accepts(job.b->frame.id)&&s.running()&&focused(s.cfg.target)&&
+                   !s.newer()&&nowUs()+margin<job.deadline;
+        };
+        if(!fresh(500))return false;
         auto& a=input[front];auto& b=input[front^1];
         bool cached=cachedId==job.a->frame.id;
         // Copy only B on a consecutive pair. Key 0 returned by Vulkan
@@ -146,8 +161,12 @@ struct Interop {
         auto before=nowUs();
         g.ctx->Flush(); // publish shared writes together before cross-API release
         auto flushed=nowUs();
-        if(!cached)a.unlock(1);
-        b.unlock(1);
+        s.count([&](Metrics& m){m.flush.add((flushed-before)/1000.);});
+        bool submit=fresh(300);
+        if(!cached)a.unlock(submit?1:0);
+        b.unlock(submit?1:0);
+        if(!submit){cachedId=0;return false;}
+        // From here the worker must drain key 1, even after cancellation.
         a.desc.sequence=job.a->frame.id;b.desc.sequence=job.b->frame.id;
         vk.begin();
         a.barrier(true,false);b.barrier(true,false);output.barrier(true,true);
@@ -162,16 +181,15 @@ struct Interop {
         output.lock(1);
         // Only expose a normal D3D texture. The presenter never waits on
         // an external mutex and never holds one while calling DXGI.
-        bool timely=nowUs()<job.deadline&&s.running();
-        if(timely)g.ctx->CopyResource(result.get(),output.tex.get());
-        output.unlock(0);
+        bool timely=fresh(0);
+        Us outputUs=consumeOutput(g.ctx.get(),timely?result.get():nullptr,output.tex.get(),output.mutex.get());
         s.count([&](Metrics& m){
             ++m.completed;m.cached+=cached;
-            m.flush.add((flushed-before)/1000.);
+            if(outputUs>=0)m.outputFlush.add(outputUs/1000.);
             m.submit.add(duration.host_ms);
             if(duration.gpu_ms>0)m.flow.add(duration.gpu_ms);
         });
-        return timely;
+        return timely&&fresh(0);
     }
 };
 
@@ -185,7 +203,7 @@ struct Worker {
     std::mutex lock;
     std::optional<Job> job;
     bool busy=false;
-    Id ready=0;
+    Publication pub;
     Us cost=0;
     Worker(Session& session,Graphics& graphics):s(session),g(graphics){}
     ~Worker(){
@@ -197,15 +215,18 @@ struct Worker {
         }
     }
     bool available(){std::lock_guard guard(lock);return gpu&&!busy;}
+    void cancel(){
+        std::lock_guard guard(lock);pub.cancel();cost=0;
+    }
     Id poll(Plan& plan,Us now){
         std::lock_guard guard(lock);
         if(cost){plan.sample(cost,now);cost=0;}
-        return ready;
+        return pub.ready;
     }
     void start(Job j){
         std::lock_guard guard(lock);
         require(!busy,"GPU admission invariant");
-        busy=true;ready=0;job=std::move(j);request.set();
+        busy=true;pub.arm(j.b->frame.id);job=std::move(j);request.set();
     }
     void loop(){
         HANDLE events[]={s.stop.h.get(),request.h.get()};
@@ -216,12 +237,11 @@ struct Worker {
             Job j;
             {std::lock_guard guard(lock);j=std::move(*job);job.reset();}
             auto t=nowUs();
-            bool ok=gpu->generate(s,g,j);
+            bool ok=gpu->generate(s,g,j,pub);
             Us took=nowUs()-t;
             {
                 std::lock_guard guard(lock);busy=false;
-                if(ok)ready=j.b->frame.id;
-                cost=took;
+                if(pub.finish(j.b->frame.id,ok))cost=took;
             }
             s.count([&](Metrics& m){m.worker.add(took/1000.);});
             s.wake.set();

@@ -54,15 +54,13 @@ struct Metrics {
     uint64_t captured=0,accepted=0,limited=0,invalid=0,busy=0,replaced=0;
     uint64_t jobs=0,completed=0,real=0,mid=0,late=0,skipped=0,stale=0,abandoned=0;
     uint64_t noCredit=0,drawing=0,cached=0,paused=0;
-    Average age,copy,flush,worker,flow,submit,backcopy,present,gap,realAge,midAge;
+    Average age,copy,flush,outputFlush,captureFlush,worker,flow,submit,backcopy,present,gap,realAge,midAge;
     Us last=0;
     unsigned hz=0;
 };
 struct ImageSlot {
     com_ptr<ID3D11Texture2D> tex;
-    com_ptr<ID3D11Query> copied;
-    bool pending=false; // capture thread only
-    Frame frame;
+    Frame frame; // immutable for this lease
 };
 using Real=std::shared_ptr<ImageSlot>;
 struct Session {
@@ -102,7 +100,7 @@ void summary(Session& s,Us start,const char* label){
         " admission_skip=",m.skipped," stale=",m.stale," replaced_real=",m.abandoned,
         " no_credit=",m.noCredit," still_drawing=",m.drawing," pauses=",m.paused,
         " [n/mean/peak_ms] WGC_age=",m.age," capture_copy_host=",m.copy," shared_flush=",m.flush,
-        " worker=",m.worker," interpolate_gpu=",m.flow," submit_fence_host=",m.submit,
+        " output_flush=",m.outputFlush," capture_flush=",m.captureFlush," worker=",m.worker," interpolate_gpu=",m.flow," submit_fence_host=",m.submit,
         " back_copy_host=",m.backcopy," Present_host=",m.present," gap=",m.gap,
         " real_age=",m.realAge," mid_age=",m.midAge);
 }
@@ -161,27 +159,35 @@ struct Graphics {
 };
 
 struct CapturePool {
-    std::array<Real,6> slots;
+    struct Storage {
+        std::weak_ptr<ImageSlot> lease;
+        com_ptr<ID3D11Texture2D> tex;
+        com_ptr<ID3D11Query> copied;
+        bool pending=false;
+    };
+    std::array<Storage,6> slots;
     Graphics& g;
     explicit CapturePool(Graphics& gfx):g(gfx){
         for(auto& p:slots){
-            p=std::make_shared<ImageSlot>();p->tex=g.texture();
+            p.tex=g.texture();
             D3D11_QUERY_DESC q{D3D11_QUERY_EVENT,0};
-            hr(g.dev->CreateQuery(&q,p->copied.put()),"Copy completion");
+            hr(g.dev->CreateQuery(&q,p.copied.put()),"Copy completion");
         }
     }
     Real publish(ID3D11Texture2D* src,Frame frame){
         for(auto& slot:slots){
-            if(slot.use_count()!=1)continue;
-            if(slot->pending){
-                HRESULT r=g.ctx->GetData(slot->copied.get(),nullptr,0,D3D11_ASYNC_GETDATA_DONOTFLUSH);
+            if(!slot.lease.expired())continue;
+            if(slot.pending){
+                HRESULT r=g.ctx->GetData(slot.copied.get(),nullptr,0,D3D11_ASYNC_GETDATA_DONOTFLUSH);
                 if(r==S_FALSE)continue;
                 hr(r,"Capture completion");
             }
-            g.copy(slot->tex.get(),src);
-            g.ctx->End(slot->copied.get());
-            slot->pending=true;slot->frame=frame;
-            return slot;
+            g.copy(slot.tex.get(),src);
+            g.ctx->End(slot.copied.get());
+            slot.pending=true;
+            auto lease=std::make_shared<ImageSlot>(ImageSlot{slot.tex,frame});
+            slot.lease=lease;
+            return lease;
         }
         return {};
     }
@@ -213,6 +219,10 @@ void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
     HANDLE waits[]={s.stop.h.get(),closed->h.get(),arrived->h.get()};
     Source source(s.cfg.cap);
     Us lastKick=0;
+    auto kick=[&]{
+        auto t=nowUs();g.ctx->Flush();lastKick=nowUs();
+        s.count([&](Metrics& m){m.captureFlush.add((lastKick-t)/1e3);});
+    };
     while(s.running()){
         DWORD r=WaitForMultipleObjects(3,waits,FALSE,500);
         if(r==WAIT_TIMEOUT)continue;
@@ -246,13 +256,13 @@ void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
         Us copied=nowUs();
         if(!held){
             source.gap();s.count([](Metrics& m){++m.busy;});
-            if(now-lastKick>50000){g.ctx->Flush();lastKick=now;}
+            if(now-lastKick>50000){kick();}
             continue;
         }
         // No Present to progress copies in capture-only. Batch one kick
         // per four copies to avoid measuring a stalled pool.
         if(s.cfg.mode==Mode::captureOnly && source.serial%4==0){
-            g.ctx->Flush();lastKick=now;
+            kick();
         }
         {
             std::lock_guard guard(s.mutex);
