@@ -16,6 +16,7 @@
 #include <cstdio>
 #include "local_frame.h"
 #include "gpu_timer.h"
+#include "present_ticket.h"
 #include "compiled_shaders.h"
 using Microsoft::WRL::ComPtr;
 #define API extern "C" __declspec(dllexport)
@@ -133,6 +134,7 @@ struct Engine{
     ComPtr<ID3D11Query> event;
     lf::GpuTimer flow_timer,warp_timer,present_timer;
     bool latency_granted=false;
+    lf::PresentTicket present_ticket;
     ~Engine(){
         hide();
         if(ctx){Guard guard(multi.Get());ctx->Flush();}
@@ -142,7 +144,7 @@ struct Engine{
         if(hotkey)UnregisterHotKey(window,HOTKEY);
         if(window)DestroyWindow(window);
     }
-    void hide(){if(shown){ShowWindow(window,SW_HIDE);shown=false;}}
+    void hide(){present_ticket.invalidate();if(shown){ShowWindow(window,SW_HIDE);shown=false;}}
     bool fit(){
         if(!scale)return false;
         float x=float((std::max)(1L,position.right-position.left))/float(w);
@@ -307,7 +309,7 @@ struct Engine{
     void reset(){hide();clear_pair();}
     // The explicit multithread lock protects only immediate-context commands.
     // DXGI/DComp calls (including Present) never run inside this outer lock.
-    int present_texture(ID3D11Texture2D* texture,double* gpu_ms){
+    int present_texture(ID3D11Texture2D* texture,uint64_t token,double* gpu_ms){
         if(!foreground(target,pid)){hide();return 0;}
         if(!latency_granted){
             DWORD wait=WaitForSingleObject(latency,0);
@@ -315,36 +317,45 @@ struct Engine{
             if(wait!=WAIT_OBJECT_0)return -2;
             latency_granted=true;
         }
-        ComPtr<ID3D11Texture2D> back;
-        if(FAILED(swap->GetBuffer(0,IID_PPV_ARGS(&back))))return -2;
-        {
+        // A failed nonblocking Present leaves the prepared back buffer in place.
+        // Retry the same ticket without enqueuing another copy. A newer slot
+        // always receives a different token, even when a capture texture is reused.
+        if(present_ticket.needs_copy(token)){
+            ComPtr<ID3D11Texture2D> back;
+            if(FAILED(swap->GetBuffer(0,IID_PPV_ARGS(&back))))return -2;
+            {
+                Guard guard(multi.Get());
+                *gpu_ms=present_timer.poll(ctx.Get());
+                int q=present_timer.begin(dev.Get(),ctx.Get());
+                ctx->CopyResource(back.Get(),texture);
+                present_timer.end(ctx.Get(),q);
+            }
+            present_ticket.copied(token);
+        }else{
             Guard guard(multi.Get());
             *gpu_ms=present_timer.poll(ctx.Get());
-            int q=present_timer.begin(dev.Get(),ctx.Get());
-            ctx->CopyResource(back.Get(),texture);
-            present_timer.end(ctx.Get(),q);
         }
-        back.Reset();
         HRESULT hr=swap->Present(1,DXGI_PRESENT_DO_NOT_WAIT);
         if(hr==DXGI_ERROR_WAS_STILL_DRAWING)return 3;
+        present_ticket.invalidate();
         latency_granted=false;
         if(hr==DXGI_STATUS_OCCLUDED){hide();return 0;}
         if(FAILED(hr))return -2;
         if(!shown){ShowWindow(window,SW_SHOWNOACTIVATE);shown=true;}
         return 1;
     }
-    int draw_mid(double* gpu_ms){
+    int draw_mid(uint64_t token,double* gpu_ms){
         if(!computed)return -2;
         {Guard guard(multi.Get());int r=ready();if(r<=0)return r==0?4:r;}
-        return present_texture(mid.tex.Get(),gpu_ms);
+        return present_texture(mid.tex.Get(),token,gpu_ms);
     }
-    int draw_real(const lf::LocalRef& frame,double* gpu_ms){
+    int draw_real(const lf::LocalRef& frame,uint64_t token,double* gpu_ms){
         if(!frame||frame->width!=w||frame->height!=h)return -3;
         ComPtr<ID3D11Device> source;frame->texture->GetDevice(&source);
         if(source.Get()!=dev.Get())return -3;
         // The copy follows capture on the same immediate-context GPU queue.
         // A late compute event must not gate real-frame presentation.
-        return present_texture(frame->texture.Get(),gpu_ms);
+        return present_texture(frame->texture.Get(),token,gpu_ms);
     }
 };
 }
@@ -366,8 +377,8 @@ API void* lf_engine_create(void* frame,uintptr_t hwnd,uint32_t pid,UINT enable_f
 }
 API int lf_engine_submit(void* e,void* frame){if(!e||!frame)return -2;return static_cast<Engine*>(e)->submit(*static_cast<lf::LocalRef*>(frame));}
 API int lf_engine_poll(void* e){return e?static_cast<Engine*>(e)->poll():-2;}
-API int lf_engine_draw_mid(void* e,double* gpu_ms){return e&&gpu_ms?static_cast<Engine*>(e)->draw_mid(gpu_ms):-2;}
-API int lf_engine_draw_real(void* e,void* frame,double* gpu_ms){return e&&frame&&gpu_ms?static_cast<Engine*>(e)->draw_real(*static_cast<lf::LocalRef*>(frame),gpu_ms):-2;}
+API int lf_engine_draw_mid(void* e,uint64_t token,double* gpu_ms){return e&&gpu_ms?static_cast<Engine*>(e)->draw_mid(token,gpu_ms):-2;}
+API int lf_engine_draw_real(void* e,void* frame,uint64_t token,double* gpu_ms){return e&&frame&&gpu_ms?static_cast<Engine*>(e)->draw_real(*static_cast<lf::LocalRef*>(frame),token,gpu_ms):-2;}
 API void lf_engine_clear_pair(void* e){if(e)static_cast<Engine*>(e)->clear_pair();}
 API void* lf_wake_create(){auto* w=new(std::nothrow) Wake();if(w&&!w->event){delete w;return nullptr;}return w;}
 API void lf_wake_signal(void* w){if(w)static_cast<Wake*>(w)->signal();}

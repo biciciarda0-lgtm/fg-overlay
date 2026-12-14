@@ -22,8 +22,8 @@ struct Api{
     engine_create:unsafe extern "C" fn(Ptr,usize,u32,u32,*mut c_char,i32)->Ptr,
     engine_submit:unsafe extern "C" fn(Ptr,Ptr)->i32,
     engine_poll:unsafe extern "C" fn(Ptr)->i32,
-    engine_draw_mid:unsafe extern "C" fn(Ptr,*mut f64)->i32,
-    engine_draw_real:unsafe extern "C" fn(Ptr,Ptr,*mut f64)->i32,
+    engine_draw_mid:unsafe extern "C" fn(Ptr,u64,*mut f64)->i32,
+    engine_draw_real:unsafe extern "C" fn(Ptr,Ptr,u64,*mut f64)->i32,
     engine_clear_pair:Destroy,
     wake_create:unsafe extern "C" fn()->Ptr,
     wake_signal:Destroy,
@@ -73,8 +73,8 @@ impl Engine{
     fn advance(&self){unsafe{(self.api.engine_advance)(self.handle)}}
     fn submit(&self,f:&GpuFrame)->i32{unsafe{(self.api.engine_submit)(self.handle,f.ptr())}}
     fn clear_pair(&self){unsafe{(self.api.engine_clear_pair)(self.handle)}}
-    fn draw_mid(&self,ms:&mut f64)->i32{unsafe{(self.api.engine_draw_mid)(self.handle,ms)}}
-    fn draw_real(&self,f:&GpuFrame,ms:&mut f64)->i32{unsafe{(self.api.engine_draw_real)(self.handle,f.ptr(),ms)}}
+    fn draw_mid(&self,token:u64,ms:&mut f64)->i32{unsafe{(self.api.engine_draw_mid)(self.handle,token,ms)}}
+    fn draw_real(&self,f:&GpuFrame,token:u64,ms:&mut f64)->i32{unsafe{(self.api.engine_draw_real)(self.handle,f.ptr(),token,ms)}}
     fn metrics(&self)->[f64;2]{let mut a=-1.0;let mut b=-1.0;unsafe{(self.api.engine_metrics)(self.handle,&mut a,&mut b)};[a,b]}
 }
 impl Drop for Engine{fn drop(&mut self){unsafe{(self.api.engine_destroy)(self.handle)}}}
@@ -147,7 +147,7 @@ impl Drop for Handler{fn drop(&mut self){unsafe{(self.s.api.producer_destroy)(se
 fn sample_latest(s:&Shared)->Option<GpuFrame>{s.latest.lock().ok()?.take()}
 
 // One pending real frame with at most one earlier midpoint, no backlog.
-struct Pending{frame:GpuFrame,mid:bool,due:Instant,mid_deadline:Instant,expire:Instant}
+struct Pending{frame:GpuFrame,mid:bool,due:Instant,mid_deadline:Instant,expire:Instant,mid_token:u64,real_token:u64}
 fn discard_pending(s:&Shared,e:&Engine,pending:&mut Option<Pending>){
     if let Some(p)=pending.take(){
         if p.mid{e.advance();}
@@ -183,7 +183,7 @@ fn service_pending(s:&Shared,e:&Engine,pending:&mut Option<Pending>,last:&mut Op
     }
     if p.mid{
         let start=Instant::now();let mut gpu=-1.0;
-        let rc=e.draw_mid(&mut gpu);
+        let rc=e.draw_mid(p.mid_token,&mut gpu);
         note_draw(s,rc,true,start.elapsed().as_secs_f64()*1000.0,gpu,p.frame.arrival,last);
         match rc{
             1=>{e.advance();p.mid=false;},
@@ -195,7 +195,7 @@ fn service_pending(s:&Shared,e:&Engine,pending:&mut Option<Pending>,last:&mut Op
     }
     if now<p.due{return Ok(());}
     let start=Instant::now();let mut gpu=-1.0;
-    let rc=e.draw_real(&p.frame,&mut gpu);
+    let rc=e.draw_real(&p.frame,p.real_token,&mut gpu);
     note_draw(s,rc,false,start.elapsed().as_secs_f64()*1000.0,gpu,p.frame.arrival,last);
     match rc{
         1=>{*pending=None;},
@@ -210,6 +210,7 @@ fn output(s:&Shared,control_finished:impl Fn()->bool)->Result<(),String>{
     let mut size=[0,0];
     let mut clock=SourceClock::new(s.interval);
     let mut pending:Option<Pending>=None;
+    let mut next_present_token=0u64;
     let mut last_present:Option<Instant>=None;
     let mut log_at=Instant::now();let mut counts=[0u64;4];
     let mut next_poll=Instant::now();
@@ -219,7 +220,7 @@ fn output(s:&Shared,control_finished:impl Fn()->bool)->Result<(),String>{
         if log_at.elapsed()>=Duration::from_secs(1){
             let elapsed=log_at.elapsed().as_secs_f64();
             if let Some(e)=&engine{if s.mode==Mode::X2{let [a,b]=e.metrics();s.update(|st|{st.flow_gpu=a;st.warp_gpu=b;});}}
-            // File IO outside the stats lock, to never block capture on disk.
+            // Snapshot counters under lock, then nonblocking enqueue to the log worker.
             let line=if let Ok(mut st)=s.stats.lock(){
                 st.capture_fps=(st.captured-counts[0]) as f64/elapsed;
                 st.accepted_fps=(st.accepted-counts[1]) as f64/elapsed;
@@ -293,7 +294,10 @@ fn output(s:&Shared,control_finished:impl Fn()->bool)->Result<(),String>{
             let due=if s.mode==Mode::X2 {frame.arrival+half}else{frame.arrival};
             let mid_deadline=if mid{due-guard}else{due};
             let expire=frame.arrival+clock.age_limit();
-            pending=Some(Pending{frame,mid,due,mid_deadline,expire});
+            let mid_token=next_present_token;
+            let real_token=next_present_token.wrapping_add(1);
+            next_present_token=next_present_token.wrapping_add(2);
+            pending=Some(Pending{frame,mid,due,mid_deadline,expire,mid_token,real_token});
             service_pending(s,e,&mut pending,&mut last_present)?;
         }
         let wait=match &pending{
@@ -337,11 +341,13 @@ impl App{
         let s=Arc::new(Shared{api,hwnd:t.window.as_raw_hwnd() as usize,pid:t.pid,interval:Duration::from_secs_f64(1.0/self.fps.max(1) as f64),
             mode:self.mode,wake,stop:AtomicBool::new(false),latest:Mutex::new(None),stats:Mutex::new(Stats::default())});
         let state=s.clone();
-        logging::write(&format!("start HLSL 0.1.5 source_cap={} mode={} GPU_ONLY=1",self.fps,self.mode.name()));
+        logging::write(&format!("start HLSL 0.1.5.1 source_cap={} mode={} GPU_ONLY=1",self.fps,self.mode.name()));
         match thread::Builder::new().name("hlsl-output".into()).spawn(move||{
             let result=run(t.window,state.clone());
             let status=match result{Ok(())=>"Stopped".into(),Err(e)=>format!("Error: {e}")};
             logging::write(&status);state.status(status);state.request_stop();state.update(|st|st.active=false);
+            // Capture/output has ended; a bounded diagnostic drain is safe here.
+            logging::flush_on_stop();
         }){
             Ok(h)=>self.session=Some((s,h)),Err(e)=>self.status=e.to_string(),
         }
@@ -354,7 +360,7 @@ impl eframe::App for App{
             if let Some((s,h))=self.session.take(){let _=h.join();if let Ok(st)=s.stats.lock(){self.status=st.status.clone();}}
         }
         egui::CentralPanel::default().show(ctx,|ui|{
-            ui.heading("LarpFG HLSL / 0.1.5 ALPHA");
+            ui.heading("LarpFG HLSL / 0.1.5.1 ALPHA");
             ui.label("Independent GPU-only engine. No RIFE / Vulkan / models.");
             ui.label("Borderless game. Ctrl+Shift+F11 stops overlay modes; use Stop for capture-only.");
             ui.add_enabled_ui(self.session.is_none(),|ui|{
@@ -387,6 +393,6 @@ impl eframe::App for App{
 }
 impl Drop for App{fn drop(&mut self){if let Some((s,_))=&self.session{s.request_stop();}}}
 fn main()->eframe::Result<()>{
-    logging::write("LarpFG HLSL 0.1.5 launched");
+    logging::write("LarpFG HLSL 0.1.5.1 launched");
     eframe::run_native("LarpFG HLSL",eframe::NativeOptions::default(),Box::new(|_|Ok(Box::new(App::default()))))
 }

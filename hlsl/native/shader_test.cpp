@@ -15,6 +15,7 @@
 #include <cmath>
 #include <string>
 #include "compiled_shaders.h"
+#include "present_ticket.h"
 using Microsoft::WRL::ComPtr;
 using Bytes=std::vector<uint8_t>;
 void check(HRESULT hr,const char* where){
@@ -209,6 +210,17 @@ Bytes flat(UINT w,UINT h,uint8_t v){
     Bytes a(size_t(w)*h*4,v);for(size_t i=3;i<a.size();i+=4)a[i]=255;return a;
 }
 int wmain(int argc,wchar_t** argv){
+    lf::PresentTicket ticket;
+    if(!ticket.needs_copy(0))return 1;
+    ticket.copied(0);
+    // Busy retries of the same presentation must not submit more copies.
+    for(int retry=0;retry<100;++retry)if(ticket.needs_copy(0))return 1;
+    if(!ticket.needs_copy(1))return 1; // real slot following midpoint
+    ticket.copied(1);
+    if(ticket.needs_copy(1)||!ticket.needs_copy(2))return 1; // superseding frame
+    ticket.invalidate();
+    if(!ticket.needs_copy(1))return 1; // terminal Present, focus loss, or reset
+    std::puts("Present ticket regression passed (pure state, not native DXGI timing).");
     if(argc!=2){std::fprintf(stderr,"usage: shader_test <reference.hlsl>\n");return 2;}
     try{
         Harness h;auto ref=h.reference(argv[1]),opt=h.optimized();

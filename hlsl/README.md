@@ -1,4 +1,4 @@
-# LarpFG HLSL 0.1.5 alpha
+# LarpFG HLSL 0.1.5.1 alpha
 
 Independent experimental Windows X2 frame interpolation. Reborn/RIFE and main are unchanged. No AI model downloads, Vulkan, ncnn, CUDA or TensorRT dependencies. Windows 10/11, WGC and DX11 feature level 11 hardware required. Extract the whole ZIP and run larpfg-hlsl.exe next to the DLL.
 
@@ -12,6 +12,10 @@ Use a borderless game cap of 60 FPS (or 72 FPS on a 144-Hz display if the game c
 4. X2 FG: full interpolation. Ctrl+Shift+F11 stops this mode.
 
 Send larpfg-hlsl.log plus game FPS/visible smoothness in those modes. Present counters only count successful DXGI calls, not confirmed scanout refresh or game-render FPS. Timing is sampled; -1 denotes unavailable. No guarantee of increased FPS until physical GPU testing.
+
+## 0.1.5.1 review fixes
+
+The frame scheduler assigns distinct 64-bit IDs to each midpoint/real presentation. A busy DXGI retry reuses the already prepared back buffer instead of repeatedly copying the same full frame; a superseding slot or terminal Present invalidates the old preparation. Diagnostics now use a bounded nonblocking queue and a dedicated writer thread, with a bounded drain only after capture ends. Live rendering still has no CPU pixel readback. The shader algorithm is unchanged. See [source audit](REVIEW-v0.1.5.md) for remaining hardware and quality risks. The displayed maintenance version is 0.1.5.1; Cargo uses the SemVer-compatible 0.1.5+fix.1 identifier.
 
 ## 0.1.5 coherent camera predictor and fractional fine refinement
 
