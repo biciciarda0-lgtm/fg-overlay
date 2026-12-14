@@ -1,4 +1,4 @@
-# LarpFG HLSL 0.1.8 alpha
+# LarpFG HLSL 0.1.8.1 alpha
 
 Independent experimental Windows X2 frame interpolation. Reborn/RIFE and main are unchanged. No AI model downloads, Vulkan, ncnn, CUDA or TensorRT dependencies. Windows 10/11, WGC and DX11 feature level 11 hardware required. Extract the whole ZIP and run larpfg-hlsl.exe next to the DLL.
 
@@ -13,9 +13,13 @@ Use a borderless game cap of 60 FPS (or 72 FPS on a 144-Hz display if the game c
 
 Send larpfg-hlsl.log plus game FPS/visible smoothness in those modes. Present counters only count successful DXGI calls, not confirmed scanout refresh or game-render FPS. Timing is sampled; -1 denotes unavailable. No guarantee of increased FPS until physical GPU testing.
 
+## 0.1.8.1 performance profile quality correction
+
+The initial v0.1.8 CI passed but its aggressive Performance tier's 18-point camera search introduced severe aliasing in fractional-cell camera motion (14,6 case MAE 79.559 instead of Quality's 0.000). Its +/-4px local range also lost most of the v0.1.7 moving-object quality gain (48px object's core MAE 69.521 rather than 5.011). Do not recommend that candidate. The maintenance package retains 36 global samples and +/-6 local range while keeping the reduced Census search and omitting the local quadratic fit. This focuses workload reduction on less destructive operations. Stronger regression gates now require Performance to retain coherent camera accuracy and object-quality gains. No claim of measured hardware speedup.
+
 ## 0.1.8 adaptive compute budget and real-frame priority
 
-The default Auto profile starts at Balanced. Quality preserves the v0.1.7 shader algorithms. Balanced caps the independent RGB search at +/-6 pixels (48 even candidates plus at most eight odd refinements); Performance caps it at +/-4 pixels (24 even plus eight odd), samples 18 rather than 36 global RGB points, narrows the initial coarse Census search and skips the quadratic local refinement. All three preserve the same full-resolution warp, scene-cut/HUD checks and GPU-only frame path. They are bounded work profiles, not speed guarantees. Select Quality/Balanced/Performance manually to keep a fixed tier.
+The default Auto profile starts at Balanced. Quality preserves the v0.1.7 shader algorithms. Balanced and Performance cap the independent RGB search at +/-6 pixels (48 even candidates plus at most eight odd refinements); Performance narrows the initial coarse Census search (9 instead of 25 positions) and skips the quadratic local refinement. All three keep 36 global RGB samples. All three preserve the same full-resolution warp, scene-cut/HUD checks and GPU-only frame path. They are bounded work profiles, not speed guarantees. Select Quality/Balanced/Performance manually to keep a fixed tier.
 
 Auto uses fresh, tier-tagged asynchronous GPU timestamps (flow plus warp sampled durations) and the last diagnostic window's missed midpoint ratio to lower the tier under pressure; three good windows are required to raise it. The available compute deadline is the estimated half-source period minus a guard. A frame already too late is never submitted for midpoint compute; Auto also skips an estimated-over-budget submission and permits a bounded periodic probe instead of permanently disabling FG. No fresh samples for two windows clears the estimate. Skipped/seed-only/busy real frames are due immediately, not forced to wait an extra half period; if a pending midpoint expires, the real frame gets the earliest remaining slot. A successfully presented midpoint retains the intended paired real deadline. This does not prove actual display refresh or physical latency.
 

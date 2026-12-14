@@ -109,18 +109,17 @@ float rgb_error(float3 a,float3 b) {
 float global_cost_px(int2 d) {
     int2 sz=int2(dims.xy);
     float sum=0;uint count=0;
-    // Performance tier retains the full displacement range but samples
-    // half the cached points. Quality/Balanced retain all 36.
-    uint step=level.w>=2u?2u:1u;
-    uint expected=36u/step;
-    [loop] for(uint k=0;k<36;k+=step) {
+    // Global prediction is fixed-size, independent of frame resolution.
+    // Keep all 36 samples even in Performance: sparse sampling aliased
+    // non-multiple-of-four translation in the initial v0.1.8 candidate.
+    [loop] for(uint k=0;k<36;++k) {
         int2 q=GlobalPoints[k]+d;
         if(any(q<0)||any(q>=sz)) continue;
         sum+=rgb_error(GlobalColors[k],B.Load(int3(q,0)).rgb);
         ++count;
     }
-    if(count<expected/2u) return 1e6;
-    return sum/float(count)+0.001*float(expected-count)+0.00015*float(abs(d.x)+abs(d.y));
+    if(count<18u) return 1e6;
+    return sum/float(count)+0.001*float(36u-count)+0.00015*float(abs(d.x)+abs(d.y));
 }
 int2 coarse_delta(uint k) {return (int2(int(k%33),int(k/33))-16)*4;}
 int2 pixel_delta(uint k) {return int2(int(k%129),int(k/129))-64;}
@@ -239,7 +238,7 @@ bool stationary_hint(float4 hint) {
 // Only an exact/near-exact cross AND a separate diagonal check may set
 // the verified flag. Failure is a normal fall-through to Census.
 float4 independent_match(int2 center,bool forward) {
-    int radius=level.w==0u?8:level.w==1u?6:4;
+    int radius=level.w==0u?8:6;
     int margin=radius+5;
     if(any(center<margin)||any(center>=int2(dims.xy)-margin))return 0.0;
     LocalRGBPatch source=local_rgb_patch(center,forward);

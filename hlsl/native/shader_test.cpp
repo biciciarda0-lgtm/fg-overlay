@@ -301,10 +301,10 @@ int wmain(int argc,wchar_t** argv){
                 double balanced_err=mae(balanced.output,expected,c.w,c.h,margin),fast_err=mae(fast.output,expected,c.w,c.h,margin);
                 std::printf("%s: tier MAE quality=%.3f balanced=%.3f performance=%.3f, performance hint=(%.1f,%.1f)\n",c.name,new_err,balanced_err,fast_err,fast.hint[0]*4,fast.hint[1]*4);
                 ok=ok&&balanced.scene==0&&balanced_err<=new_err+0.5;
-                // Performance keeps coherent full-grid translations, but
-                // sparse sampling can trade precision on fractional cells.
-                if(c.dx%4==0&&c.dy%4==0)ok=ok&&fast.scene==0&&fast_err<=real_err*0.20;
-                else ok=ok&&fast_err<=real_err+1.0;
+                // Initial v0.1.8's sparse global samples lost fractional
+                // motion. Require Performance to preserve both exact AND
+                // non-multiple-of-four coherent camera quality.
+                ok=ok&&fast.scene==0&&fast_err<=new_err+0.75&&fast_err<=real_err*0.20;
                 ok=ok&&o.scene==0&&new_err<=old_err+1.0&&new_err<=prior_err+1.0&&new_err<=latest_err+0.5&&new_err<real_err;
                 if(c.dx%4==0&&c.dy%4==0){
                     ok=ok&&std::abs(o.hint[0]*4-c.dx)<=4.0&&std::abs(o.hint[1]*4-c.dy)<=4.0&&o.hint[2]>=0.3f;
@@ -378,9 +378,9 @@ int wmain(int argc,wchar_t** argv){
                 double fast_roi=region_mae(fast.output,ground,c.w,x0,y0,x1,y1);
                 std::printf("%s: tier core MAE quality=%.3f balanced=%.3f performance=%.3f; ROI %.3f / %.3f / %.3f\n",c.name,new_core,bal_core,fast_core,new_region,bal_roi,fast_roi);
                 ok=ok&&balanced.scene==0&&bal_core<=old_core*0.80&&bal_roi<=old_region+0.5;
-                // Fast deliberately limits the independent RGB radius. Ensure
-                // the fallback remains comparable to the pre-object engine.
-                ok=ok&&fast.scene==0&&fast_core<=old_core+5.0&&fast_roi<=old_region+5.0;
+                // The reduced tier must retain the v0.1.7 independent-object
+                // gain, not merely pass by falling back to its older baseline.
+                ok=ok&&fast.scene==0&&fast_core<=old_core*0.80&&fast_roi<=old_region+0.5;
                 // Pixels well outside the object's swept region are unchanged.
                 ok=ok&&region_mae(o.output,ground,c.w,0,0,32,32)==0.0
                     &&region_mae(balanced.output,ground,c.w,0,0,32,32)==0.0&&region_mae(fast.output,ground,c.w,0,0,32,32)==0.0;
