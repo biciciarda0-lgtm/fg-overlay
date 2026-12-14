@@ -1,0 +1,535 @@
+// SPDX-License-Identifier: MIT
+// Offline validation only. One queue, one completed submission per sample.
+#include <zerofg/zerofg.h>
+#include <vulkan/vulkan.hpp>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <optional>
+#include <sstream>
+#include <stdexcept>
+#include <string_view>
+
+namespace {
+using namespace std::string_view_literals;
+using Clock = std::chrono::steady_clock;
+using Pixels = std::vector<uint32_t>;
+constexpr auto format = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+constexpr VkImageSubresourceRange color{VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
+constexpr int phases[] = {0,1,2,3,4,3,2,1};
+constexpr unsigned ring = 8;
+std::ofstream file;
+
+template<class... T> void report(const T&... fields) {
+    std::ostringstream line;
+    (line << ... << fields);
+    std::cout << line.str() << std::endl;
+    if (file.is_open()) file << line.str() << std::endl;
+}
+void require(bool condition, const std::string& message) {
+    if (!condition) throw std::runtime_error(message);
+}
+void check(VkResult rc, const char* op) {
+    if (rc != VK_SUCCESS) throw std::runtime_error(std::string(op)+" VkResult="+std::to_string(rc));
+}
+void check(zerofg::Status rc, const char* op) {
+    if (rc != zerofg::Status::kSuccess)
+        throw std::runtime_error(std::string(op)+" ZeroFG status="+std::to_string(int(rc)));
+}
+
+struct Options {
+    unsigned w=1280,h=720;
+    std::optional<unsigned> adapter;
+    bool list=false, smoke=false, software=false;
+};
+Options parse(int argc, char** argv) {
+    Options o;
+    bool resolution=false;
+    for (int i=1;i<argc;++i) {
+        std::string_view a=argv[i];
+        if (a=="--adapter" && !o.adapter && i+1<argc) {
+            std::string_view number=argv[++i];
+            unsigned n=0;
+            auto end=number.data()+number.size();
+            auto r=std::from_chars(number.data(),end,n);
+            require(r.ec==std::errc{} && r.ptr==end,"Invalid adapter index");
+            o.adapter=n;
+        } else if (a=="--list-adapters" && argc==2) o.list=true;
+        else if (a=="--smoke" && !o.smoke) o.smoke=true;
+        else if (a=="--software" && !o.software) o.software=true;
+        else if ((a=="--720p" || a=="--1080p") && !resolution) {
+            resolution=true;
+            if (a=="--1080p") { o.w=1920; o.h=1080; }
+        } else throw std::runtime_error("Invalid or duplicate option. See --help");
+    }
+    require(!o.software || (o.smoke && o.adapter),"Software requires --smoke --adapter N");
+    require(!(o.smoke && resolution),"Smoke uses a fixed size");
+    if (o.smoke) { o.w=320; o.h=192; }
+    return o;
+}
+
+// An object moves 8 px per pair, reversing at the ends of an eight-frame loop.
+// The pattern moves with the object. A stationary post hides its leading edge.
+Pixels scene(unsigned w, unsigned h, int shift) {
+    Pixels data(size_t(w)*h);
+    for (int y=0;y<int(h);++y) for (int x=0;x<int(w);++x) {
+        int u=x-int(w)/4-shift, v=y-int(h)/4;
+        int hash=(x/6*31+y/5*67+(x/15)*(y/15))&127;
+        unsigned r=90+hash,g=160+hash,b=260+hash;
+        if (u>=0 && u<int(w)/3 && v>=0 && v<int(h)/2) {
+            int t=(u/5*71+v/7*91+(u/11)*(v/13))&255;
+            r=720+t; g=240+2*t; b=80+((u/8^v/8)&1)*440;
+        }
+        int post=x-(int(w)/4+int(w)/3+12);
+        if (post>=0 && post<12 && y>int(h)/6 && y<int(h)*5/6) { r=60;g=800;b=400; }
+        data[size_t(y)*w+x]=r|(g<<10)|(b<<20)|(3u<<30);
+    }
+    return data;
+}
+double mae(const Pixels& x,const Pixels& y) {
+    uint64_t sum=0;
+    for (size_t i=0;i<x.size();++i) for (unsigned s:{0u,10u,20u})
+        sum+=std::abs(int((x[i]>>s)&1023)-int((y[i]>>s)&1023));
+    return double(sum)/(3*x.size()); // 10-bit RGB levels
+}
+double elapsed(uint64_t a,uint64_t b,unsigned bits,double period,double host_ms) {
+    if (!bits || bits>64 || !(period>0) || !std::isfinite(period)) return 0;
+    // Reject a possible full wrap even if the masked difference looks small.
+    if (host_ms*1e6>=std::ldexp(period,int(bits))) return 0;
+    uint64_t mask=UINT64_MAX>>(64-bits);
+    return double((b-a)&mask)*period/1e6;
+}
+std::pair<double,double> stats(std::vector<double> values) {
+    std::sort(values.begin(),values.end());
+    size_t n=values.size();
+    require(n!=0,"No samples");
+    return {(values[(n-1)/2]+values[n/2])/2,values[(95*n+99)/100-1]};
+}
+void selfTest() {
+    require(stats({5,1,2,4})==std::pair{3.,5.},"Percentiles");
+    require(elapsed(0xfffffffe,3,32,2,1)==1e-5 && elapsed(3,3,64,1,1)==0,"Timestamp wrap");
+    require(elapsed(1,2,0,1,1)==0 && elapsed(1,2,16,1,1)==0,"Unavailable timestamp");
+    auto a=scene(320,192,0),m=scene(320,192,4),b=scene(320,192,8);
+    require(a==scene(320,192,0) && mae(m,a)>1 && mae(m,b)>1,"Scene");
+    for (unsigned i=0;i<ring;i++) require(std::abs(phases[i]-phases[(i+1)%ring])==1,"Loop");
+    report("Self-test passed (CPU only, no Vulkan dispatch)");
+}
+
+struct Adapter {
+    VkPhysicalDevice id{};
+    VkPhysicalDeviceProperties prop{};
+    unsigned family=0,bits=0;
+    std::string reason;
+    bool hardware() const {
+        return prop.deviceType==VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ||
+               prop.deviceType==VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+    }
+};
+struct Texture { zerofg::Image desc{}; VkDeviceMemory memory{}; };
+
+struct Bench {
+    Bench()=default;
+    Bench(const Bench&)=delete;
+    Bench& operator=(const Bench&)=delete;
+#ifdef _WIN32
+    HMODULE lib{};
+#else
+    void* lib{};
+#endif
+    vk::DispatchLoaderDynamic api;
+    PFN_vkGetInstanceProcAddr get{};
+    VkInstance instance{};
+    Adapter gpu;
+    VkDevice device{};
+    VkQueue queue{};
+    VkCommandPool pool{};
+    VkCommandBuffer cmd{};
+    VkFence fence{};
+    VkQueryPool queries{};
+    VkBuffer staging{};
+    VkDeviceMemory host{};
+    void* mapped{};
+    std::array<Texture,ring+1> frames{}; // last is a separate static duplicate
+    Texture out;
+    std::unique_ptr<zerofg::Interpolator> engine;
+    unsigned w=0,h=0;
+    VkDeviceSize bytes=0;
+
+    ~Bench() {
+        if (device) {
+            if (pool) api.vkDestroyCommandPool(device,pool,nullptr);
+            engine.reset();
+            auto release=[&](Texture& t){
+                if (t.desc.view) api.vkDestroyImageView(device,t.desc.view,nullptr);
+                if (t.desc.image) api.vkDestroyImage(device,t.desc.image,nullptr);
+                if (t.memory) api.vkFreeMemory(device,t.memory,nullptr);
+            };
+            for (auto& t:frames) release(t);
+            release(out);
+            if (mapped) api.vkUnmapMemory(device,host);
+            if (staging) api.vkDestroyBuffer(device,staging,nullptr);
+            if (host) api.vkFreeMemory(device,host,nullptr);
+            if (queries) api.vkDestroyQueryPool(device,queries,nullptr);
+            if (fence) api.vkDestroyFence(device,fence,nullptr);
+            api.vkDestroyDevice(device,nullptr);
+        }
+        if (instance) api.vkDestroyInstance(instance,nullptr);
+#ifdef _WIN32
+        if (lib) FreeLibrary(lib);
+#else
+        if (lib) dlclose(lib);
+#endif
+    }
+
+    void open() {
+#ifdef _WIN32
+        lib=LoadLibraryExW(L"vulkan-1.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (lib) get=reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(lib,"vkGetInstanceProcAddr"));
+#else
+        lib=dlopen("libvulkan.so.1",RTLD_NOW|RTLD_LOCAL);
+        if (lib) get=reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(lib,"vkGetInstanceProcAddr"));
+#endif
+        require(get!=nullptr,"Vulkan loader missing. Install the GPU driver");
+        api.init(get);
+        uint32_t version=0;
+        require(api.vkEnumerateInstanceVersion && api.vkEnumerateInstanceVersion(&version)==VK_SUCCESS &&
+                version>=VK_API_VERSION_1_3,"Vulkan 1.3 loader required");
+        VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+        app.pApplicationName="LarpFG ZeroFG"; app.apiVersion=VK_API_VERSION_1_3;
+        VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+        ci.pApplicationInfo=&app;
+        check(api.vkCreateInstance(&ci,nullptr,&instance),"CreateInstance");
+        api.init(instance,get);
+    }
+
+    std::string qualify(Adapter& a) {
+        if (a.prop.apiVersion<VK_API_VERSION_1_3) return "requires Vulkan 1.3";
+        VkPhysicalDeviceVulkan13Features f{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+        VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,&f};
+        api.vkGetPhysicalDeviceFeatures2(a.id,&features);
+        if (!f.synchronization2 || !f.maintenance4 || !features.features.shaderStorageImageExtendedFormats)
+            return "requires synchronization2, maintenance4 and extended storage formats";
+        constexpr auto work=VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT|VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT|
+                            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+        for (auto fmt:{format,VK_FORMAT_R16_SFLOAT,VK_FORMAT_R16G16B16A16_SFLOAT}) {
+            VkFormatProperties p{};
+            api.vkGetPhysicalDeviceFormatProperties(a.id,fmt,&p);
+            VkFormatFeatureFlags need=work;
+            if (fmt==format) need|=VK_FORMAT_FEATURE_BLIT_SRC_BIT|VK_FORMAT_FEATURE_TRANSFER_DST_BIT|
+                                    VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
+            if ((p.optimalTilingFeatures&need)!=need) return "missing storage/filter/transfer format "+std::to_string(fmt);
+        }
+        uint32_t n=0;
+        api.vkGetPhysicalDeviceQueueFamilyProperties(a.id,&n,nullptr);
+        std::vector<VkQueueFamilyProperties> families(n);
+        api.vkGetPhysicalDeviceQueueFamilyProperties(a.id,&n,families.data());
+        bool found=false;
+        for (unsigned i=0;i<n;++i) if (families[i].queueFlags&VK_QUEUE_COMPUTE_BIT) {
+            a.family=i; a.bits=families[i].timestampValidBits; found=true;
+            if (a.bits) break;
+        }
+        return found?"":"no compute queue";
+    }
+    bool select(const Options& o) {
+        uint32_t n=0;
+        check(api.vkEnumeratePhysicalDevices(instance,&n,nullptr),"Enumerate count");
+        require(n>0,"No Vulkan devices");
+        std::vector<VkPhysicalDevice> ids(n);
+        check(api.vkEnumeratePhysicalDevices(instance,&n,ids.data()),"Enumerate devices");
+        std::vector<Adapter> adapters(n);
+        std::optional<unsigned> best;
+        for (unsigned i=0;i<n;++i) {
+            auto& a=adapters[i]; a.id=ids[i];
+            api.vkGetPhysicalDeviceProperties(a.id,&a.prop);
+            auto& p=a.prop;
+            VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+            if (p.apiVersion>=VK_API_VERSION_1_2) {
+                VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,&driver};
+                api.vkGetPhysicalDeviceProperties2(a.id,&props);
+            }
+            a.reason=qualify(a);
+            report("adapter=",i," name=",p.deviceName," type=",vk::to_string(vk::PhysicalDeviceType(p.deviceType)),
+                   " api=",VK_API_VERSION_MAJOR(p.apiVersion),".",VK_API_VERSION_MINOR(p.apiVersion),".",VK_API_VERSION_PATCH(p.apiVersion),
+                   " driver=",driver.driverName," ",driver.driverInfo," raw=",p.driverVersion,
+                   " capabilities=",a.reason.empty()?"OK":a.reason," timestamp_bits=",a.bits);
+            if (a.hardware() && a.reason.empty() && (!best ||
+                (p.deviceType==VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU &&
+                 adapters[*best].prop.deviceType!=VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU))) best=i;
+        }
+        if (o.list) return false;
+        if (o.adapter) best=o.adapter;
+        require(best && *best<n,"No eligible adapter or invalid index. Check --list-adapters");
+        gpu=adapters[*best];
+        require(gpu.reason.empty(),gpu.reason);
+        require(o.software ? gpu.prop.deviceType==VK_PHYSICAL_DEVICE_TYPE_CPU : gpu.hardware(),
+                "Device type rejected. Software requires explicit CPU smoke mode");
+        report("selected=",*best," ",gpu.prop.deviceName,o.software?" SOFTWARE SMOKE ONLY":" hardware",
+               " queue=",gpu.family," timestamp_period_ns=",gpu.prop.limits.timestampPeriod);
+        return true;
+    }
+
+    void allocate(VkMemoryRequirements req,VkMemoryPropertyFlags flags,VkDeviceMemory& memory) {
+        VkPhysicalDeviceMemoryProperties props{};
+        api.vkGetPhysicalDeviceMemoryProperties(gpu.id,&props);
+        for (unsigned i=0;i<props.memoryTypeCount;++i) {
+            if ((req.memoryTypeBits&(1u<<i)) && (props.memoryTypes[i].propertyFlags&flags)==flags) {
+                VkMemoryAllocateInfo info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+                info.allocationSize=req.size; info.memoryTypeIndex=i;
+                check(api.vkAllocateMemory(device,&info,nullptr,&memory),"AllocateMemory");
+                return;
+            }
+        }
+        throw std::runtime_error("No compatible memory type");
+    }
+    void texture(Texture& t,bool output) {
+        auto& d=t.desc;
+        d.width=w; d.height=h; d.format=format; d.creation_facts_known=true;
+        d.usage=output ? VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT :
+                         VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        ci.imageType=VK_IMAGE_TYPE_2D; ci.format=format; ci.extent={w,h,1};
+        ci.mipLevels=ci.arrayLayers=1; ci.samples=VK_SAMPLE_COUNT_1_BIT;
+        ci.tiling=VK_IMAGE_TILING_OPTIMAL; ci.usage=d.usage;
+        check(api.vkCreateImage(device,&ci,nullptr,&d.image),"CreateImage");
+        VkMemoryRequirements req{};
+        api.vkGetImageMemoryRequirements(device,d.image,&req);
+        allocate(req,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,t.memory);
+        check(api.vkBindImageMemory(device,d.image,t.memory,0),"BindImageMemory");
+        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vi.image=d.image; vi.format=format; vi.viewType=VK_IMAGE_VIEW_TYPE_2D; vi.subresourceRange=color;
+        check(api.vkCreateImageView(device,&vi,nullptr,&d.view),"CreateImageView");
+    }
+
+    void prepare(const Options& o) {
+        w=o.w; h=o.h; bytes=VkDeviceSize(w)*h*4;
+        float priority=0.5f;
+        VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+        qi.queueFamilyIndex=gpu.family; qi.queueCount=1; qi.pQueuePriorities=&priority;
+        VkPhysicalDeviceVulkan13Features f{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+        f.synchronization2=f.maintenance4=VK_TRUE;
+        VkPhysicalDeviceFeatures enabled{};
+        enabled.shaderStorageImageExtendedFormats=VK_TRUE;
+        VkDeviceCreateInfo ci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,&f};
+        ci.queueCreateInfoCount=1; ci.pQueueCreateInfos=&qi; ci.pEnabledFeatures=&enabled;
+        check(api.vkCreateDevice(gpu.id,&ci,nullptr,&device),"CreateDevice");
+        api.init(instance,get,device);
+        api.vkGetDeviceQueue(device,gpu.family,0,&queue);
+        VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        pi.queueFamilyIndex=gpu.family;
+        check(api.vkCreateCommandPool(device,&pi,nullptr,&pool),"CreateCommandPool");
+        VkCommandBufferAllocateInfo command{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        command.commandPool=pool; command.commandBufferCount=1; command.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        check(api.vkAllocateCommandBuffers(device,&command,&cmd),"AllocateCommandBuffers");
+        VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        check(api.vkCreateFence(device,&fi,nullptr,&fence),"CreateFence");
+        if (gpu.bits && gpu.prop.limits.timestampPeriod>0) {
+            VkQueryPoolCreateInfo query{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+            query.queryType=VK_QUERY_TYPE_TIMESTAMP; query.queryCount=2;
+            check(api.vkCreateQueryPool(device,&query,nullptr,&queries),"CreateQueryPool");
+        }
+        VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bi.size=bytes; bi.usage=VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        check(api.vkCreateBuffer(device,&bi,nullptr,&staging),"CreateBuffer");
+        VkMemoryRequirements req{};
+        api.vkGetBufferMemoryRequirements(device,staging,&req);
+        allocate(req,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,host);
+        check(api.vkBindBufferMemory(device,staging,host,0),"BindBufferMemory");
+        check(api.vkMapMemory(device,host,0,bytes,0,&mapped),"Map staging");
+        for (auto& t:frames) texture(t,false);
+        texture(out,true);
+        zerofg::CreateInfo z;
+        z.vulkan={instance,gpu.id,device,get};
+        z.mode=zerofg::Mode::kReallyZero;
+        z.backend=zerofg::Backend::kCompat;
+        z.frame_context_count=1;
+        z.capabilities.effective_api_version=VK_API_VERSION_1_3;
+        z.capabilities.synchronization2_enabled=true;
+        z.capabilities.shader_storage_image_extended_formats_enabled=true;
+        z.capabilities.maintenance4_enabled=z.capabilities.maintenance4_supported=true;
+        zerofg::Status status{};
+        engine=zerofg::Interpolator::Create(z,&status);
+        check(status,"Create");
+        require(bool(engine),"Missing Interpolator");
+        check(engine->Resize(w,h,format,format),"Resize");
+    }
+
+    void begin() {
+        check(api.vkResetCommandPool(device,pool,0),"ResetCommandPool");
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        bi.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        check(api.vkBeginCommandBuffer(cmd,&bi),"BeginCommandBuffer");
+    }
+    double submit() {
+        check(api.vkEndCommandBuffer(cmd),"EndCommandBuffer");
+        check(api.vkResetFences(device,1,&fence),"ResetFences");
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.commandBufferCount=1; si.pCommandBuffers=&cmd;
+        auto start=Clock::now();
+        check(api.vkQueueSubmit(queue,1,&si,fence),"QueueSubmit");
+        auto rc=api.vkWaitForFences(device,1,&fence,VK_TRUE,90'000'000'000ull);
+        if (rc!=VK_SUCCESS) {
+            // Never destroy potentially in-flight objects or wait unboundedly
+            // in device teardown. End this standalone diagnostic process.
+            report("ERROR fence wait VkResult=",int(rc)," (90 s limit). Aborting");
+            std::_Exit(3);
+        }
+        return std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+    }
+    void transition(zerofg::Image& d,VkImageLayout target) {
+        VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        b.oldLayout=d.layout; b.newLayout=target; b.image=d.image; b.subresourceRange=color;
+        b.srcQueueFamilyIndex=b.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
+        if (d.layout!=VK_IMAGE_LAYOUT_UNDEFINED) b.srcAccessMask=VK_ACCESS_MEMORY_WRITE_BIT;
+        b.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
+        api.vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                 0,0,nullptr,0,nullptr,1,&b);
+        d.layout=target;
+    }
+    VkBufferImageCopy region() const {
+        VkBufferImageCopy r{};
+        r.imageExtent={w,h,1}; r.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};
+        return r;
+    }
+    void upload() {
+        auto r=region();
+        for (unsigned i=0;i<frames.size();++i) {
+            auto pixels=scene(w,h,8*phases[i%ring]);
+            std::memcpy(mapped,pixels.data(),bytes);
+            begin();
+            if (!i) transition(out.desc,VK_IMAGE_LAYOUT_GENERAL);
+            auto& d=frames[i].desc;
+            transition(d,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            api.vkCmdCopyBufferToImage(cmd,staging,d.image,d.layout,1,&r);
+            transition(d,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            submit();
+        }
+    }
+    Pixels readback() {
+        auto r=region();
+        begin();
+        transition(out.desc,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        api.vkCmdCopyImageToBuffer(cmd,out.desc.image,out.desc.layout,staging,1,&r);
+        transition(out.desc,VK_IMAGE_LAYOUT_GENERAL);
+        VkMemoryBarrier hostRead{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        hostRead.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT; hostRead.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
+        api.vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,
+                                 0,1,&hostRead,0,nullptr,0,nullptr);
+        submit();
+        Pixels result(size_t(w)*h);
+        std::memcpy(result.data(),mapped,bytes);
+        return result;
+    }
+
+    struct Sample { double gpu_ms,host_ms; };
+    Sample pair(unsigned a,unsigned b,uint64_t sequence,bool measure=false) {
+        auto prev=frames[a].desc, next=frames[b].desc;
+        prev.sequence=sequence; next.sequence=sequence+1;
+        begin();
+        // Serialize scratch reuse across records on the same queue, before timing.
+        VkMemoryBarrier reuse{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        reuse.srcAccessMask=VK_ACCESS_MEMORY_WRITE_BIT;
+        reuse.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
+        api.vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                 0,1,&reuse,0,nullptr,0,nullptr);
+        const bool stamps=queries && measure;
+        if (stamps) {
+            api.vkCmdResetQueryPool(cmd,queries,0,2);
+            api.vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,queries,0);
+        }
+        check(engine->Interpolate(cmd,0,prev,next,0.5f,out.desc),"Interpolate");
+        if (stamps) api.vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,queries,1);
+        double hostMs=submit();
+        uint64_t ticks[2]{};
+        if (stamps) {
+            auto rc=api.vkGetQueryPoolResults(device,queries,0,2,sizeof(ticks),ticks,sizeof(uint64_t),VK_QUERY_RESULT_64_BIT);
+            if (rc==VK_SUCCESS)
+                return {elapsed(ticks[0],ticks[1],gpu.bits,gpu.prop.limits.timestampPeriod,hostMs),hostMs};
+            if (rc!=VK_NOT_READY) check(rc,"GetQueryPoolResults");
+        }
+        return {0,hostMs};
+    }
+    void validate(const char* label,unsigned a,unsigned b,uint64_t seq) {
+        pair(a,b,seq);
+        auto pixels=readback();
+        int x=8*phases[a%ring], y=8*phases[b%ring];
+        auto truth=scene(w,h,(x+y)/2), left=scene(w,h,x), right=scene(w,h,y);
+        double error=mae(pixels,truth), da=mae(pixels,left), db=mae(pixels,right);
+        double endpoint=std::min(mae(truth,left),mae(truth,right));
+        report("validation=",label," rgb10_mae_to_truth=",error," best_endpoint_mae=",endpoint,
+               " distance_A=",da," distance_B=",db);
+        if (x==y) require(error<=1,"Static output mismatch");
+        else require(error<endpoint && da>0.1 && db>0.1,"Motion output invalid or copied endpoint");
+    }
+    void run(bool smoke) {
+        unsigned warm=smoke?2:8, count=smoke?4:64;
+        report("mode=ReallyZero backend=Compat phase=0.5 workload=post-v1 dimensions=",w,"x",h,
+               " warmup=",warm," measured=",count," in_flight=1");
+        upload();
+        validate("static",0,ring,1);
+        validate("translation",0,1,10);
+        validate("occlusion",1,2,11);
+        report("Offline checks passed. Starting warm sequence");
+        std::vector<double> gpuTimes,hostTimes;
+        for (unsigned i=0;i<warm+count;++i) {
+            auto s=pair(i%ring,(i+1)%ring,100+i,i>=warm);
+            if (i<warm) continue;
+            if (s.gpu_ms>0 && std::isfinite(s.gpu_ms)) gpuTimes.push_back(s.gpu_ms);
+            hostTimes.push_back(s.host_ms);
+        }
+        auto summarize=[&](const char* name,const std::vector<double>& times) {
+            if (times.size()*4<count*3) {
+                report(name," valid=",times.size(),"/",count," unavailable");
+                return;
+            }
+            auto [med,p95]=stats(times);
+            report(name," valid=",times.size(),"/",count," median_ms=",med," p95_ms=",p95);
+        };
+        summarize("vulkan_timestamp",gpuTimes);
+        summarize("host_submit_and_fence_wait",hostTimes);
+        report("Interpolation completed. Isolated diagnostic only. No game FPS or presentation measurement.");
+    }
+};
+} // namespace
+
+int main(int argc,char** argv) {
+    try {
+        if (argc==2 && argv[1]=="--help"sv) {
+            report("LarpFG ZeroFG 0.1.0 Experimental\n--list-adapters | --self-test | [--adapter N] [--720p | --1080p | --smoke]\nCPU validation only: --software --smoke --adapter N");
+            return 0;
+        }
+        if (argc==2 && argv[1]=="--self-test"sv) { selfTest(); return 0; }
+        auto o=parse(argc,argv);
+        auto path=std::filesystem::path("larpfg-zerofg-benchmark.log");
+#ifdef _WIN32
+        std::wstring exe(32768,L'\0');
+        auto length=GetModuleFileNameW(nullptr,exe.data(),DWORD(exe.size()));
+        require(length && length<exe.size(),"Cannot locate executable");
+        exe.resize(length);
+        path=std::filesystem::path(exe).parent_path()/path;
+#endif
+        file.open(path,std::ios::app);
+        require(file.good(),"Cannot open larpfg-zerofg-benchmark.log. Use a writable directory");
+        report("\nLarpFG ZeroFG 0.1.0 Experimental | upstream 1.3.0 + cleanup barrier | unix_s=",
+               std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()));
+        Bench bench;
+        bench.open();
+        if (bench.select(o)) { bench.prepare(o); bench.run(o.smoke); }
+        require(file.good(),"Failed writing benchmark log");
+        return 0;
+    } catch (const std::exception& e) {
+        report("ERROR ",e.what());
+        return 1;
+    }
+}

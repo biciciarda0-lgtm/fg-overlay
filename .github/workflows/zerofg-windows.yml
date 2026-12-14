@@ -1,0 +1,109 @@
+name: LarpFG ZeroFG 0.1.0 Experimental
+on:
+  push:
+    branches: [larpfg-zerofg]
+    paths: ['zerofg/**', '.github/workflows/zerofg-windows.yml']
+permissions:
+  contents: read
+jobs:
+  software:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify branch and additions since HLSL v0.2.6
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/larpfg-zerofg
+          base=97bcbaae9e418bd805f25cb4ee6e94dd9dba2908
+          git merge-base --is-ancestor "$base" HEAD
+          git diff --no-renames --name-status "$base" HEAD > "$RUNNER_TEMP/scope"
+          cat "$RUNNER_TEMP/scope"
+          awk -F '\t' '$1 != "A" || ($2 !~ /^zerofg\// && $2 != ".github/workflows/zerofg-windows.yml") {exit 1}' "$RUNNER_TEMP/scope"
+      - name: Linux software Vulkan with synchronization validation
+        shell: bash
+        run: |
+          cmake -S zerofg -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel 2
+          ctest --test-dir build --output-on-failure
+          bash zerofg/ci-lavapipe.sh build/larpfg-zerofg
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Windows x64 static runtime build
+        shell: pwsh
+        run: |
+          cmake -S zerofg -B build -A x64
+          if ($LASTEXITCODE) { throw 'Configure failed' }
+          cmake --build build --config Release --parallel 2
+          if ($LASTEXITCODE) { throw 'Build failed' }
+          ctest --test-dir build -C Release --output-on-failure
+          if ($LASTEXITCODE) { throw 'Tests failed' }
+          cmake --install build --config Release --prefix package
+          if ($LASTEXITCODE) { throw 'Install failed' }
+      - name: Check portable ZIP and extracted CLI without assuming a GPU
+        shell: pwsh
+        run: |
+          $zip = 'LarpFG-ZeroFG-v0.1.0-experimental.zip'
+          Compress-Archive -Path package/* -DestinationPath $zip
+          Expand-Archive $zip -DestinationPath verified
+          $expected = 'larpfg-zerofg.exe','README.md','run-benchmark.bat','LICENSE','NOTICE','licenses/ZeroFG-Apache-2.0.txt','licenses/ZeroFG-ATTRIBUTION.md','licenses/Vulkan-Headers-LICENSE.md'
+          $root = (Resolve-Path verified).Path
+          $actual = Get-ChildItem verified -Recurse -File | ForEach-Object { [IO.Path]::GetRelativePath($root,$_.FullName).Replace('\','/') }
+          if (Compare-Object $expected $actual) { throw 'Incorrect ZIP manifest' }
+          foreach ($p in $expected) {
+            if (!(Get-Item "verified/$p").Length -or (Get-FileHash "verified/$p").Hash -ne (Get-FileHash "package/$p").Hash) { throw "Bad file $p" }
+          }
+          $exe = './verified/larpfg-zerofg.exe'
+          & $exe --self-test
+          if ($LASTEXITCODE) { throw 'Extracted self-test failed' }
+          $PSNativeCommandUseErrorActionPreference = $false
+          & $exe --adapter -1
+          if ($LASTEXITCODE -ne 1) { throw 'Negative index accepted' }
+          & $exe --software --adapter 0
+          if ($LASTEXITCODE -ne 1) { throw 'Software without smoke accepted' }
+          & $exe --720p --1080p
+          if ($LASTEXITCODE -ne 1) { throw 'Conflicting dimensions accepted' }
+          & $exe --list-adapters
+          if ($LASTEXITCODE -notin 0,1) { throw 'Device enumeration crashed' }
+          Write-Host "Enumeration exit $LASTEXITCODE. No physical GPU test on Windows."
+          exit 0
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: zerofg-tested-zip
+          path: LarpFG-ZeroFG-v0.1.0-experimental.zip
+          if-no-files-found: error
+  publish:
+    needs: [windows, software]
+    if: github.ref == 'refs/heads/larpfg-zerofg'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: zerofg-tested-zip
+      - name: Publish once at the tested branch head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag=larpfg-zerofg-v0.1.0-experimental
+          zip=LarpFG-ZeroFG-v0.1.0-experimental.zip
+          unzip -t "$zip"
+          sha256sum "$zip"
+          test "$(gh api "repos/$GH_REPO/branches/larpfg-zerofg" --jq .commit.sha)" = "$GITHUB_SHA"
+          tags=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$tag" --jq '.[].ref')
+          test -z "$tags"
+          gh release create "$tag" "$zip" --target "$GITHUB_SHA" --prerelease --latest=false \
+            --title 'LarpFG ZeroFG v0.1.0 Experimental' \
+            --notes 'Standalone Windows x64 Vulkan 1.3 diagnostic. Extract all files and run run-benchmark.bat. ReallyZero 1.3.0 with one documented synchronization fix. MIT wrapper and Apache-2.0 components. Windows build, CLI, ZIP and Linux Lavapipe checks passed. Physical GPU performance is untested. No game capture or live frame generation.'
