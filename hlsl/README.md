@@ -1,4 +1,4 @@
-# LarpFG HLSL 0.1.8.1 alpha
+# LarpFG HLSL 0.1.9 alpha
 
 Independent experimental Windows X2 frame interpolation. Reborn/RIFE and main are unchanged. No AI model downloads, Vulkan, ncnn, CUDA or TensorRT dependencies. Windows 10/11, WGC and DX11 feature level 11 hardware required. Extract the whole ZIP and run larpfg-hlsl.exe next to the DLL.
 
@@ -12,6 +12,14 @@ Use a borderless game cap of 60 FPS (or 72 FPS on a 144-Hz display if the game c
 4. X2 FG: full interpolation. Ctrl+Shift+F11 stops this mode.
 
 Send larpfg-hlsl.log plus game FPS/visible smoothness in those modes. Present counters only count successful DXGI calls, not confirmed scanout refresh or game-render FPS. Timing is sampled; -1 denotes unavailable. No guarantee of increased FPS until physical GPU testing.
+
+## 0.1.9 parallel camera search and discrete boundary recovery
+
+The full-resolution camera predictor distributes the previous four 64-lane search partitions across four independent GPU workgroups instead of a single 256-lane workgroup. A tiny 4×1 RGBA32F candidate texture and an extra GPU-only resolve dispatch preserve the original 36-point sampling, search ranges, candidate order, scores and tie rules. This is intended to increase GPU scheduling parallelism rather than reduce total comparisons; the added dispatch can offset any gain on some GPUs.
+
+Quality and Balanced now try discrete neighboring motion hypotheses only where the ordinary full-resolution warp has substantial color disagreement and the local flow field is discontinuous. A candidate must have reliable flow, valid sample bounds and a strong symmetric RGB match at the output pixel and two context taps. When no candidate passes, the original occlusion fallback is used. Performance retains the previous warp. Scene cuts and static HUD edge protection remain ahead of the new path. No extra full-frame surfaces, CPU pixel access, models or runtime dependencies.
+
+The independent implementation is informed by parallel candidate evaluation in GhostFrame (WGSL) and local motion hypotheses in ps5-framegen (HLSL); no third-party source copied. This is not semantic HUD recognition or a complete disocclusion solution. The WARP harness compares all three tiers with a frozen 0.1.8.1 reference (predictor/flow parity and Performance output), exercises two controlled motion seams and keeps the existing known-midpoint, cut, HUD and object gates. Real GPU throughput, input latency, and improvement in actual gameplay still need measurement.
 
 ## 0.1.8.1 performance profile quality correction
 

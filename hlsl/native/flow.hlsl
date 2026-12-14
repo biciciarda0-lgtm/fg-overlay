@@ -98,9 +98,10 @@ float cost(Patch source,int2 p,int2 delta,bool fine,bool forward) {
 // prevents 1/4 descriptor-grid aliasing for non-multiple-of-four motion.
 // 36 cached source samples; 1089 coarse candidates, then at most 196
 // pixel-precision candidates in four independently selected neighborhoods.
-// One 256-lane group, no new texture allocations or dispatches.
-groupshared float GlobalScore[256];
-groupshared uint GlobalIndex[256];
+// Four independent 64-lane workgroups run the same search partitions.
+// A tiny GPU-only resolve pass reduces the four candidates with identical tie rules.
+groupshared float GlobalScore[64];
+groupshared uint GlobalIndex[64];
 groupshared float3 GlobalColors[36];
 groupshared int2 GlobalPoints[36];
 float rgb_error(float3 a,float3 b) {
@@ -130,45 +131,39 @@ bool prefer_global(float a,uint ai,float b,uint bi) {
     int la=abs(da.x)+abs(da.y),lb=abs(db.x)+abs(db.y);
     return la!=lb?la<lb:ai<bi;
 }
-[numthreads(16,16,1)]
-void GlobalPredict(uint lane:SV_GroupIndex) {
+[numthreads(64,1,1)]
+void GlobalPredict(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     if(lane<36) {
         int x=int(lane%6),y=int(lane/6);
         int2 p=int2((2*x+1)*int(dims.x)/12,(2*y+1)*int(dims.y)/12);
-        // Stagger the subcell sampling phase to avoid one repeated texel phase.
         p=clamp(p+int2((x+2*y)%4-1,(2*x+y)%4-1),int2(0,0),int2(dims.xy)-1);
         GlobalPoints[lane]=p;GlobalColors[lane]=A.Load(int3(p,0)).rgb;
     }
     GroupMemoryBarrierWithGroupSync();
     float best=1e6;uint index=pixel_index(int2(0,0));
-    [loop] for(uint k=lane;k<1089u;k+=256u) {
-        int2 d=coarse_delta(k);float s=global_cost_px(d);uint id=pixel_index(d);
-        if(prefer_global(s,id,best,index)){best=s;index=id;}
+    // Keep the 0.1.8.1 partition and candidate order exactly. Each group
+    // handles one former 64-lane partition; total destination loads unchanged.
+    [loop] for(uint k=group.x*64u+lane;k<1089u;k+=256u) {
+        int2 d=coarse_delta(k);float score=global_cost_px(d);uint id=pixel_index(d);
+        if(prefer_global(score,id,best,index)){best=score;index=id;}
     }
     GlobalScore[lane]=best;GlobalIndex[lane]=index;
     GroupMemoryBarrierWithGroupSync();
-    // Four separate 64-lane reductions retain alternatives, not just the
-    // single possibly aliased coarse winner.
     [unroll] for(uint stride=32;stride>0;stride>>=1) {
-        if(lane%64<stride) {
+        if(lane<stride) {
             if(prefer_global(GlobalScore[lane+stride],GlobalIndex[lane+stride],GlobalScore[lane],GlobalIndex[lane])){
                 GlobalScore[lane]=GlobalScore[lane+stride];GlobalIndex[lane]=GlobalIndex[lane+stride];
             }
         }
         GroupMemoryBarrierWithGroupSync();
     }
-    int2 candidate=int2(0,0);bool inside=false;
-    if(lane<196) {
-        uint k=lane%49;
-        candidate=pixel_delta(GlobalIndex[(lane/49)*64])+int2(int(k%7)-3,int(k/7)-3);
-        inside=all(abs(candidate)<=64);
-    }
-    // All lanes must finish reading the four seeds before overwriting them.
+    int2 candidate=pixel_delta(GlobalIndex[0])+int2(int(lane%7)-3,int(lane/7)-3);
+    bool inside=lane<49&&all(abs(candidate)<=64);
     GroupMemoryBarrierWithGroupSync();
     GlobalScore[lane]=inside?global_cost_px(candidate):1e6;
     GlobalIndex[lane]=inside?pixel_index(candidate):pixel_index(int2(0,0));
     GroupMemoryBarrierWithGroupSync();
-    [unroll] for(uint stride=128;stride>0;stride>>=1) {
+    [unroll] for(uint stride=32;stride>0;stride>>=1) {
         if(lane<stride) {
             if(prefer_global(GlobalScore[lane+stride],GlobalIndex[lane+stride],GlobalScore[lane],GlobalIndex[lane])){
                 GlobalScore[lane]=GlobalScore[lane+stride];GlobalIndex[lane]=GlobalIndex[lane+stride];
@@ -177,12 +172,21 @@ void GlobalPredict(uint lane:SV_GroupIndex) {
         GroupMemoryBarrierWithGroupSync();
     }
     if(lane==0) {
-        int2 d=pixel_delta(GlobalIndex[0]);
-        float score=GlobalScore[0],zero=global_cost_px(int2(0,0));
-        float trust=(1.0-smoothstep(0.06,0.20,score))*smoothstep(0.025,0.13,zero-score);
-        // Preserve the existing quarter-grid units, now with fractional cells.
-        GlobalOut[uint2(0,0)]=float4(float2(d)/4.0,trust,score);
+        float zero=group.x==0?global_cost_px(int2(0,0)):0;
+        GlobalOut[uint2(group.x,0)]=float4(float2(pixel_delta(GlobalIndex[0]))/4.0,zero,GlobalScore[0]);
     }
+}
+[numthreads(1,1,1)]
+void GlobalResolve(uint3 id:SV_DispatchThreadID) {
+    float4 best=GlobalHint.Load(int3(0,0,0));
+    float zero=best.z;
+    [unroll] for(uint k=1;k<4;++k) {
+        float4 candidate=GlobalHint.Load(int3(k,0,0));
+        if(prefer_global(candidate.w,pixel_index(int2(round(candidate.xy*4.0))),
+                         best.w,pixel_index(int2(round(best.xy*4.0))))) best=candidate;
+    }
+    float trust=(1.0-smoothstep(0.06,0.20,best.w))*smoothstep(0.025,0.13,zero-best.w);
+    GlobalOut[uint2(0,0)]=float4(best.xy,trust,best.w);
 }
 // Five full-resolution samples check that a trusted camera shift also
 // explains this local tile. An exact independent/static region wins over it.
@@ -455,6 +459,56 @@ float3 color_at(float2 p,bool first) {
     float2 uv=(p+0.5)/float2(dims.xy);
     return first?A.SampleLevel(LinearClamp,uv,0).rgb:B.SampleLevel(LinearClamp,uv,0).rgb;
 }
+// Resolve ambiguous foreground/background boundaries using discrete motion
+// hypotheses, rather than the bilinear average of two unrelated vectors.
+// Only a strong symmetric color match with two independent context taps
+// may replace the legacy warp. No additional full-frame textures or passes.
+bool inside_image(float2 p) {
+    return all(p>=0.0)&&all(p<=float2(dims.xy)-1.0);
+}
+void try_boundary_motion(float2 p,float2 d,float trust,inout float best,inout float3 result) {
+    if(trust<0.55||dot(d,d)<4.0) return;
+    float2 pa=p-d*0.5,pb=p+d*0.5;
+    // Skip edge-clamped hypotheses; matching clamped borders is not evidence.
+    if(!inside_image(pa-1.0)||!inside_image(pa+1.0)||
+       !inside_image(pb-1.0)||!inside_image(pb+1.0)) return;
+    float3 a=color_at(pa,true),b=color_at(pb,false);
+    float center=rgb_error(a,b);
+    if(center>0.018||center>=best) return;
+    float context=(rgb_error(color_at(pa+float2(1,-1),true),color_at(pb+float2(1,-1),false))+
+                   rgb_error(color_at(pa+float2(-1,1),true),color_at(pb+float2(-1,1),false)))*0.5;
+    if(context>0.035) return;
+    float score=center+0.5*context+0.004*(1.0-trust);
+    if(score<best){best=score;result=(a+b)*0.5;}
+}
+bool boundary_resolve(float2 p,float4 m,float3 a,float3 b,float baselineError,out float3 result) {
+    result=b;
+    // Preserve static pixels and avoid extra work when the ordinary warp
+    // already agrees. Only Quality/Balanced enable this optional quality path.
+    if(level.w>=2u||baselineError<0.075||rgb_error(a,b)<0.012) return false;
+    float2 cell=(p+0.5)/16.0-0.5;
+    int2 base=int2(floor(cell));
+    int2 hi=int2(dims.zw)-1;
+    float4 h0=Motion.Load(int3(clamp(base,int2(0,0),hi),0));
+    float4 h1=Motion.Load(int3(clamp(base+int2(1,0),int2(0,0),hi),0));
+    float4 h2=Motion.Load(int3(clamp(base+int2(0,1),int2(0,0),hi),0));
+    float4 h3=Motion.Load(int3(clamp(base+int2(1,1),int2(0,0),hi),0));
+    // Coherent camera motion does not need the additional search.
+    float4 spread=max(max(abs(h0-m),abs(h1-m)),max(abs(h2-m),abs(h3-m)));
+    if(max(max(spread.x,spread.y),max(spread.z,spread.w))<2.0) return false;
+    float best=min(0.028,baselineError*0.35);
+    float initial=best;
+    [unroll] for(int k=0;k<4;++k) {
+        int2 q=clamp(base+int2(k%2,k/2),int2(0,0),hi);
+        float4 h=k==0?h0:k==1?h1:k==2?h2:h3;
+        float2 trust=Confidence.Load(int3(q,0)).xy;
+        try_boundary_motion(p,h.xy,trust.x,best,result);
+        // A non-reciprocal backward vector may describe the other surface.
+        if(any(abs(h.xy+h.zw)>0.5)||trust.y>trust.x+0.1)
+            try_boundary_motion(p,-h.zw,trust.y,best,result);
+    }
+    return best<initial;
+}
 [numthreads(8,8,1)]
 void Warp(uint3 id:SV_DispatchThreadID) {
     if(any(id.xy>=dims.xy)) return;
@@ -500,6 +554,14 @@ void Warp(uint3 id:SV_DispatchThreadID) {
     bool consistentB=all(pb>=0)&&all(pb<float2(dims.xy))&&length(b+ahead)<=4.0+0.20*bl;
     float trustB=confidence_at(pb).y;
     bool validB=consistentB&&trustB>=0.35;
+    // The original fallback remains intact when no strongly validated
+    // discrete vector explains both endpoints.
+    float3 recovered;
+    [branch] if(level.w<2u&&rgb_error(a,c)>=0.075) {
+        if(boundary_resolve(p,m,originalA,originalB,rgb_error(a,c),recovered)) {
+            Image[id.xy]=float4(saturate(recovered),1);return;
+        }
+    }
     // If the newly added confidence test rejects an otherwise consistent
     // current-frame sample, do not replace it with a potentially unrelated
     // previous-frame sample. Prefer the unwarped current frame.

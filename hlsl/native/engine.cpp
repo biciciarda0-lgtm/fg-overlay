@@ -128,8 +128,8 @@ struct Engine{
     ComPtr<IDXGISwapChain1> swap;ComPtr<IDCompositionDevice> composition;
     ComPtr<IDCompositionTarget> target_visual;ComPtr<IDCompositionVisual> visual;ComPtr<IDCompositionScaleTransform> scale;
     HANDLE latency=nullptr;
-    Tex mid,coarseA,coarseB,fineA,fineB,raw,filtered,raw_conf,filtered_conf,scene_flag,global_hint;
-    ComPtr<ID3D11ComputeShader> census,global_predict,match,median,scene_gate,warp;
+    Tex mid,coarseA,coarseB,fineA,fineB,raw,filtered,raw_conf,filtered_conf,scene_flag,global_hint,global_candidates;
+    ComPtr<ID3D11ComputeShader> census,global_predict,global_resolve,match,median,scene_gate,warp;
     ComPtr<ID3D11Buffer> constants;ComPtr<ID3D11SamplerState> sampler;
     ComPtr<ID3D11Query> event;
     lf::GpuTimer flow_timer,warp_timer,present_timer;
@@ -181,6 +181,7 @@ struct Engine{
         if(enable_fg){
             if(FAILED(dev->CreateComputeShader(shader_Census,sizeof(shader_Census),nullptr,&census))||
                FAILED(dev->CreateComputeShader(shader_GlobalPredict,sizeof(shader_GlobalPredict),nullptr,&global_predict))||
+               FAILED(dev->CreateComputeShader(shader_GlobalResolve,sizeof(shader_GlobalResolve),nullptr,&global_resolve))||
                FAILED(dev->CreateComputeShader(shader_Match,sizeof(shader_Match),nullptr,&match))||
                FAILED(dev->CreateComputeShader(shader_Median,sizeof(shader_Median),nullptr,&median))||
                FAILED(dev->CreateComputeShader(shader_SceneGate,sizeof(shader_SceneGate),nullptr,&scene_gate))||
@@ -238,7 +239,7 @@ struct Engine{
         fineA.make(dev.Get(),fw,fh,descriptor,true)&&fineB.make(dev.Get(),fw,fh,descriptor,true)&&
         raw.make(dev.Get(),gw,gh,motion,true)&&filtered.make(dev.Get(),gw,gh,motion,true)&&
         raw_conf.make(dev.Get(),gw,gh,motion,true)&&filtered_conf.make(dev.Get(),gw,gh,motion,true)&&
-        scene_flag.make(dev.Get(),1,1,descriptor,true)&&global_hint.make(dev.Get(),1,1,motion,true);
+        scene_flag.make(dev.Get(),1,1,descriptor,true)&&global_hint.make(dev.Get(),1,1,motion,true)&&global_candidates.make(dev.Get(),4,1,motion,true);
     }
     void pass(ID3D11ComputeShader* shader,UINT x,UINT y,const Params& p,ID3D11ShaderResourceView* const* srvs,ID3D11UnorderedAccessView* const* uavs){
         ctx->UpdateSubresource(constants.Get(),0,nullptr,&p,0,0); // metadata only
@@ -276,8 +277,13 @@ struct Engine{
         Params p{w,h,gw,gh,0,0,0,(std::min)(tier,2u)};
         {
             ID3D11ShaderResourceView* srvs[10]={previous->srv.Get(),current->srv.Get(),nullptr,nullptr,fineA.srv.Get(),fineB.srv.Get()};
+            ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,global_candidates.uav.Get()};
+            pass(global_predict.Get(),32,1,p,srvs,uavs); // four 64-lane workgroups
+        }
+        {
+            ID3D11ShaderResourceView* srvs[10]={nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,global_candidates.srv.Get()};
             ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,global_hint.uav.Get()};
-            pass(global_predict.Get(),1,1,p,srvs,uavs); // one 256-lane group, no CPU readback
+            pass(global_resolve.Get(),1,1,p,srvs,uavs); // GPU-only reduction
         }
         {
             ID3D11ShaderResourceView* srvs[10]={previous->srv.Get(),current->srv.Get(),coarseA.srv.Get(),coarseB.srv.Get(),fineA.srv.Get(),fineB.srv.Get(),nullptr,nullptr,nullptr,global_hint.srv.Get()};

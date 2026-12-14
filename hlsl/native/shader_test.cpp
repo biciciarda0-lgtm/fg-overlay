@@ -29,7 +29,7 @@ struct Texture{
     UINT w=0,h=0,bpp=0;
 };
 struct Params{UINT w,h,gw,gh,lw,lh,divisor,cached;};
-using Shaders=std::array<ComPtr<ID3D11ComputeShader>,6>;
+using Shaders=std::array<ComPtr<ID3D11ComputeShader>,7>;
 struct Result{
     std::array<Bytes,4> descriptors;
     Bytes raw,median,output,confidence;
@@ -56,7 +56,7 @@ struct Harness{
     }
     Shaders optimized(){
         return {shader(shader_Census,sizeof(shader_Census)),shader(shader_GlobalPredict,sizeof(shader_GlobalPredict)),shader(shader_Match,sizeof(shader_Match)),
-                shader(shader_Median,sizeof(shader_Median)),shader(shader_SceneGate,sizeof(shader_SceneGate)),shader(shader_Warp,sizeof(shader_Warp))};
+                shader(shader_Median,sizeof(shader_Median)),shader(shader_SceneGate,sizeof(shader_SceneGate)),shader(shader_Warp,sizeof(shader_Warp)),shader(shader_GlobalResolve,sizeof(shader_GlobalResolve))};
     }
     Shaders reference(const wchar_t* path,bool global){
         Shaders shaders;
@@ -101,6 +101,22 @@ struct Harness{
         for(UINT y=0;y<t.h;++y)std::memcpy(out.data()+size_t(y)*t.w*t.bpp,static_cast<const uint8_t*>(m.pData)+size_t(y)*m.RowPitch,size_t(t.w)*t.bpp);
         ctx->Unmap(stage.Get(),0);return out;
     }
+    // Isolate Warp from flow estimation with a controlled, discontinuous
+    // motion grid. This tests the actual compiled HLSL, not a CPU reimplementation.
+    Bytes warp_only(const Shaders& sh,UINT w,UINT h,const Bytes& a,const Bytes& b,
+                    const Bytes& vectors,const Bytes& confidence,UINT tier){
+        const UINT gw=(w+15)/16,gh=(h+15)/16;
+        const auto rgba=DXGI_FORMAT_R8G8B8A8_UNORM,mv=DXGI_FORMAT_R32G32B32A32_FLOAT;
+        Bytes clearFlag(4,0);
+        auto A=make(w,h,rgba,4,false,&a),B=make(w,h,rgba,4,false,&b);
+        auto motion=make(gw,gh,mv,16,false,&vectors),conf=make(gw,gh,mv,16,false,&confidence);
+        auto flag=make(1,1,DXGI_FORMAT_R32_UINT,4,false,&clearFlag),out=make(w,h,rgba,4,true);
+        Params p{w,h,gw,gh,0,0,0,tier};
+        ID3D11ShaderResourceView* srvs[10]={A.srv.Get(),B.srv.Get(),nullptr,nullptr,nullptr,nullptr,motion.srv.Get(),conf.srv.Get(),flag.srv.Get()};
+        ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,nullptr,out.uav.Get()};
+        pass(sh[5].Get(),w,h,p,srvs,uavs);
+        return read(out);
+    }
     Result run(const Shaders& sh,UINT w,UINT h,const Bytes& a,const Bytes& b,UINT tier=0){
         const auto rgba=DXGI_FORMAT_R8G8B8A8_UNORM,desc=DXGI_FORMAT_R32_UINT,mv=DXGI_FORMAT_R32G32B32A32_FLOAT;
         const UINT gw=(w+15)/16,gh=(h+15)/16,cw=(w+7)/8,ch=(h+7)/8,fw=(w+3)/4,fh=(h+3)/4;
@@ -110,6 +126,7 @@ struct Harness{
         auto raw=make(gw,gh,mv,16,true),median=make(gw,gh,mv,16,true),output=make(w,h,rgba,4,true);
         auto raw_conf=make(gw,gh,mv,16,true),filtered_conf=make(gw,gh,mv,16,true),flag=make(1,1,desc,4,true);
         auto global=make(1,1,mv,16,true);
+        auto candidates=make(4,1,mv,16,true);
         const bool quality=true,has_global=sh[1].Get()!=nullptr;
         for(UINT divisor:{8u,4u}){
             UINT lw=(w+divisor-1)/divisor,lh=(h+divisor-1)/divisor;
@@ -124,8 +141,13 @@ struct Harness{
         Params p{w,h,gw,gh,0,0,0,tier};
         if(has_global){
             ID3D11ShaderResourceView* srvs[10]={A.srv.Get(),B.srv.Get(),nullptr,nullptr,fa.srv.Get(),fb.srv.Get()};
-            ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,global.uav.Get()};
-            pass(sh[1].Get(),1,1,p,srvs,uavs);
+            ID3D11UnorderedAccessView* uavs[7]={nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,sh[6]?candidates.uav.Get():global.uav.Get()};
+            pass(sh[1].Get(),sh[6]?32:1,1,p,srvs,uavs);
+            if(sh[6]){
+                ID3D11ShaderResourceView* resolveS[10]={nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,candidates.srv.Get()};
+                ID3D11UnorderedAccessView* resolveU[7]={nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,global.uav.Get()};
+                pass(sh[6].Get(),1,1,p,resolveS,resolveU);
+            }
         }
         {
             ID3D11ShaderResourceView* srvs[10]={A.srv.Get(),B.srv.Get(),ca.srv.Get(),cb.srv.Get(),fa.srv.Get(),fb.srv.Get(),nullptr,nullptr,nullptr,has_global?global.srv.Get():nullptr};
@@ -237,9 +259,32 @@ int wmain(int argc,wchar_t** argv){
     ticket.invalidate();
     if(!ticket.needs_copy(1))return 1; // terminal Present, focus loss, or reset
     std::puts("Present ticket regression passed (pure state, not native DXGI timing).");
-    if(argc!=5){std::fprintf(stderr,"usage: shader_test <v014.hlsl> <v015.hlsl> <v016.hlsl> <v017.hlsl>\n");return 2;}
+    if(argc!=6){std::fprintf(stderr,"usage: shader_test <v014.hlsl> <v015.hlsl> <v016.hlsl> <v017.hlsl> <v0181.hlsl>\n");return 2;}
     try{
-        Harness h;auto ref=h.reference(argv[1],false),prior=h.reference(argv[2],true),latest=h.reference(argv[3],true),v017=h.reference(argv[4],true),opt=h.optimized();
+        Harness h;auto ref=h.reference(argv[1],false),prior=h.reference(argv[2],true),latest=h.reference(argv[3],true),v017=h.reference(argv[4],true),v0181=h.reference(argv[5],true),opt=h.optimized();
+        // A synthetic seam in the estimated flow: true translation on both
+        // sides, but one half of the motion grid was misclassified as static.
+        // Neighbor hypotheses should recover the correct intermediate color.
+        for(int dx:{8,-8}){
+            const UINT w=97,hg=65,gw=(w+15)/16,gh=(hg+15)/16;
+            auto a=pattern(w,hg),b=shifted(a,w,hg,dx,0),expected=shifted(a,w,hg,dx/2,0);
+            Bytes vectors(size_t(gw)*gh*16),confidence(vectors.size());
+            for(UINT y=0;y<gh;++y)for(UINT x=0;x<gw;++x){
+                float d=x<2?float(dx):0.0f;
+                float v[4]={d,0,-d,0},conf[4]={1,1,0,0};
+                size_t i=(size_t(y)*gw+x)*16;std::memcpy(vectors.data()+i,v,16);std::memcpy(confidence.data()+i,conf,16);
+            }
+            auto old=h.warp_only(v0181,w,hg,a,b,vectors,confidence,0);
+            auto quality=h.warp_only(opt,w,hg,a,b,vectors,confidence,0);
+            auto balanced=h.warp_only(opt,w,hg,a,b,vectors,confidence,1);
+            auto fast=h.warp_only(opt,w,hg,a,b,vectors,confidence,2);
+            double before=region_mae(old,expected,w,27,12,36,52);
+            double after=region_mae(quality,expected,w,27,12,36,52);
+            double bal=region_mae(balanced,expected,w,27,12,36,52);
+            std::printf("boundary hypothesis dx=%d: MAE prior=%.3f Q=%.3f B=%.3f performance delta=%d\n",dx,before,after,bal,max_delta(old,fast));
+            if(before<=0.5||after>=before*0.95||bal>=before*0.95||max_delta(old,fast)>1)return 1;
+        }
+
         struct Case{const char* name;UINT w,h;int dx,dy;int kind;};
         Case cases[]={{"static-odd",97,71,0,0,0},{"translation",128,96,16,8,0},
                       {"negative-odd",131,91,-12,4,0},{"fast-camera",192,144,40,8,0},{"subpixel-refine",160,112,14,6,0},{"subpixel-negative",168,120,18,-10,0},{"scene-cut",103,79,0,0,1},
@@ -280,11 +325,20 @@ int wmain(int argc,wchar_t** argv){
             }
             auto r=h.run(ref,c.w,c.h,a,b),p=h.run(prior,c.w,c.h,a,b),l=h.run(latest,c.w,c.h,a,b),q=h.run(v017,c.w,c.h,a,b),o=h.run(opt,c.w,c.h,a,b);
             auto balanced=h.run(opt,c.w,c.h,a,b,1),fast=h.run(opt,c.w,c.h,a,b,2);
+            auto oldQ=h.run(v0181,c.w,c.h,a,b,0),oldB=h.run(v0181,c.w,c.h,a,b,1),oldP=h.run(v0181,c.w,c.h,a,b,2);
+            auto same_flow=[](const Result& old,const Result& now){
+                return old.scene==now.scene&&same_motion(old.raw,now.raw)&&same_motion(old.median,now.median)
+                    &&same_motion(old.confidence,now.confidence)&&
+                    old.hint[0]==now.hint[0]&&old.hint[1]==now.hint[1]&&
+                    std::abs(old.hint[2]-now.hint[2])<=0.00001f&&std::abs(old.hint[3]-now.hint[3])<=0.00001f;
+            };
+            bool parallel_equal=same_flow(oldQ,o)&&same_flow(oldB,balanced)&&same_flow(oldP,fast);
+            std::printf("%s: parallel predictor parity=%d performance output delta=%d\n",c.name,int(parallel_equal),max_delta(oldP.output,fast.output));
             const bool desc=r.descriptors==o.descriptors&&p.descriptors==o.descriptors&&l.descriptors==o.descriptors,raw=same_motion(r.raw,o.raw);
             const bool med=same_motion(r.median,o.median);
             const int delta=max_delta(r.output,o.output);
             bool ok=desc&&q.descriptors==o.descriptors&&balanced.descriptors==o.descriptors&&fast.descriptors==o.descriptors
-                &&max_delta(q.output,o.output)<=1&&q.scene==o.scene
+                &&parallel_equal&&max_delta(oldP.output,fast.output)<=1&&q.scene==o.scene
                 &&valid_confidence(balanced.confidence)&&valid_confidence(fast.confidence)&&balanced.scene<=1&&fast.scene<=1
                 &&valid_confidence(o.confidence)&&o.scene<=1&&std::isfinite(o.hint[0])&&std::isfinite(o.hint[1])&&o.hint[2]>=0&&o.hint[2]<=1;
             // Descriptors remain invariant; the new camera predictor deliberately changes raw motion.
@@ -301,6 +355,8 @@ int wmain(int argc,wchar_t** argv){
                 double balanced_err=mae(balanced.output,expected,c.w,c.h,margin),fast_err=mae(fast.output,expected,c.w,c.h,margin);
                 std::printf("%s: tier MAE quality=%.3f balanced=%.3f performance=%.3f, performance hint=(%.1f,%.1f)\n",c.name,new_err,balanced_err,fast_err,fast.hint[0]*4,fast.hint[1]*4);
                 ok=ok&&balanced.scene==0&&balanced_err<=new_err+0.5;
+                ok=ok&&new_err<=mae(oldQ.output,expected,c.w,c.h,margin)+0.10
+                      &&balanced_err<=mae(oldB.output,expected,c.w,c.h,margin)+0.10;
                 // Initial v0.1.8's sparse global samples lost fractional
                 // motion. Require Performance to preserve both exact AND
                 // non-multiple-of-four coherent camera quality.
@@ -349,7 +405,8 @@ int wmain(int argc,wchar_t** argv){
                 double prior_err=mae(p.output,expected,c.w,c.h,24),new_err=mae(o.output,expected,c.w,c.h,24);
                 std::printf("%s: preserved HUD %zu/%zu -> %zu/%zu, whole interior MAE %.3f -> %.3f\n",c.name,old_good,hud.size(),new_good,hud.size(),prior_err,new_err);
                 std::printf("%s: tier HUD quality=%zu balanced=%zu performance=%zu / %zu\n",c.name,new_good,balanced_good,fast_good,hud.size());
-                ok=ok&&o.scene==0&&new_good==hud.size()&&new_good>=old_good&&new_err<=prior_err+2.0&&balanced_good==hud.size()&&fast_good==hud.size();
+                ok=ok&&o.scene==0&&new_good==hud.size()&&new_good>=old_good&&new_err<=prior_err+2.0&&balanced_good==hud.size()&&fast_good==hud.size()
+                    &&new_err<=mae(oldQ.output,expected,c.w,c.h,24)+0.5;
             }
             if(c.kind==5||c.kind==6){
                 const int mx=ox+c.dx/2,my=oy+c.dy/2;
@@ -378,6 +435,10 @@ int wmain(int argc,wchar_t** argv){
                 double fast_roi=region_mae(fast.output,ground,c.w,x0,y0,x1,y1);
                 std::printf("%s: tier core MAE quality=%.3f balanced=%.3f performance=%.3f; ROI %.3f / %.3f / %.3f\n",c.name,new_core,bal_core,fast_core,new_region,bal_roi,fast_roi);
                 ok=ok&&balanced.scene==0&&bal_core<=old_core*0.80&&bal_roi<=old_region+0.5;
+                ok=ok&&new_core<=region_mae(oldQ.output,ground,c.w,mx+10,my+10,mx+side-10,my+side-10)+0.15
+                    &&new_region<=region_mae(oldQ.output,ground,c.w,x0,y0,x1,y1)+0.15
+                    &&bal_core<=region_mae(oldB.output,ground,c.w,mx+10,my+10,mx+side-10,my+side-10)+0.15
+                    &&bal_roi<=region_mae(oldB.output,ground,c.w,x0,y0,x1,y1)+0.15;
                 // The reduced tier must retain the v0.1.7 independent-object
                 // gain, not merely pass by falling back to its older baseline.
                 ok=ok&&fast.scene==0&&fast_core<=old_core*0.80&&fast_roi<=old_region+0.5;
