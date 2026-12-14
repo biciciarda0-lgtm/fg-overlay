@@ -9,6 +9,8 @@
 #include <array>
 #include <algorithm>
 #include <memory>
+#include <string>
+#include <utility>
 #include <new>
 #include <cstring>
 #include <cstdio>
