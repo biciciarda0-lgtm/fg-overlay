@@ -1,0 +1,20 @@
+QWFG 1.0.0 validation candidate
+Adapted from LarpFG HLSL and LarpFG ZeroFG under MIT.
+The wrapper is MIT licensed. The embedded engine and build headers use Apache-2.0.
+
+ZeroFG — frame generation for mobile GPUs
+https://github.com/hy300leosquizz-ctrl/ZeroFG
+Copyright 2026 hy300leosquizz and the ZeroFG contributors
+Version: 1.3.0 (commit 1e4b887c535d68d94051a9603026d04f60994e0b)
+Used under: Apache-2.0
+Local changes: CMake compiles a marked copy of src/df/df_context.cc with
+one synchronization barrier before the cleanup scratch buffer clear.
+The fetched tree and the shipped shaders are unchanged.
+
+Vulkan-Headers v1.3.296, including Vulkan-Hpp
+https://github.com/KhronosGroup/Vulkan-Headers
+Copyright 2015-2024 The Khronos Group Inc.
+Commit 29f979ee5aa58b7b005f805ea8df7a855c39ff37, unmodified, Apache-2.0.
+
+The Apache license text in licenses/ZeroFG-Apache-2.0.txt covers both.
+CMake installs the original license and attribution files from the pinned sources.

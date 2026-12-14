@@ -1,0 +1,49 @@
+name: QWFG 1.0.0 Windows x64
+on:
+  push:
+    branches: [qwfg]
+    paths: ['qwfg/**', '.github/workflows/qwfg-windows.yml']
+permissions:
+  contents: read
+jobs:
+  software:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify branch and additions since ZeroFG v0.2.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/qwfg
+          base=d365cd0fa86644f79d01837492a72587309b1886
+          git merge-base --is-ancestor "$base" HEAD
+          git diff --no-renames --name-status "$base" HEAD > "$RUNNER_TEMP/scope"
+          cat "$RUNNER_TEMP/scope"
+          awk -F '\t' '$1 != "A" || ($2 !~ /^qwfg\// && $2 != ".github/workflows/qwfg-windows.yml") {exit 1}' "$RUNNER_TEMP/scope"
+      - name: Linux software Vulkan with synchronization validation
+        shell: bash
+        run: |
+          cmake -S qwfg -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel 2
+          ctest --test-dir build --verbose --output-on-failure
+          bash qwfg/ci-lavapipe.sh build/QWFG
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Windows x64 static runtime build
+        shell: pwsh
+        run: |
+          cmake -S qwfg -B build -A x64
+          if ($LASTEXITCODE) { throw 'Configure failed' }
+          cmake --build build --config Release --parallel 2
+          if ($LASTEXITCODE) { throw 'Build failed' }
+          ctest --test-dir build -C Release --verbose --output-on-failure
+          if ($LASTEXITCODE) { throw 'Tests failed' }

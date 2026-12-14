@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: MIT
+constexpr VkFormat sharedFormat=format;
+constexpr auto handleType=VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT;
+struct SharedImage {
+    Bench& b;
+    com_ptr<ID3D11Texture2D> tex;
+    com_ptr<IDXGIKeyedMutex> mutex;
+    VkImage image{};
+    zerofg::Image desc{};
+    bool written=false;
+    VkDeviceMemory mem{};
+    SharedImage(Bench& bench):b(bench){}
+    ~SharedImage(){
+        if(desc.view)b.api.vkDestroyImageView(b.device,desc.view,nullptr);
+        if(image)b.api.vkDestroyImage(b.device,image,nullptr);
+        if(mem)b.api.vkFreeMemory(b.device,mem,nullptr);
+    }
+    SharedImage(const SharedImage&)=delete;
+    SharedImage& operator=(const SharedImage&)=delete;
+    void create(ID3D11Device* dev,VkImageUsageFlags usage) {
+        VkPhysicalDeviceExternalImageFormatInfo ext{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO};
+        ext.handleType=handleType;
+        VkPhysicalDeviceImageFormatInfo2 info{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,&ext};
+        info.format=sharedFormat;info.type=VK_IMAGE_TYPE_2D;info.tiling=VK_IMAGE_TILING_OPTIMAL;info.usage=usage;
+        VkExternalImageFormatProperties ep{VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES};
+        VkImageFormatProperties2 props{VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,&ep};
+        check(b.api.vkGetPhysicalDeviceImageFormatProperties2(b.gpu.id,&info,&props),"D3D11 external image format");
+        auto caps=ep.externalMemoryProperties;
+        auto limits=props.imageFormatProperties;
+        Import support{(caps.externalMemoryFeatures&VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT)!=0,
+            (caps.compatibleHandleTypes&handleType)!=0,(limits.sampleCounts&VK_SAMPLE_COUNT_1_BIT)!=0,
+            limits.maxExtent.width,limits.maxExtent.height};
+        require(support.accepts(b.w,b.h),"Unsupported BGRA NT-handle configuration");
+        D3D11_TEXTURE2D_DESC d{};
+        d.Width=b.w;d.Height=b.h;d.MipLevels=d.ArraySize=1;d.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
+        d.SampleDesc.Count=1;d.Usage=D3D11_USAGE_DEFAULT;
+        d.BindFlags=D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_RENDER_TARGET;
+        d.MiscFlags=D3D11_RESOURCE_MISC_SHARED_NTHANDLE|D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+        hr(dev->CreateTexture2D(&d,nullptr,tex.put()),"Create shared DX11 texture");
+        mutex=tex.as<IDXGIKeyedMutex>();
+        auto res=tex.as<IDXGIResource1>();
+        HANDLE handle=nullptr;
+        hr(res->CreateSharedHandle(nullptr,DXGI_SHARED_RESOURCE_READ|DXGI_SHARED_RESOURCE_WRITE,nullptr,&handle),"CreateSharedHandle");
+        struct Close {HANDLE h;~Close(){if(h)CloseHandle(h);}} close{handle};
+        VkExternalMemoryImageCreateInfo external{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
+        external.handleTypes=handleType;
+        VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,&external};
+        ci.imageType=VK_IMAGE_TYPE_2D;ci.format=sharedFormat;ci.extent={b.w,b.h,1};
+        ci.mipLevels=ci.arrayLayers=1;ci.samples=VK_SAMPLE_COUNT_1_BIT;ci.tiling=VK_IMAGE_TILING_OPTIMAL;ci.usage=usage;
+        check(b.api.vkCreateImage(b.device,&ci,nullptr,&image),"Create imported image");
+        VkMemoryRequirements req{};
+        b.api.vkGetImageMemoryRequirements(b.device,image,&req);
+        VkMemoryWin32HandlePropertiesKHR hp{VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR};
+        check(b.api.vkGetMemoryWin32HandlePropertiesKHR(b.device,handleType,handle,&hp),"Shared handle memory properties");
+        VkPhysicalDeviceMemoryProperties mp{};b.api.vkGetPhysicalDeviceMemoryProperties(b.gpu.id,&mp);
+        uint32_t local=0;
+        for(uint32_t i=0;i<mp.memoryTypeCount;++i)
+            if(mp.memoryTypes[i].propertyFlags&VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)local|=1u<<i;
+        int index=memoryIndex(req.memoryTypeBits,hp.memoryTypeBits,local);
+        require(index>=0,"No device-local shared image memory");
+        VkMemoryDedicatedAllocateInfo dedicated{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+        dedicated.image=image;
+        VkImportMemoryWin32HandleInfoKHR imp{VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR,&dedicated};
+        imp.handleType=handleType;imp.handle=handle;
+        VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,&imp};alloc.allocationSize=req.size;alloc.memoryTypeIndex=index;
+        check(b.api.vkAllocateMemory(b.device,&alloc,nullptr,&mem),"Import shared DX11 texture");
+        check(b.api.vkBindImageMemory(b.device,image,mem,0),"Bind imported image");
+        desc.image=image;desc.width=b.w;desc.height=b.h;desc.format=sharedFormat;
+        desc.usage=usage;desc.creation_facts_known=true;
+        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vi.image=image;vi.format=format;vi.viewType=VK_IMAGE_VIEW_TYPE_2D;vi.subresourceRange=color;
+        check(b.api.vkCreateImageView(b.device,&vi,nullptr,&desc.view),"External view");
+    }
+    void barrier(bool acquire,bool output){
+        VkImageMemoryBarrier mb{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        mb.image=image;mb.subresourceRange=color;
+        auto local=output?VK_IMAGE_LAYOUT_GENERAL:VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        auto access=output?VK_ACCESS_TRANSFER_WRITE_BIT:VK_ACCESS_SHADER_READ_BIT;
+        desc.layout=local;
+        // D3D11 implies GENERAL externally, including the first real. Only
+        // the first output is allowed to discard undefined contents.
+        mb.oldLayout=acquire?(output&&!written?VK_IMAGE_LAYOUT_UNDEFINED:VK_IMAGE_LAYOUT_GENERAL):local;
+        mb.newLayout=acquire?local:VK_IMAGE_LAYOUT_GENERAL;
+        mb.srcQueueFamilyIndex=acquire?VK_QUEUE_FAMILY_EXTERNAL:b.gpu.family;
+        mb.dstQueueFamilyIndex=acquire?b.gpu.family:VK_QUEUE_FAMILY_EXTERNAL;
+        if(acquire)mb.dstAccessMask=access;else mb.srcAccessMask=access;
+        b.api.vkCmdPipelineBarrier(b.cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+            0,0,nullptr,0,nullptr,1,&mb);
+        written=true;
+    }
+    void lock(uint64_t key){
+        auto r=mutex->AcquireSync(key,100);
+        require(r==S_OK,"DXGI shared acquire failed "+std::to_string(uint32_t(r)));
+    }
+    void unlock(uint64_t key){hr(mutex->ReleaseSync(key),"DXGI shared release");}
+};
+struct Job {Real a,b;Us deadline;};
+struct Interop {
+    Bench vk;
+    SharedImage input[2]{{vk},{vk}};
+    SharedImage output{vk};
+    com_ptr<ID3D11Texture2D> result;
+    Id cachedId=0;
+    int front=0;
+    void open(Graphics& g,const Config& cfg){
+        vk.open();
+        Options options; options.list=true;
+        vk.select(options);
+        bool found=false;
+        for(auto& adapter:vk.adapters){
+            VkPhysicalDeviceIDProperties id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+            VkPhysicalDeviceProperties2 p{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,&id};
+            vk.api.vkGetPhysicalDeviceProperties2(adapter.id,&p);
+            if(adapter.hardware()&&compatibleLuid(id.deviceLUIDValid,&cfg.luid,id.deviceLUID)){
+                require(adapter.reason.empty(),adapter.reason);
+                vk.gpu=adapter;found=true;break;
+            }
+        }
+        require(found,"Vulkan and D3D11 device LUID mismatch");
+        vk.w=g.w;vk.h=g.h;vk.prepareDevice(true);
+        require(vk.api.vkGetMemoryWin32HandlePropertiesKHR!=nullptr,"Win32 import entry point missing");
+        for(auto& i:input)i.create(g.dev.get(),VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        output.create(g.dev.get(),VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        result=g.texture();
+        vk.prepareEngine();
+        report("Vulkan=",vk.gpu.prop.deviceName," driver_raw=",vk.gpu.prop.driverVersion,
+            " queue=",vk.gpu.family," timestamp_bits=",vk.gpu.bits,
+            " LUID_match=1 D3D11_TEXTURE dedicated=1 mode=ReallyZero/Compat + cleanup barrier");
+    }
+    static void release(void* arg){
+        auto& self=*static_cast<Interop*>(arg);
+        for(auto& i:self.input)i.barrier(false,false);
+        self.output.barrier(false,true);
+    }
+    bool generate(Session& s,Graphics& g,const Job& job){
+        auto t=nowUs();
+        if(t+500>=job.deadline||!s.running())return false;
+        auto& a=input[front];auto& b=input[front^1];
+        bool cached=cachedId==job.a->frame.id;
+        // Copy only B on a consecutive pair. Key 0 returned by Vulkan
+        // already permits the next acquire of cached A without D3D access.
+        if(!cached)a.lock(0);
+        try{b.lock(0);}catch(...){if(!cached)a.unlock(0);throw;}
+        if(!cached)g.ctx->CopyResource(a.tex.get(),job.a->tex.get());
+        g.ctx->CopyResource(b.tex.get(),job.b->tex.get());
+        auto before=nowUs();
+        g.ctx->Flush(); // publish shared writes together before cross-API release
+        auto flushed=nowUs();
+        if(!cached)a.unlock(1);
+        b.unlock(1);
+        a.desc.sequence=job.a->frame.id;b.desc.sequence=job.b->frame.id;
+        vk.begin();
+        a.barrier(true,false);b.barrier(true,false);output.barrier(true,true);
+        VkDeviceMemory mem[]={a.mem,b.mem,output.mem};
+        Keys keys(cached);
+        uint32_t timeout[]={250,250,250};
+        VkWin32KeyedMutexAcquireReleaseInfoKHR k{VK_STRUCTURE_TYPE_WIN32_KEYED_MUTEX_ACQUIRE_RELEASE_INFO_KHR};
+        k.acquireCount=k.releaseCount=3;k.pAcquireSyncs=k.pReleaseSyncs=mem;
+        k.pAcquireKeys=keys.acquire;k.pReleaseKeys=keys.release;k.pAcquireTimeouts=timeout;
+        auto duration=vk.execute(a.desc,b.desc,output.desc,true,&k,release,this);
+        front^=1;cachedId=job.b->frame.id;
+        output.lock(1);
+        // Only expose a normal D3D texture. The presenter never waits on
+        // an external mutex and never holds one while calling DXGI.
+        bool timely=nowUs()<job.deadline&&s.running();
+        if(timely)g.ctx->CopyResource(result.get(),output.tex.get());
+        output.unlock(0);
+        s.count([&](Metrics& m){
+            ++m.completed;m.cached+=cached;
+            m.flush.add((flushed-before)/1000.);
+            m.submit.add(duration.host_ms);
+            if(duration.gpu_ms>0)m.flow.add(duration.gpu_ms);
+        });
+        return timely;
+    }
+};
+
+// One producer (presentation scheduler), one consumer. No queue behind
+// the running job. mutex publication orders both the result ID and copy.
+struct Worker {
+    Session& s;
+    Graphics& g;
+    std::unique_ptr<Interop> gpu;
+    Event request;
+    std::mutex lock;
+    std::optional<Job> job;
+    bool busy=false;
+    Id ready=0;
+    Us cost=0;
+    Worker(Session& session,Graphics& graphics):s(session),g(graphics){}
+    ~Worker(){
+        if(gpu&&gpu->vk.uncertain){
+            // No safe Vulkan destruction after an unconfirmed fence. Do not
+            // restart or issue new work. Process teardown reclaims this graph.
+            s.quarantined=true;
+            (void)gpu.release();
+        }
+    }
+    bool available(){std::lock_guard guard(lock);return gpu&&!busy;}
+    Id poll(Plan& plan,Us now){
+        std::lock_guard guard(lock);
+        if(cost){plan.sample(cost,now);cost=0;}
+        return ready;
+    }
+    void start(Job j){
+        std::lock_guard guard(lock);
+        require(!busy,"GPU admission invariant");
+        busy=true;ready=0;job=std::move(j);request.set();
+    }
+    void loop(){
+        HANDLE events[]={s.stop.h.get(),request.h.get()};
+        while(s.running()){
+            auto r=WaitForMultipleObjects(2,events,FALSE,INFINITE);
+            if(r==WAIT_OBJECT_0)return;
+            require(r==WAIT_OBJECT_0+1,"Worker wait failed");
+            Job j;
+            {std::lock_guard guard(lock);j=std::move(*job);job.reset();}
+            auto t=nowUs();
+            bool ok=gpu->generate(s,g,j);
+            Us took=nowUs()-t;
+            {
+                std::lock_guard guard(lock);busy=false;
+                if(ok)ready=j.b->frame.id;
+                cost=took;
+            }
+            s.count([&](Metrics& m){m.worker.add(took/1000.);});
+            s.wake.set();
+        }
+    }
+};

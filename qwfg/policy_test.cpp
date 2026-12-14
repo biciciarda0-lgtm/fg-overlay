@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: MIT
+#include "pacing.h"
+#include <iostream>
+#include <stdexcept>
+using namespace qw;
+#define VERIFY(expr) do{if(!(expr))throw std::runtime_error(#expr);}while(0)
+static constexpr Us start=1000000;
+void replay(unsigned cap,unsigned hz){
+    Plan p(cap,hz,true);
+    Source source(cap);
+    unsigned real=0,synth=0;
+    Id cursor=0;
+    for(unsigned i=0;i<120;i++){
+        Us t=start+i*p.step;
+        Us arrive=t+1000+(i%4)*90;
+        VERIFY(source.accept(t,arrive)==Source::Take::frame);
+        bool pair=p.take({source.serial,t,arrive},arrive,true)==Admission::generate;
+        if(pair){
+            VERIFY(p.last.id==i);
+            VERIFY(p.action(p.midDue-1,i+1)==Kind::wait);
+            VERIFY(p.action(p.midDue,i)==Kind::wait);
+            VERIFY(p.action(p.midDue,i+1)==Kind::mid);
+            VERIFY(cursor<2*p.pending.id-1);
+            cursor=2*p.pending.id-1;
+            p.result(Kind::mid,Draw::ok,p.midDue);++synth;
+            VERIFY(p.action(p.realDue-1,i+1)==Kind::wait);
+        }
+        VERIFY(p.action(p.realDue,0)==Kind::real);
+        VERIFY(2*p.pending.id>cursor);
+        cursor=2*p.pending.id;
+        p.result(Kind::real,Draw::ok,p.realDue);++real;
+        VERIFY(p.action(p.realDue+1,i+1)==Kind::wait);
+    }
+    VERIFY(real==120 && synth==(2*cap<=hz?119u:0u));
+    std::cout<<"jitter cap="<<cap<<" hz="<<hz<<" real="<<real<<" midpoint="<<synth<<"\n";
+}
+int main(){
+    for(auto cap:{30u,60u,72u})for(auto hz:{60u,120u,144u})replay(cap,hz);
+    Plan p(60,144,true);
+    auto take=[&](Id id,bool free=true){
+        Us now=start+Us(id)*p.step;
+        return p.take({id,now,now},now,free);
+    };
+    auto real=[&]{
+        VERIFY(p.action(p.realDue,0)==Kind::real);
+        p.result(Kind::real,Draw::ok,p.realDue);
+    };
+    VERIFY(take(1)==Admission::seed);real();
+    VERIFY(take(2)==Admission::generate);
+    VERIFY(p.action(p.cutoff,2)==Kind::real);
+    VERIFY(!p.mid);
+    p.result(Kind::real,Draw::credit,p.cutoff);
+    VERIFY(p.sleep(p.cutoff)>1000);
+    VERIFY(take(3)==Admission::pressure);
+    VERIFY(p.action(p.realDue,2)==Kind::wait);
+    p.grant();real();
+    VERIFY(p.last.id==3);
+    VERIFY(take(4)==Admission::pressure);real();
+    VERIFY(take(12)==Admission::cadence);real();
+    VERIFY(take(13,false)==Admission::pressure);real();
+    VERIFY(take(14)==Admission::generate);
+    Us t=p.midDue;
+    for(int ms:{1,2,4}){
+        p.result(Kind::mid,Draw::drawing,t);
+        VERIFY(p.action(t+ms*1000-1,14)==Kind::wait);
+        t+=ms*1000;
+    }
+    VERIFY(p.action(t,14)==Kind::real);
+    p.result(Kind::real,Draw::ok,t);
+    p.reset(); // resize/focus invalidates both halves, even if GPU completes
+    VERIFY(p.action(t,14)==Kind::wait);
+    VERIFY(take(15)==Admission::seed);real();
+    p.sample(20000,p.realDue);
+    VERIFY(take(16)==Admission::budget);real();
+    VERIFY(take(16)==Admission::stale);
+    VERIFY(take(48)==Admission::cadence);real();
+    VERIFY(take(49)==Admission::generate);
+    VERIFY(p.action(p.expiry,49)==Kind::expired);
+    VERIFY(p.action(p.expiry+100,49)==Kind::wait);
+    VERIFY(take(55)==Admission::cadence);
+    p.stop();
+    VERIFY(p.action(p.realDue,55)==Kind::wait && take(56)==Admission::stale);
+    Source s(60);
+    VERIFY(s.accept(start,start)==Source::Take::frame);
+    VERIFY(s.accept(start+1000,start+1000)==Source::Take::limited);
+    for(auto bad:{Us(0),start-1,start+90000})VERIFY(s.accept(bad,start+3000)==Source::Take::invalid);
+    VERIFY(s.accept(start+2000,start+80000)==Source::Take::invalid);
+    VERIFY(s.accept(start+90000,start+90000)==Source::Take::frame&&s.serial>2);
+    uint64_t id=5,other=42;
+    VERIFY(compatibleLuid(true,&id,&id)&&!compatibleLuid(false,&id,&id)&&!compatibleLuid(true,&id,&other));
+    Import f{true,true,true,1920,1080};
+    VERIFY(f.accepts(1280,720)&&!f.accepts(1921,1080));
+    f.compatible=false;VERIFY(!f.accepts(1280,720));
+    f.compatible=true;f.importable=false;VERIFY(!f.accepts(1280,720));
+    VERIFY(memoryIndex(6,5,4)==2 && memoryIndex(6,5,2)==-1);
+    VERIFY(Keys(false).acquire[0]==1&&Keys(true).acquire[0]==0&&Keys(false).release[2]==1);
+    std::cout<<"pressure, stale, retry, reset, shutdown, clock and interop gates passed\n";
+}

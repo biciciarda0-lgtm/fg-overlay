@@ -1,0 +1,317 @@
+// SPDX-License-Identifier: MIT
+// Only this thread owns the swap chain, latency handle and prepared ticket.
+struct Grant {
+    bool held=false;
+    bool acquire(HANDLE credit){
+        if(held)return true;
+        DWORD r=WaitForSingleObject(credit,0);
+        require(r==WAIT_OBJECT_0||r==WAIT_TIMEOUT,"Swap-chain credit failed");
+        return held=(r==WAIT_OBJECT_0);
+    }
+    void wait(Session& s,Plan& p,HANDLE credit,HANDLE timer){
+        auto us=p.sleep(nowUs());
+        LARGE_INTEGER due{};due.QuadPart=-10*us;
+        bool armed=timer&&SetWaitableTimer(timer,&due,0,nullptr,nullptr,FALSE);
+        HANDLE handles[]={s.stop.h.get(),s.wake.h.get(),nullptr,nullptr};
+        DWORD n=2;
+        bool useCredit=credit&&p.creditMissing&&p.pending.id&&!held;
+        if(useCredit)handles[n++]=credit;
+        if(armed)handles[n++]=timer;
+        auto r=MsgWaitForMultipleObjectsEx(n,handles,armed?INFINITE:DWORD((us+999)/1000),
+                                         QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+        require(r!=WAIT_FAILED,"Output wait failed");
+        if(useCredit&&r==WAIT_OBJECT_0+2){held=true;p.grant();}
+    }
+};
+LRESULT CALLBACK overlayProc(HWND h,UINT msg,WPARAM w,LPARAM l){
+    if(msg==WM_NCHITTEST)return HTTRANSPARENT;
+    if(msg==WM_MOUSEACTIVATE)return MA_NOACTIVATE;
+    if(msg==WM_ERASEBKGND)return 1;
+    if(msg==WM_CLOSE){PostQuitMessage(0);return 0;}
+    return DefWindowProcW(h,msg,w,l);
+}
+struct Output {
+    Session& s;
+    Graphics& g;
+    HWND window{};
+    HMONITOR monitor{};
+    RECT rect{};
+    com_ptr<IDXGISwapChain1> chain;
+    com_ptr<IDCompositionDevice> composition;
+    com_ptr<IDCompositionTarget> root;
+    com_ptr<IDCompositionVisual> visual;
+    com_ptr<IDCompositionScaleTransform> scale;
+    winrt::handle latency;
+    Grant grant;
+    bool visible=false;
+    Id prepared=0;
+    Output(Session& session,Graphics& graphics):s(session),g(graphics){}
+    ~Output(){
+        hide();
+        if(root)root->SetRoot(nullptr);
+        if(composition)composition->Commit();
+        if(window)DestroyWindow(window);
+    }
+    void hide(){
+        if(visible)ShowWindow(window,SW_HIDE);
+        visible=false;prepared=0; // credit is chain-owned across cancellation
+    }
+    void place(){
+        auto src=s.cfg.target.hwnd;
+        require(MonitorFromWindow(src,MONITOR_DEFAULTTONEAREST)==monitor,"Display changed. Restart capture");
+        RECT r{};
+        if(FAILED(DwmGetWindowAttribute(src,DWMWA_EXTENDED_FRAME_BOUNDS,&r,sizeof(r))))
+            require(GetWindowRect(src,&r)!=0,"Window bounds unavailable");
+        if(s.cfg.mode==Mode::preview){
+            LONG width=std::min<LONG>(640,(r.right-r.left)/2);
+            LONG height=LONG(width*double(g.h)/g.w);
+            r.right-=16;r.left=r.right-width;r.top+=40;r.bottom=r.top+height;
+        }
+        if(EqualRect(&r,&rect))return;
+        int w=r.right-r.left,h=r.bottom-r.top;
+        require(w>0&&h>0,"Invalid source bounds");
+        require(SetWindowPos(window,HWND_TOPMOST,r.left,r.top,w,h,SWP_NOACTIVATE|SWP_NOOWNERZORDER)!=0,
+                "Cannot position output");
+        hr(scale->SetScaleX(float(w)/g.w),"Scale X");
+        hr(scale->SetScaleY(float(h)/g.h),"Scale Y");
+        hr(composition->Commit(),"Composition commit");
+        rect=r;
+    }
+    void open(HMONITOR mon){
+        monitor=mon;
+        WNDCLASSW wc{};wc.lpfnWndProc=overlayProc;wc.hInstance=GetModuleHandleW(nullptr);
+        wc.lpszClassName=L"QWFG.Output.1";
+        require(RegisterClassW(&wc)||GetLastError()==ERROR_CLASS_ALREADY_EXISTS,"Overlay class");
+        window=CreateWindowExW(WS_EX_LAYERED|WS_EX_TRANSPARENT|WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW|WS_EX_TOPMOST,
+            wc.lpszClassName,L"QWFG Output",WS_POPUP,0,0,1,1,nullptr,nullptr,wc.hInstance,nullptr);
+        require(window&&SetLayeredWindowAttributes(window,0,255,LWA_ALPHA),"Click-through output unavailable");
+        // WGC selects a different HWND. Affinity is secondary isolation only.
+        report("overlay_capture_exclusion=",SetWindowDisplayAffinity(window,WDA_EXCLUDEFROMCAPTURE)!=0);
+        DXGI_SWAP_CHAIN_DESC1 sd{};
+        sd.Width=g.w;sd.Height=g.h;sd.Format=DXGI_FORMAT_B8G8R8A8_UNORM;sd.SampleDesc.Count=1;
+        sd.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;sd.BufferCount=3;
+        sd.Scaling=DXGI_SCALING_STRETCH;sd.AlphaMode=DXGI_ALPHA_MODE_IGNORE;
+        sd.SwapEffect=DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+        sd.Flags=DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+        hr(g.factory->CreateSwapChainForComposition(g.dev.get(),&sd,nullptr,chain.put()),"Composition swap chain");
+        auto c=chain.as<IDXGISwapChain2>();
+        hr(c->SetMaximumFrameLatency(1),"Set latency");
+        latency.attach(c->GetFrameLatencyWaitableObject());
+        require(bool(latency),"Missing swap-chain credit");
+        auto dx=g.dev.as<IDXGIDevice>();
+        hr(DCompositionCreateDevice(dx.get(),__uuidof(IDCompositionDevice),composition.put_void()),"DComp device");
+        hr(composition->CreateTargetForHwnd(window,TRUE,root.put()),"Output target");
+        hr(composition->CreateVisual(visual.put()),"Visual");
+        hr(composition->CreateScaleTransform(scale.put()),"Scale");
+        hr(visual->SetContent(chain.get()),"Swap content");
+        hr(visual->SetTransform(scale.get()),"Transform");
+        hr(root->SetRoot(visual.get()),"Visual root");
+        place();
+    }
+    Draw draw(ID3D11Texture2D* src,Id token,Us deadline){
+        if(!grant.acquire(latency.get())){
+            s.count([](Metrics& m){++m.noCredit;});return Draw::credit;
+        }
+        if(nowUs()>=deadline)return Draw::late;
+        if(prepared!=token){
+            Us t=nowUs();
+            com_ptr<ID3D11Texture2D> back;
+            hr(chain->GetBuffer(0,__uuidof(ID3D11Texture2D),back.put_void()),"Swap buffer");
+            g.ctx->CopyResource(back.get(),src);
+            prepared=token;
+            s.count([&](Metrics& m){m.backcopy.add((nowUs()-t)/1e3);});
+        }
+        if(!s.running()||!focused(s.cfg.target)||s.newer()||nowUs()>=deadline)return Draw::late;
+        auto t=nowUs();
+        HRESULT rc=chain->Present(1,DXGI_PRESENT_DO_NOT_WAIT);
+        auto end=nowUs();
+        s.count([&](Metrics& m){m.present.add((end-t)/1e3);});
+        if(rc==DXGI_ERROR_WAS_STILL_DRAWING){
+            s.count([](Metrics& m){++m.drawing;});return Draw::drawing;
+        }
+        grant.held=false;prepared=0;
+        hr(rc,"Present");
+        if(rc!=S_OK){hide();return Draw::late;}
+        if(!visible&&focused(s.cfg.target)&&s.running()){
+            ShowWindow(window,SW_SHOWNOACTIVATE);visible=true;
+        }
+        return Draw::ok;
+    }
+};
+
+void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
+    bool show=s.cfg.mode!=Mode::captureOnly;
+    Plan p(s.cfg.cap,hz,worker.gpu!=nullptr);
+    Real previous,current;
+    winrt::handle timer(CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS));
+    Us start=nowUs(),lastReport=start,lastSuccess=0,nextCheck=0;
+    bool active=false;
+    auto reset=[&](){
+        display.hide();p.reset();previous.reset();current.reset();s.take();
+        lastSuccess=0;
+        s.count([](Metrics& m){m.last=0;++m.paused;});
+    };
+    while(s.running()){
+        MSG msg{};
+        while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)){
+            if(msg.message==WM_QUIT){s.stop.set();break;}
+            TranslateMessage(&msg);DispatchMessageW(&msg);
+        }
+        if(!s.running())break;
+        Us now=nowUs();
+        if(now-lastReport>=10000000){summary(s,start,"totals");lastReport=now;}
+        if(now>=nextCheck){
+            nextCheck=now+100000;
+            require(exists(s.cfg.target),"Source closed or minimized. Restart capture");
+            hr(g.dev->GetDeviceRemovedReason(),"D3D device lost");
+            if(show){
+                display.place();
+                require(refresh(display.monitor)==hz,"Refresh rate changed. Restart capture");
+            }
+        }
+        if(!focused(s.cfg.target)){
+            if(active){reset();active=false;}
+            s.state(L"Paused  /  focus the selected window");
+            display.grant.wait(s,p,nullptr,timer.get());continue;
+        }
+        if(!active){active=true;s.state(L"Active  /  waiting for source");}
+        if(lastSuccess&&now-lastSuccess>std::max<Us>(150000,p.step*4)){
+            reset();s.state(L"Output hidden  /  waiting for fresh frames");
+        }
+        auto next=s.take();
+        Id ready=worker.poll(p,now);
+        if(next&&!show){
+            s.state(L"Capture only  /  no presentation");continue;
+        }
+        if(next){
+            bool replacing=bool(current);
+            auto decision=p.take(next->frame,nowUs(),worker.available());
+            if(decision!=Admission::stale){
+                current=next;
+                if(decision==Admission::generate)
+                    worker.start({previous,current,p.cutoff});
+            }
+            s.count([&](Metrics& m){
+                if(decision==Admission::stale){++m.stale;return;}
+                m.abandoned+=replacing;
+                if(decision==Admission::generate)++m.jobs;
+                else if(decision!=Admission::seed&&decision!=Admission::refresh)++m.skipped;
+            });
+        }
+        if(current&&!s.newer()){
+            bool wasMid=p.mid;
+            auto kind=p.action(nowUs(),ready);
+            if(wasMid&&!p.mid)s.count([](Metrics& m){++m.late;});
+            if(kind==Kind::expired){
+                s.count([](Metrics& m){++m.stale;});current.reset();
+            }else if(kind==Kind::mid||kind==Kind::real){
+                bool mid=kind==Kind::mid;
+                auto* texture=mid?worker.gpu->result.get():current->tex.get();
+                auto result=display.draw(texture,current->frame.id*2-(mid?1:0),mid?p.cutoff:p.expiry);
+                auto end=nowUs();
+                p.result(kind,result,end);
+                if(result==Draw::ok){
+                    lastSuccess=end;
+                    auto source=mid?(current->frame.source+previous->frame.source)/2:current->frame.source;
+                    s.count([&](Metrics& m){
+                        if(mid){++m.mid;m.midAge.add((end-source)/1e3);}
+                        else{++m.real;m.realAge.add((end-source)/1e3);}
+                        if(m.last)m.gap.add((end-m.last)/1e3);
+                        m.last=end;
+                    });
+                    if(!mid)previous=std::move(current);
+                    s.state(p.enabled?L"Active  /  X2 interpolation":
+                        s.cfg.mode==Mode::real?L"Active  /  real only":L"Real only  /  refresh below X2 target");
+                }else if(result==Draw::late){
+                    s.count([&](Metrics& m){if(mid)++m.late;else ++m.stale;});
+                    if(!mid)current.reset();
+                    continue;
+                }
+            }
+        }
+        display.grant.wait(s,p,display.latency.get(),timer.get());
+    }
+    p.stop();display.hide();
+}
+
+void runSession(Session& s){
+    auto start=nowUs();
+    require(capture::GraphicsCaptureSession::IsSupported(),"Windows Graphics Capture unavailable");
+    require(exists(s.cfg.target),"Source no longer available");
+    auto factory=winrt::get_activation_factory<capture::GraphicsCaptureItem,IGraphicsCaptureItemInterop>();
+    capture::GraphicsCaptureItem item{nullptr};
+    hr(factory->CreateForWindow(s.cfg.target.hwnd,winrt::guid_of<capture::GraphicsCaptureItem>(),winrt::put_abi(item)),
+       "Select capture window");
+    auto size=item.Size();
+    require(size.Width>=64&&size.Height>=64&&size.Width<=3840&&size.Height<=2160,"Use a 64x64 to 3840x2160 SDR window");
+    Graphics g;
+    g.w=size.Width;g.h=size.Height;g.open(s.cfg);
+    HMONITOR mon=MonitorFromWindow(s.cfg.target.hwnd,MONITOR_DEFAULTTONEAREST);
+    unsigned hz=refresh(mon);
+    s.count([&](Metrics& m){m.hz=hz;});
+    report("QWFG 1.0.0 start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
+        " adapter=",winrt::to_string(s.cfg.adapter)," dimensions=",g.w,"x",g.h,
+        " cap=",s.cfg.cap," hz=",hz," mode=",int(s.cfg.mode));
+    Worker worker(s,g);
+    if((s.cfg.mode==Mode::x2||s.cfg.mode==Mode::preview)&&doubleRate(s.cfg.cap,hz)){
+        worker.gpu=std::make_unique<Interop>();
+        worker.gpu->open(g,s.cfg);
+    }
+    if(!s.running())return;
+    Output display(s,g);
+    if(s.cfg.mode!=Mode::captureOnly)display.open(mon);
+    // Explicit wake before joins, including constructor or pump failure.
+    std::thread producer,compute;
+    auto finish=[&]{
+        s.stop.set();display.hide();
+        if(producer.joinable())producer.join();
+        if(compute.joinable())compute.join();
+        summary(s,start,"session");
+    };
+    try{
+        if(worker.gpu)compute=std::thread([&]{s.protect([&]{worker.loop();});});
+        producer=std::thread([&]{s.protect([&]{captureLoop(s,g,item);});});
+        pump(s,g,worker,display,hz);
+    }catch(...){finish();throw;}
+    finish();
+}
+
+void warpTest(){
+    Graphics g;g.w=128;g.h=96;
+    hr(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        nullptr,0,D3D11_SDK_VERSION,g.dev.put(),nullptr,g.ctx.put()),"WARP device");
+    auto src=g.texture();
+    std::vector<uint32_t> pattern(g.w*g.h);
+    for(unsigned i=0;i<pattern.size();i++)pattern[i]=0xff000000|(i*7919&0x00ffffff);
+    g.ctx->UpdateSubresource(src.get(),0,nullptr,pattern.data(),g.w*4,0);
+    CapturePool pool(g);
+    std::array<Real,6> held;
+    for(unsigned i=0;i<6;++i)held[i]=pool.publish(src.get(),{i+1,100,100});
+    require(!pool.publish(src.get(),{}),"Pool grew past six slots");
+    // Offline-only WARP readback verifies the same bounded capture copy.
+    D3D11_TEXTURE2D_DESC d{};src->GetDesc(&d);
+    d.Usage=D3D11_USAGE_STAGING;d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+    com_ptr<ID3D11Texture2D> staging;
+    hr(g.dev->CreateTexture2D(&d,nullptr,staging.put()),"WARP staging");
+    g.ctx->CopyResource(staging.get(),held[0]->tex.get());
+    D3D11_MAPPED_SUBRESOURCE view{};
+    hr(g.ctx->Map(staging.get(),0,D3D11_MAP_READ,0,&view),"WARP map");
+    bool same=true;
+    for(unsigned y=0;y<g.h;++y)same&=!memcmp(static_cast<char*>(view.pData)+view.RowPitch*y,
+        pattern.data()+y*g.w,4*g.w);
+    g.ctx->Unmap(staging.get(),0);
+    require(same,"Capture copy mismatch");
+    held[0].reset();
+    require(bool(pool.publish(src.get(),{})),"Completed slot was not recycled");
+    Session session(Config{});
+    Plan p(60,144,true);
+    Event credit;
+    Grant grant;
+    p.pending.id=1;p.creditMissing=true;p.expiry=nowUs()+50000;
+    credit.set();session.wake.set();
+    grant.wait(session,p,credit.h.get(),nullptr);
+    require(!grant.held,"Producer lost priority");
+    grant.wait(session,p,credit.h.get(),nullptr);
+    require(grant.held&&!credit.signaled()&&grant.acquire(credit.h.get()),"Consumed grant lost");
+    report("WARP copy, bounded pool and simulated credit passed");
+}
