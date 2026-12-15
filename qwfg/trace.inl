@@ -81,12 +81,12 @@ struct Trace {
     bool save()const{
         const char* traceName="qwfg-trace.csv";
         const char* phaseName="qwfg-phase.csv";
-        std::ofstream out(sessionFolder/traceName);
+        std::ofstream out(qw::archive::newOutput(sessionFolder,traceName));
         csv(out);out.close();
         report("trace_saved=",out.good()," file=",traceName," chain_token=",chainToken," attempts=",rows.size(),
             " omitted=",overflow," os_stats_probes=",probes," disjoint=",disjoint," stats_errors=",errors,
             " sampled_id_matches=",matches," physical_scanout=unknown");
-        std::ofstream slots(sessionFolder/phaseName);
+        std::ofstream slots(qw::archive::newOutput(sessionFolder,phaseName));
         phase.csv(slots,chainToken);slots.close();
         report("phase_saved=",slots.good()," file=",phaseName," chain_token=",chainToken," tickets=",phase.rows.size(),
                " omitted=",phase.omitted," focus_resets=",phase.focusResets," physical_scanout=unknown");

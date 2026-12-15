@@ -150,11 +150,11 @@ struct App {
             thread=std::thread([run,key=hudKey]{
                 run->protect([&]{
                     beginSessionLog(logPath("logs"));
-                    report("QWFG 1.2.0 hud_hotkey=",run->hudPlain?"F10":key?"Ctrl+Shift+F10":"unavailable");
+                    report("QWFG 1.2.1 hud_hotkey=",run->hudPlain?"F10":key?"Ctrl+Shift+F10":"unavailable");
                     runSession(*run);
                 });
                 if(!run->error.empty())reportFailure(FailureStage::session,run->errorCode); // raw text remains UI-only
-                try{endSessionLog(run->traceWritten,run->filesOK);}
+                try{run->rawRetained=!endSessionLog(run->traceWritten,run->filesOK);}
                 catch(const std::exception& e){run->fail(e.what());}
                 run->done=true;
             });
@@ -179,7 +179,7 @@ struct App {
             if(hudLegacy)UnregisterHotKey(window,12);
             hudKey=hudLegacy=false;
             bad=!session->error.empty();
-            status=bad?std::wstring(winrt::to_hstring(session->error)):L"Stopped   /   ZIP saved under logs";
+            status=bad?std::wstring(winrt::to_hstring(session->error)):session->rawRetained?L"ZIP saved / extra files retained":L"Stopped   /   ZIP saved under logs";
             disabled=session->quarantined;
             if(disabled)status=L"GPU timeout. Close and restart QWFG.";
             session.reset();controls(true);
@@ -220,7 +220,7 @@ struct App {
         fill(dc,r,bg);
         for(int i=0;i<3;i++)fill(dc,box(32+i*10,29+i*4,6,30-i*4),i==1?blue:mint);
         text(dc,box(75,16,160,54),L"QWFG",large,ink);
-        text(dc,box(234,25,220,36),L"1.2.0",bold,muted);
+        text(dc,box(234,25,220,36),L"1.2.1",bold,muted);
         text(dc,box(449,25,219,36),session?L"●   SESSION ON":L"○   IDLE",bold,session?mint:muted,DT_RIGHT);
         fill(dc,box(32,80,636,1),edge);
         text(dc,box(32,97,636,23),L"Source window",bold,muted);
@@ -308,7 +308,7 @@ int gui(bool test=false){
         RECT r=app.box(0,0,700,708);
         DWORD style=WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX;
         AdjustWindowRectExForDpi(&r,style,FALSE,0,app.dpi);
-        auto h=CreateWindowExW(0,wc.lpszClassName,L"QWFG 1.2.0   /   External frame generation",
+        auto h=CreateWindowExW(0,wc.lpszClassName,L"QWFG 1.2.1   /   External frame generation",
             style,CW_USEDEFAULT,CW_USEDEFAULT,r.right-r.left,r.bottom-r.top,nullptr,nullptr,wc.hInstance,&app);
         require(h!=nullptr,"Cannot open control panel");
         app.init();

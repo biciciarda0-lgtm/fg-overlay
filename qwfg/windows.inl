@@ -115,7 +115,7 @@ struct Session {
     Event stop{true},wake;
     std::atomic<bool> done=false,quarantined=false;
     std::atomic<unsigned> hud{0};
-    bool traceWritten=false,filesOK=true;
+    bool traceWritten=false,filesOK=true,rawRetained=false;
     bool hudPlain=false; // immutable after hotkey registration, before worker start
     std::mutex mutex;
     Metrics totals;

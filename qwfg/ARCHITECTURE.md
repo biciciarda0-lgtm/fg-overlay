@@ -1,4 +1,17 @@
-# QWFG 1.2.0 · architecture
+# QWFG 1.2.1 · architecture
+
+## 1.2.1: local archive safety
+
+- No capture, interpolation, presentation or timing policy changes.
+- Validate log root/session directories; reject symlinks and Windows reparse points.
+- Refuse existing log destinations; create temporary ZIP exclusively; verify
+  opened file handles, reject linked/non-regular archive members, and flush
+  the temporary archive before committing it without overwriting.
+- Preserve changed and unknown files during cleanup. Distinguish a committed
+  ZIP with retained files from a failed ZIP. These checks are not an isolation
+  boundary against malicious same-account concurrent directory replacement.
+- Archive tests cover collisions, links (when creation is supported), preserved
+  extra files, CRC and independent ZIP extraction.
 
 ## 1.2.0: isolated clock, diagnostics and optional edge pass
 

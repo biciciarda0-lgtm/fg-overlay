@@ -74,7 +74,7 @@ struct ContentProbe {
         pending=0;
     }
     bool save(const char* name)const{
-        std::ofstream out(sessionFolder/name);
+        std::ofstream out(qw::archive::newOutput(sessionFolder,name));
         out<<"token,b_id,sampled_pixels,mae_ab,mae_ag,mae_bg,classification,edge_pixels,edge_mae_ab,edge_mae_ag,edge_mae_bg,edge_classification\n";
         uint64_t low=0,nearEndpoint=0,distinct=0;
         for(auto& row:rows){

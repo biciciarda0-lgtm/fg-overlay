@@ -1,0 +1,24 @@
+name: QWFG 1.2.1 source validation (no artifact publication)
+on:
+  push:
+    branches: [qwfg-dev-1-2-1]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - run: cmake -S qwfg -B build -A "x64,version=10.0.26100.0" -DCMAKE_REQUIRE_FIND_PACKAGE_Python3=ON
+      - run: python qwfg/security_dependency_audit.py build/_deps
+      - run: cmake --build build --config Release --parallel 2
+      - run: ctest --test-dir build -C Release --verbose --output-on-failure
+      - name: Validate isolated runtime behavior
+        shell: pwsh
+        run: ./qwfg/security_runtime_audit.ps1 -Executable build/Release/QWFG.exe
+      - name: Source-only validation summary
+        run: echo "Validation only. No executable or release artifact published."
