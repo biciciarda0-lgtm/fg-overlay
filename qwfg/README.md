@@ -1,4 +1,29 @@
-# QWFG 1.0.3.6 · Windows x64 validation candidate
+# QWFG 1.0.3.7 · Windows x64 validation candidate
+
+## 1.0.3.7 · Cadence-aware FG recovery
+
+- System WGC remains the default. Compare System WGC first; use the paced
+  capture setting only as an experiment. Faster source capture is not
+  necessarily smoother X2 output.
+- When six recent submitted requests have each used at most two-thirds of
+  their available budget (including the safety margin), a single overrun
+  allows a guarded probe after 100 ms rather than 250 ms. The cached cheap
+  cost must fit the new candidate. A repeated miss backs off to 250, 500,
+  then 1,000 ms; runs without a recent cheap history retain the existing
+  250/500/1,000 ms behavior.
+- A previously affordable cost can become too expensive when the capture
+  cadence accelerates. In that case the scheduler can re-evaluate the
+  old estimate after 250 ms rather than waiting up to one second.
+  Both cases count in `worker_recovery_probes`.
+- Native output credits, timestamp checks, real-frame deadlines, single
+  in-flight GPU job, the hard midpoint cutoff and shader paths are
+  unchanged. A probe can add GPU work; the goal is fewer unnecessary
+  skips after transient pressure, not a guarantee of more displayed FPS.
+- Compare 1.0.3.6 and 1.0.3.7 with **System WGC**, the same fixed game
+  settings and Native FG, trace and HUD off first. Check the independent
+  game FPS, generated coverage, budget skips per accepted frame and
+  present gaps. Then repeat with trace and save the CSVs. Revert if game
+  FPS, pacing or image quality worsens.
 
 ## 1.0.3.6 · Adaptive recovery and content diagnostics
 

@@ -53,7 +53,7 @@ void replay(unsigned rate,bool slowClose,bool pressure,bool slowPresent=false){
         prior=plan.realDue+(slowPresent&&i%4==1?13300:200);
         plan.result(Kind::real,Draw::ok,prior);++real;
     }
-    std::cout<<"simulated "<<(old?"1.0.3.4":"1.0.3.6")<<" source="<<rate<<" slow_close="<<slowClose
+    std::cout<<"simulated "<<(old?"1.0.3.4":"1.0.3.7")<<" source="<<rate<<" slow_close="<<slowClose
              <<" slow_present="<<slowPresent<<" pressure="<<pressure<<" real="<<real<<" fg="<<fg<<" budget="<<budget<<" pacing="<<pacing<<" late="<<late<<std::endl;
     CHECK(real==120);
     if(pressure)CHECK(fg==0&&budget>=100&&late<=4);

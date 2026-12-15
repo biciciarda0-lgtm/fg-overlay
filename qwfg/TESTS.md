@@ -196,3 +196,21 @@ Linux CI compiles the same `clock_replay.cpp` against the 1.0.1 production heade
 | 1.0.2 | 120 | 119 | 119 | 0 |
 
 These are deterministic policy counts, not hardware measurements or a replay of private logs. The duplicate, rejection, stall, WARP image and Vulkan image tests remain. Additional tests cover a 6.2 ms lead, the 8 ms boundary and its rejection one microsecond beyond, a sharp change in lead, 30 blocked real replacements, stale candidate retention, recovery and cooldown after actual midpoint losses. The Windows test simulates simultaneous producer, stop and credit events with the production wait helper. It does not create a physical swap chain.
+
+## 1.0.3.7 cadence-aware budget replay
+
+`budget_replay.cpp` runs the actual scheduler with a deterministic virtual
+clock. Linux CI also compiles the identical fixture against the pinned
+1.0.3.6 header. All non-late simulated Presents succeed; no GPU, capture,
+or display timings are measured.
+
+| Synthetic scenario (120 real tickets per run) | 1.0.3.6 midpoint tickets | 1.0.3.7 midpoint tickets | Recovery (old → new) |
+| --- | ---: | ---: | ---: |
+| Cheap 48 Hz stream, one 12 ms spike | 106 | 113 | 259 → 113 ms |
+| Cheap 72 Hz stream, one 12 ms spike | 100 | 110 | 252 → 113 ms |
+| Old 7.5 ms estimate, tighter 72 Hz cadence | 48 | 102 | 1,000 → 250 ms |
+
+The new fixture also exercises stale healthy history, repeated overload,
+a cheap estimate that cannot fit a tighter deadline, and the hard minimum
+budget. The earlier sustained overload replay remains unchanged. These
+counts are policy-level evidence only, not hardware FPS estimates.

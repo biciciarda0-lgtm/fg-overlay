@@ -212,3 +212,13 @@ six capture leases and max frame latency two are unchanged. The submitted
 worker mean excludes pre-submit attempts, while the overall worker mean
 includes them. Early active rejections and deadline misses are distinct
 counters. A rejected/cancelled job is not necessarily a failed GPU dispatch.
+
+## 1.0.3.7 budget recovery
+
+An optional early probe is permitted only after six recent low-cost
+submitted requests, with the stored cheap estimate fitting the current
+window. Its delay is 100 ms; repeated misses return to conservative
+250/500/1,000 ms backoff. A prior fitting estimate that blocks a shorter
+capture interval expires after 250 ms in that tighter window. Availability,
+output credit, clock validation, hard deadlines, and the real target
+remain mandatory. No fence/key ownership or texture transfer changes.

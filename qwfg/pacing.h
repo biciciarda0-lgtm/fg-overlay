@@ -50,7 +50,9 @@ constexpr Us minPresentGap(unsigned hz){return hz?period(hz)/2:0;}
 inline Us maxAge(Us step){return std::max<Us>(50000,2*step);}
 constexpr Us adaptiveMaxSpan=50000; // no interpolation across stalls below 20 Hz
 constexpr Us adaptiveRetry=1000000; // at most one overload probe per second
-constexpr Us transientRetry=250000; // first excursion can recover earlier
+constexpr Us transientRetry=250000; // first unqualified excursion
+constexpr Us stableRetry=100000; // one early probe after a proven cheap run
+constexpr unsigned stableSamples=6;
 constexpr Us presentHistoryAge=250000;
 inline unsigned autoCap(unsigned hz){return std::clamp((hz+1)/2,20u,144u);}
 inline Us maxLead(Us step){return std::min<Us>(8000,step/2);}
@@ -105,6 +107,8 @@ struct Plan {
     Us step,midDue=0,cutoff=0,realDue=0,expiry=0,retry=0;
     Us cost=0,costAt=0,cool=0,lastRealPresent=0;
     Us probeDelay=transientRetry,presentCost=0,presentAt=0;
+    Us healthyCost=0,sampleBudget=0;
+    unsigned healthyRun=0;
     unsigned failures=0,backoff=0;
     Frame last{}, pending{};
     Skip skip=Skip::none;
@@ -118,21 +122,37 @@ struct Plan {
         last={};pending={};mid=creditMissing=afterMid=false;
         retry=cost=cool=costAt=lastRealPresent=presentCost=presentAt=0;
         probeDelay=transientRetry;overBudget=recoveryProbe=false;
+        healthyCost=sampleBudget=0;healthyRun=0;
         failures=backoff=0;midDelayed=false;
     }
     void stop(){reset();stopped=true;}
     void sample(Us duration,Us now,Us available=0){
         if(duration<=0)return;
-        // Measure submitted request-to-completion time even after cancellation.
-        // A single transient excursion permits a probe after 250 ms. Repeated
-        // expensive measurements back off to 500 ms then 1 s. A cheap
-        // recovery measurement replaces the expired peak immediately.
+        // Keep the real deadline, credit and fence gates unchanged. After
+        // six recent low-cost samples a single spike gets one 100 ms probe;
+        // uncertain or repeated overload keeps the conservative backoff.
         if(adaptive){
-            bool expensive=duration+350>=(available>0?available:step*9/20);
+            Us budget=available>0?available:step*9/20;
+            bool expensive=duration+350>=budget;
+            bool fresh=costAt && now-costAt<transientRetry;
+            bool cheap=available>0 && duration+350<=budget*2/3;
             Us oldWindow=overBudget?probeDelay:adaptiveRetry;
             cost=now-costAt>=oldWindow||(!expensive&&overBudget)
                 ?duration:std::max(duration,cost*3/4);
-            probeDelay=expensive?(overBudget?std::min(adaptiveRetry,probeDelay*2):transientRetry):transientRetry;
+            if(expensive){
+                if(overBudget)probeDelay=std::min(adaptiveRetry,std::max(transientRetry,probeDelay*2));
+                else probeDelay=fresh&&healthyRun>=stableSamples?stableRetry:transientRetry;
+                healthyRun=0;
+                if(probeDelay!=stableRetry)healthyCost=0;
+            }else{
+                probeDelay=transientRetry;
+                if(cheap){
+                    if(!fresh||!healthyRun)healthyCost=duration;
+                    else healthyCost=std::max(duration,healthyCost*3/4);
+                    healthyRun=fresh?std::min(stableSamples,healthyRun+1):1;
+                }else{healthyRun=0;healthyCost=0;}
+            }
+            sampleBudget=budget;
             overBudget=expensive;
         }else cost=std::max(duration,cost*3/4);
         costAt=now;
@@ -197,16 +217,26 @@ struct Plan {
             if(earliest>=cutoff){skip=Skip::pacing;return Admission::pressure;}
             if(earliest>midDue){midDue=earliest;midDelayed=true;}
         }
+        const Us available=cutoff-now;
         Us window=adaptive?(overBudget?probeDelay:adaptiveRetry):350000;
+        // A cost measured under a longer source interval can eclipse a
+        // tighter interval even without an overrun in its original job.
+        // Re-evaluate once after 250 ms instead of suppressing it for 1 s.
+        const bool tighter=adaptive&&!overBudget&&sampleBudget>available&&cost+350>=available;
+        if(tighter)window=transientRetry;
+        // Only use the faster post-spike probe if the previous cheap run
+        // would fit the current deadline. No deadline is extended.
+        if(adaptive&&overBudget&&window==stableRetry&&healthyCost+350>=available)
+            window=transientRetry;
         Us estimate=now-costAt<window ? cost : 0;
-        if(now+std::max<Us>(800,estimate+350)>=cutoff){skip=Skip::budget;return Admission::budget;}
+        if(available<=std::max<Us>(800,estimate+350)){skip=Skip::budget;return Admission::budget;}
         // A long draw can occupy the presenter through the next real target
         // even when interpolation itself is cheap. Never move the real target.
         if(adaptive&&presentAt&&now-presentAt<presentHistoryAge&&
            std::max(midDue,now+std::max<Us>(800,estimate+350))+presentCost>=targetReal){
             skip=Skip::presentPressure;return Admission::pressure;
         }
-        recoveryProbe=adaptive&&overBudget&&cost&&now-costAt>=window;
+        recoveryProbe=adaptive&&(overBudget||tighter)&&cost&&now-costAt>=window;
         realDue=targetReal;
         mid=true;
         return Admission::generate;
