@@ -1,4 +1,24 @@
-# QWFG 1.1.0 Alpha 2 · validation
+# QWFG 1.1.0 Alpha 2.1 · validation
+
+## Alpha 2.1 irregular-cadence deadline guard
+
+At 30 FPS, 144 Hz WGC can alternate about 20.8 and 41.7 ms. A2 schedules a real after 3/4 of the last interval, so a shorter following arrival may replace it despite a successful generated frame. The new independent input history bounds unusually long real deadlines without extending the FG cutoff. Legacy, A1.1 Stable and A2 are unchanged controls.
+
+A deterministic event-based replay uses 600 inputs, finite 0.5 ms draws, synthetic 1.5–2.1 ms worker service, 4 ms capture lead, and independent next-arrival events. No physical GPU or scanout is simulated.
+
+| Workload | Real A2 → A2.1 | FG A2 → A2.1 | Replaced A2 → A2.1 |
+|---|---:|---:|---:|
+| 30 FPS irregular | 360 → 599 | 359 → 598 | 240 → 1 |
+| 48 FPS uniform | 600 → 600 | 599 → 599 | 0 → 0 |
+| 48 FPS with spikes | 600 → 600 | 563 → 563 | 0 → 0 |
+| 30 FPS uniform | 600 → 600 | 599 → 599 | 0 → 0 |
+| Irregular 30 FPS with spikes | 360 → 599 | 359 → 586 | 240 → 1 |
+
+In the irregular clean case, mean real age increases 9.047 → 13.565 ms because more real frames are actually presented; attempt-gap p95 decreases 48.380 → 36.538 ms. Do not interpret this as lower physical input latency. A local replay of 442 normalized timestamp/admission records from the in-game 30 FPS test, with modeled worker and draw costs (not real GPU timings), obtained 289 → 432 real and 274 → 392 FG, 153 → 10 replacements. No private raw log is committed. The 47 FPS region of 1894 inputs yielded 1866 → 1890 real, 1858 → 1877 FG; both replay estimates can differ materially from hardware. Adversarial source transitions, bounded history reset, slow draw and 60/120/165 Hz cases are covered by the new test. Use CTest cadence_guard or build and run cadence_guard_replay.cpp directly.
+
+Hardware acceptance: retest uncapped and 30-limited identical gameplay at 144 Hz, Native + System WGC trace, comparing Alpha 2 versus Alpha 2.1; examine source FPS, real replacements, actual FG/real, submit gap p95/p99 and latency tradeoff. The deadline guard cannot forecast surprise arrivals or guarantee a free presentation credit. A real may still be legitimately dropped under pressure.
+
+## Alpha 2 original validation
 
 ## Synthetic policy results
 
