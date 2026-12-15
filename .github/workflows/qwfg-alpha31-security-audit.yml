@@ -1,0 +1,44 @@
+name: Security audit - original Alpha 3.1 artifact
+on:
+  push:
+    branches: [qwfg-security-audit-alpha31]
+    paths: ['.github/workflows/qwfg-alpha31-security-audit.yml']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Fetch original artifact without executing it
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/qwfg-audit"
+          cd "$RUNNER_TEMP/qwfg-audit"
+          curl --fail --silent --show-error --location --retry 2 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/biciciarda0-lgtm/fg-overlay/actions/artifacts/16895611284/zip" -o original.zip
+          printf '%s  %s\n' 82db898385c73ff0ec401b7e2fc7ac4510a4f51b472aa08efae6a31a66e75d85 original.zip | sha256sum --check
+          unzip -p original.zip QWFG.exe > QWFG.exe
+          printf '%s  %s\n' ecdfd9816194f9f05ff90c854ede008a76c58b6c526675c380765081d549449e QWFG.exe | sha256sum --check
+      - name: Install official Ubuntu ClamAV packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install --no-install-recommends -y clamav clamav-freshclam
+      - name: Update antivirus signatures
+        run: |
+          set -euo pipefail
+          sudo systemctl stop clamav-freshclam || true
+          sudo freshclam --stdout
+          clamscan --version
+          ls -lh /var/lib/clamav
+      - name: Scan the original archive and original executable (do not run)
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/qwfg-audit"
+          clamscan --infected --archive-verbose original.zip QWFG.exe
