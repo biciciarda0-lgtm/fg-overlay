@@ -1,4 +1,4 @@
-# QWFG 1.0.0 validation
+# QWFG 1.0.1 validation
 
 ## Automated checks
 
@@ -49,3 +49,17 @@ Before timing, the diagnostic alone reads back the generated image. Static mean 
 | Capture only | | | | | n/a | |
 | Real only | | | | | | |
 | X2 | | | | | | |
+
+## Capture regression replay in 1.0.1
+
+Linux CI compiles the same `replay_test.cpp` twice. The baseline includes the actual `pacing.h` from tag `qwfg-v1.0.0` at `f4131e2fb238828fbb44fb453a229281434455b4`. CTest includes the current header on Windows and Linux. For each cap, feed 120 uniformly spaced valid timestamps and repeat each stamp zero, one or three times before the next unique stamp. The worker is immediately ready, refresh is 144 Hz and every attempted Present succeeds. Counters advance only through the production action/result path. These are simulated ticket counts, not physical FPS or scanout.
+
+| Repeats after each valid frame at 60 Hz | 1.0.0 real / mid | 1.0.1 real / mid | Rejects in each | Final serial, old → new |
+| --- | --- | --- | --- | --- |
+| 0 | 120 / 119 | 120 / 119 | 0 | 120 → 120 |
+| 1 | 120 / 0 | 120 / 119 | 120 | 240 → 120 |
+| 3 | 120 / 0 | 120 / 119 | 360 | 480 → 120 |
+
+Both builds give the same respective rows at caps 30 and 72. The original gap on a rejected sample explains lost midpoints in this trace. It does not establish the distribution of rejection reasons on hardware.
+
+Additional tests cover conversion of 100 ns ticks and QPC frequencies, adjacent duplicates and reordering, large backwards steps, bounded positive lead, an old burst, cap phase, a lost focus epoch, return from prolonged stalls and clock fallback. A 144 Hz callback stream with arrival jitter simulates ten seconds of real-only output at each cap. It yields 300, 600 and 720 successful tickets. Retry tests require a busy midpoint to yield at its cutoff even if its retry time is later. WARP also rejects an expired capture before issuing a copy.

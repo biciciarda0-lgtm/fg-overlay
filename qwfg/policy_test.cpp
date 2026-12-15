@@ -34,7 +34,94 @@ void replay(unsigned cap,unsigned hz){
     VERIFY(real==120 && synth==(2*cap<=hz?119u:0u));
     std::cout<<"jitter cap="<<cap<<" hz="<<hz<<" real="<<real<<" midpoint="<<synth<<"\n";
 }
+void capturePolicy(unsigned cap){
+    using T=Source::Take;
+    using R=Source::Reject;
+    Source s(cap);
+    const Us step=s.interval;
+    VERIFY(s.accept(start,start)==T::frame);
+    Us phase=s.target;
+    for(int i=0;i<8;++i){
+        VERIFY(s.accept(start,start+50)==T::invalid&&s.reason==R::duplicate);
+        VERIFY(s.accept(start-50,start+100)==T::invalid&&s.reason==R::backward);
+    }
+    VERIFY(s.accept(start+step/3,start+step/3)==T::limited);
+    VERIFY(s.target==phase&&s.serial==1);
+    VERIFY(s.accept(start+step,start+step+500)==T::frame&&s.serial==2&&s.trusted);
+    phase=s.target;
+    VERIFY(s.accept(start-500000,start+step)==T::invalid&&s.reason==R::backward);
+    VERIFY(s.accept(0,start+step)==T::invalid&&s.reason==R::zero);
+    VERIFY(s.accept(start+step+maxLead(step)+1,start+step)==T::invalid&&s.reason==R::future);
+    VERIFY(s.target==phase&&s.serial==2);
+    VERIFY(s.accept(start+2*step,start+2*step)==T::frame&&s.serial==3&&s.trusted);
+    Us t=start+500000;
+    for(int i=0;i<3;++i){
+        VERIFY(s.accept(t-100000+i,t)==T::invalid&&s.reason==R::old);
+    }
+    VERIFY(s.accept(t,t)==T::frame&&s.jumped&&!s.trusted&&s.serial==5);
+    Plan p(cap,144,true);
+    auto admit=[&](Us stamp,Us arrival){
+        return p.take({s.serial,stamp,arrival,s.trusted},arrival,true);
+    };
+    VERIFY(admit(t,t)==Admission::seed);
+    p.result(Kind::real,Draw::ok,t);
+    t+=step;
+    VERIFY(s.accept(t,t)==T::frame&&s.trusted);
+    VERIFY(admit(t,t)==Admission::cadence&&p.skip==Skip::clock);
+    p.result(Kind::real,Draw::ok,t);
+    t+=step;
+    VERIFY(s.accept(t,t)==T::frame&&admit(t,t)==Admission::generate);
+    p.reset();s.gap();s.gap();
+    t+=step;
+    Us early=t-3000;
+    VERIFY(s.accept(t,early)==T::frame&&!s.trusted&&s.serial==9);
+    VERIFY(admit(t,early)==Admission::seed);
+    VERIFY(p.action(t-1,0)==Kind::wait&&p.action(t,0)==Kind::real);
+    p.result(Kind::real,Draw::ok,t);
+    t+=step;
+    VERIFY(s.accept(t,t-500)==T::frame&&s.trusted);
+    VERIFY(admit(t,t-500)==Admission::cadence&&p.skip==Skip::clock);
+    VERIFY(p.action(t-1,0)==Kind::wait&&p.action(t,0)==Kind::real);
+    p.result(Kind::real,Draw::ok,t);
+    VERIFY(!inFocusEpoch({8,t,t-2000},t-1000));
+    VERIFY(!inFocusEpoch({8,t-2000,t},t-1000));
+    VERIFY(inFocusEpoch({8,t,t},t));
+    VERIFY(!hideIdle(t,t+190000)&&hideIdle(t,t+260000));
+    t+=300000;
+    VERIFY(s.accept(t,t)==T::frame&&s.jumped);
+    VERIFY(admit(t,t)==Admission::cadence&&p.skip==Skip::sequence);
+    VERIFY(p.action(t,9)==Kind::real);
+    p.result(Kind::real,Draw::ok,t);
+    t+=step;
+    VERIFY(s.accept(t,t)==T::frame&&admit(t,t)==Admission::generate);
+    // Lost worker, no result by cutoff. The real remains independent.
+    VERIFY(p.action(p.cutoff,0)==Kind::real);
+    p.result(Kind::real,Draw::ok,p.cutoff);
+    VERIFY(p.action(p.cutoff+100,s.serial)==Kind::wait);
+    // Jittered 144 Hz callbacks with a lower source limiter. Only successful
+    // real tickets count, and intermediate capped callbacks preserve phase.
+    Source stream(cap);
+    Plan real(cap,144,false);
+    unsigned shown=0;
+    for(unsigned i=0;i<1440;++i){
+        Us stamp=start+(Us(i)*1000000)/144;
+        Us arrival=stamp+600+(i%5)*100;
+        auto r=stream.accept(stamp,arrival);
+        if(r==T::limited)continue;
+        VERIFY(r==T::frame);
+        auto a=real.take({stream.serial,stamp,arrival},arrival,true);
+        VERIFY(a==(shown?Admission::refresh:Admission::seed));
+        VERIFY(real.action(arrival,0)==Kind::real);
+        real.result(Kind::real,Draw::ok,arrival);
+        ++shown;
+    }
+    VERIFY(shown==cap*10&&stream.serial==shown);
+}
 int main(){
+    VERIFY(wgcUs(10000019)==1000001);
+    VERIFY(qpcUs(10000019,10000000)==wgcUs(10000019));
+    VERIFY(qpcUs(24000000000012LL,24000000)==1000000000000LL);
+    for(auto cap:{30u,60u,72u})capturePolicy(cap);
     for(auto cap:{30u,60u,72u})for(auto hz:{60u,120u,144u})replay(cap,hz);
     Plan p(60,144,true);
     auto take=[&](Id id,bool free=true){
@@ -62,10 +149,10 @@ int main(){
     Us t=p.midDue;
     for(int ms:{1,2,4}){
         p.result(Kind::mid,Draw::drawing,t);
-        VERIFY(p.action(t+ms*1000-1,14)==Kind::wait);
+        VERIFY(p.action(std::min(t+ms*1000,p.cutoff)-1,14)==Kind::wait);
         t+=ms*1000;
     }
-    VERIFY(p.action(t,14)==Kind::real);
+    VERIFY(t>p.cutoff&&p.action(p.cutoff,14)==Kind::real&&p.retry==0);
     p.result(Kind::real,Draw::ok,t);
     p.reset(); // resize/focus invalidates both halves, even if GPU completes
     VERIFY(p.action(t,14)==Kind::wait);

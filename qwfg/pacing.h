@@ -9,9 +9,11 @@
 namespace qw {
 using Us=int64_t; // QPC microseconds, including projected WGC SystemRelativeTime
 using Id=uint64_t;
-struct Frame { Id id{}; Us source{}, arrival{}; };
+struct Frame { Id id{}; Us source{}, arrival{}; bool trusted=true; };
 enum class Kind {wait, real, mid, expired};
 enum class Admission {seed, pressure, cadence, refresh, budget, generate, stale};
+enum class Skip {none,replace,worker,credit,retry,cooldown,sequence,sourceFast,sourceSlow,
+                 hostFast,hostSlow,budget,clock,count};
 enum class Draw {ok, credit, drawing, late};
 constexpr Us period(unsigned hz){return (1000000+hz/2)/hz;}
 inline bool doubleRate(unsigned cap,unsigned refresh){
@@ -34,20 +36,49 @@ struct Publication {
         return true;
     }
 };
+// SystemRelativeTime is a WinRT TimeSpan (100 ns), already on the QPC clock.
+// Bound modest positive skew by deferring the real, never shifting the clock.
+inline Us qpcUs(Us ticks,Us freq){
+    return ticks/freq*1000000+(ticks%freq)*1000000/freq;
+}
+inline Us wgcUs(Us ticks){return ticks/10;}
+inline Us maxAge(Us step){return std::max<Us>(50000,2*step);}
+inline Us maxLead(Us step){return std::min<Us>(8000,step/2);}
+inline bool inFocusEpoch(const Frame& f,Us since){return f.source>=since && f.arrival>=since;}
+inline bool hideIdle(Us last,Us now){return last && now-last>=250000;}
 struct Source {
-    Us interval, last=0, target=0;
+    Us interval,last=0,target=0,accepted=0;
     Id serial=0;
-    explicit Source(unsigned cap):interval(period(cap)){}
-    void gap(){target=0; ++serial;}
+    bool interrupted=false,trusted=true,jumped=false;
     enum class Take {frame,invalid,limited};
+    enum class Reject {none,zero,duplicate,backward,future,old};
+    Reject reason=Reject::none;
+    unsigned bad=0;
+    explicit Source(unsigned cap):interval(period(cap)){}
+    void gap(){interrupted=true;target=0;}
+    Take reject(Reject why){
+        reason=why;
+        if(why!=Reject::duplicate && why!=Reject::backward && bad<3)++bad;
+        return Take::invalid;
+    }
     Take accept(Us stamp,Us now){
-        if(stamp<=0 || stamp<=last || stamp>now+1000 ||
-           now-stamp>std::max<Us>(50000,2*interval)){
-            gap();return Take::invalid;
-        }
+        reason=Reject::none;jumped=false;
+        // Never let a rejected timestamp poison the watermark or cap phase.
+        if(stamp<=0)return reject(Reject::zero);
+        if(stamp==last)return reject(Reject::duplicate);
+        if(stamp<last)return reject(Reject::backward);
+        if(stamp>now+maxLead(interval))return reject(Reject::future);
+        if(now-stamp>maxAge(interval))return reject(Reject::old);
         last=stamp;
         if(target && stamp+interval/12<target)return Take::limited;
-        // Keep phase under small jitter, never catch up in a burst after a stall.
+        // Only a confirmed break in accepted timestamps or a lost lease/focus
+        // creates a sequence hole. Never replay old frames after a clock jump.
+        jumped=accepted && stamp-accepted>interval*3/2;
+        if(jumped)target=0;
+        if(serial && (jumped||interrupted))++serial;
+        interrupted=false;
+        trusted=stamp<=now+1000 && bad<3;
+        bad=0;accepted=stamp;
         if(!target || stamp-target>=interval/2)target=stamp;
         target+=interval;
         ++serial;
@@ -62,6 +93,7 @@ struct Plan {
     Us cost=0,costAt=0,cool=0;
     unsigned failures=0,backoff=0;
     Frame last{}, pending{};
+    Skip skip=Skip::none;
     bool mid=false,creditMissing=false,enabled,stopped=false,afterMid=false;
     explicit Plan(unsigned cap,unsigned hz,bool x2):
         step(period(cap)),enabled(x2&&doubleRate(cap,hz)){}
@@ -78,22 +110,36 @@ struct Plan {
         if(++failures>=2)cool=now+std::max<Us>(100000,step*4);
     }
     Admission take(Frame f,Us now,bool workerFree){
-        if(stopped||!f.id||f.source<=0||f.source>now+1000||
-           now-f.source>std::max<Us>(50000,step*2)||
+        skip=Skip::none;
+        if(stopped||!f.id||f.source<=0||f.source>now+maxLead(step)||
+           now-f.source>maxAge(step)||
            f.id<=std::max(last.id,pending.id)||f.source<=std::max(last.source,pending.source))
             return Admission::stale;
         bool replacing=pending.id!=0;
-        if(replacing)pressure(now);
+        if(replacing){
+            if(mid)retry=backoff=0; // a midpoint retry must not delay a new real
+            pressure(now);
+        }
         pending=f;mid=afterMid=false;
-        expiry=f.source+std::max<Us>(50000,step*2);
-        realDue=now;
+        expiry=f.source+maxAge(step);
+        realDue=std::max(now,f.source);
         if(!last.id)return Admission::seed;
         if(!enabled)return Admission::refresh;
-        if(replacing || !workerFree || creditMissing || retry>now || now<cool)return Admission::pressure;
+        if(replacing)skip=Skip::replace;
+        else if(!workerFree)skip=Skip::worker;
+        else if(creditMissing)skip=Skip::credit;
+        else if(retry>now)skip=Skip::retry;
+        else if(now<cool)skip=Skip::cooldown;
+        if(skip!=Skip::none)return Admission::pressure;
         Us delta=f.source-last.source;
         Us host=f.arrival-last.arrival;
-        if(f.id!=last.id+1 || delta<step*2/3 || delta>step*3/2 ||
-           host<step/2 || host>step*7/4)return Admission::cadence;
+        if(!f.trusted||!last.trusted)skip=Skip::clock;
+        else if(f.id!=last.id+1)skip=Skip::sequence;
+        else if(delta<step*2/3)skip=Skip::sourceFast;
+        else if(delta>step*3/2)skip=Skip::sourceSlow;
+        else if(host<step/2)skip=Skip::hostFast;
+        else if(host>step*7/4)skip=Skip::hostSlow;
+        if(skip!=Skip::none)return Admission::cadence;
         // Base pacing on the source interval. Bound host lag and compressed
         // callbacks. Leave room for real even on a late or jittery tick.
         Us span=std::min({step,delta,host});
@@ -101,13 +147,13 @@ struct Plan {
         midDue=anchor+span/4;
         cutoff=midDue+span/5;
         Us estimate=now-costAt<350000 ? cost : 0;
-        if(now+std::max<Us>(800,estimate+350)>=cutoff)return Admission::budget;
+        if(now+std::max<Us>(800,estimate+350)>=cutoff){skip=Skip::budget;return Admission::budget;}
         realDue=midDue+span/2;
         mid=true;
         return Admission::generate;
     }
     void dropMid(Us now){
-        if(mid){pressure(now);mid=false;realDue=now;}
+        if(mid){pressure(now);mid=false;retry=backoff=0;realDue=std::max(now,pending.source);}
     }
     void grant(){creditMissing=false;}
     Kind action(Us now,Id completed){

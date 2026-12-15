@@ -147,10 +147,10 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
     Us start=nowUs(),lastReport=start,lastSuccess=0,nextCheck=0;
     bool active=false;
     Us validFrom=0;
-    auto reset=[&](){
+    auto resetFocus=[&](){
         worker.cancel();validFrom=nowUs();display.hide();p.reset();previous.reset();current.reset();s.take();
         lastSuccess=0;
-        s.count([](Metrics& m){m.last=0;++m.paused;});
+        s.count([](Metrics& m){m.last=0;++m.paused;++m.focusReset;});
     };
     while(s.running()){
         MSG msg{};
@@ -171,17 +171,22 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
             }
         }
         if(!focused(s.cfg.target)){
-            if(active){reset();active=false;}
+            if(active){resetFocus();active=false;}
             s.state(L"Paused  /  focus the selected window");
             display.grant.wait(s,p,nullptr,timer.get());continue;
         }
         if(!active){active=true;validFrom=nowUs();s.state(L"Active  /  waiting for source");}
-        if(lastSuccess&&now-lastSuccess>std::max<Us>(150000,p.step*4)){
-            reset();s.state(L"Output hidden  /  waiting for fresh frames");
+        now=nowUs();
+        // Hiding a stalled surface is not a focus epoch change. In particular,
+        // never throw away the first fresh lease waiting after a long stall.
+        if(hideIdle(lastSuccess,now)){
+            display.hide();lastSuccess=0;
+            s.count([](Metrics& m){++m.idleHide;});
+            s.state(L"Output hidden  /  waiting for fresh frames");
         }
         auto next=s.take();
-        if(next&&next->frame.source<validFrom){
-            next.reset();s.count([](Metrics& m){++m.stale;});
+        if(next&&!inFocusEpoch(next->frame,validFrom)){
+            next.reset();s.count([](Metrics& m){++m.stale;++m.preFocus;});
         }
         Id ready=worker.poll(p,now);
         if(next&&!show){
@@ -200,7 +205,8 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                 if(decision==Admission::stale){++m.stale;return;}
                 m.abandoned+=replacing;
                 if(decision==Admission::generate)++m.jobs;
-                else if(decision!=Admission::seed&&decision!=Admission::refresh)++m.skipped;
+                else if(decision==Admission::seed)++m.seeds;
+                else if(p.skip!=Skip::none){++m.skipped;++m.skip[size_t(p.skip)];}
             });
         }
         if(current&&!s.newer()){
@@ -208,7 +214,7 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
             auto kind=p.action(nowUs(),ready);
             if(wasMid&&!p.mid){worker.cancel();s.count([](Metrics& m){++m.late;});}
             if(kind==Kind::expired){
-                s.count([](Metrics& m){++m.stale;});current.reset();
+                s.count([](Metrics& m){++m.stale;++m.expiredReal;});current.reset();
             }else if(kind==Kind::mid||kind==Kind::real){
                 bool mid=kind==Kind::mid;
                 auto* texture=mid?worker.gpu->result.get():current->tex.get();
@@ -224,8 +230,10 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                         if(m.last)m.gap.add((end-m.last)/1e3);
                         m.last=end;
                     });
+                    bool clockFallback=!current->frame.trusted||p.skip==Skip::clock;
                     if(!mid)previous=std::move(current);
-                    s.state(p.enabled?L"Active  /  X2 interpolation":
+                    s.state(p.enabled&&clockFallback?L"Real only  /  checking capture clock":
+                        p.enabled?L"Active  /  X2 interpolation":
                         s.cfg.mode==Mode::real?L"Active  /  real only":L"Real only  /  refresh below X2 target");
                 }else if(result==Draw::late){
                     s.count([&](Metrics& m){if(mid)++m.late;else ++m.stale;});
@@ -254,9 +262,10 @@ void runSession(Session& s){
     HMONITOR mon=MonitorFromWindow(s.cfg.target.hwnd,MONITOR_DEFAULTTONEAREST);
     unsigned hz=refresh(mon);
     s.count([&](Metrics& m){m.hz=hz;});
-    report("QWFG 1.0.0 start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
+    report("QWFG 1.0.1 start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
         " adapter=",winrt::to_string(s.cfg.adapter)," dimensions=",g.w,"x",g.h,
-        " cap=",s.cfg.cap," hz=",hz," mode=",int(s.cfg.mode));
+        " cap=",s.cfg.cap," hz=",hz," mode=",s.cfg.mode==Mode::x2?"X2":s.cfg.mode==Mode::preview?"preview":
+        s.cfg.mode==Mode::real?"real_only":"capture_only"," qpc_hz=",qpcFrequency()," wgc_tick_ns=100");
     Worker worker(s,g);
     if((s.cfg.mode==Mode::x2||s.cfg.mode==Mode::preview)&&doubleRate(s.cfg.cap,hz)){
         worker.gpu=std::make_unique<Interop>();
@@ -285,14 +294,18 @@ void warpTest(){
     Graphics g;g.w=128;g.h=96;
     hr(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,
         nullptr,0,D3D11_SDK_VERSION,g.dev.put(),nullptr,g.ctx.put()),"WARP device");
+    g.ctx.as<ID3D11Multithread>()->SetMultithreadProtected(TRUE);
     auto src=g.texture();
     std::vector<uint32_t> pattern(g.w*g.h);
     for(unsigned i=0;i<pattern.size();i++)pattern[i]=0xff000000|(i*7919&0x00ffffff);
     g.ctx->UpdateSubresource(src.get(),0,nullptr,pattern.data(),g.w*4,0);
     CapturePool pool(g);
+    CopyTiming cost;
+    require(!pool.publish(src.get(),{},cost,nowUs()-1)&&cost.expired,"Expired copy submitted");
+    cost={};
     std::array<Real,6> held;
-    for(unsigned i=0;i<6;++i)held[i]=pool.publish(src.get(),{i+1,100,100});
-    require(!pool.publish(src.get(),{}),"Pool grew past six slots");
+    for(unsigned i=0;i<6;++i)held[i]=pool.publish(src.get(),{i+1,100,100},cost,INT64_MAX);
+    require(!pool.publish(src.get(),{},cost,INT64_MAX),"Pool grew past six slots");
     // Offline-only WARP readback verifies the same bounded capture copy.
     D3D11_TEXTURE2D_DESC d{};src->GetDesc(&d);
     d.Usage=D3D11_USAGE_STAGING;d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
@@ -307,7 +320,7 @@ void warpTest(){
     g.ctx->Unmap(staging.get(),0);
     require(same,"Capture copy mismatch");
     held[0].reset();
-    require(bool(pool.publish(src.get(),{})),"Completed slot was not recycled");
+    require(bool(pool.publish(src.get(),{},cost,INT64_MAX)),"Completed slot was not recycled");
     // Two independent WARP devices exercise the actual NT-handle and
     // keyed output consumer. No physical D3D11/Vulkan interop is implied.
     com_ptr<ID3D11Device> peer;

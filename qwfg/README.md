@@ -1,4 +1,4 @@
-# QWFG 1.0.0 · Windows x64 validation candidate
+# QWFG 1.0.1 · Windows x64 validation candidate
 
 External X2 interpolation for one selected SDR window. The goal is an ordered stream of real frames with a generated midpoint between adjacent frames. **Game testing is still required.** Successful overlay Presents can include identical images. Neither their count nor a compute benchmark measures game FPS or scanout.
 
@@ -21,11 +21,20 @@ QWFG reads the configured Windows display frequency, allowing 1 Hz for fractiona
 
 ## Read the results
 
-The panel shows cumulative capture and successful Present counts with session mean durations. A dash means no sample. The local **qwfg.log** records aggregate totals approximately every ten seconds and on orderly stop. Use differences of consecutive counts over elapsed time. Do not sum cumulative totals. Idle and paused time count. Each timing triple is count / mean / peak in milliseconds. A missing duration is -1. Logs restart at about 2 MB. No window titles, pixels or telemetry are recorded.
+The panel shows cumulative capture and successful Present counts with session mean durations. A dash means no sample. The local **qwfg.log** records aggregate totals approximately every ten seconds and on orderly stop. Use differences of consecutive counts over elapsed time. Do not sum cumulative totals. Idle and paused time count. Timing triples are count / mean / peak in milliseconds. A missing duration is -1. Signed clock ranges are count / minimum / mean / maximum, with a dash for empty ranges. Logs restart at about 2 MB. No window titles, pixels or telemetry are recorded.
 
 - WGC counts dequeued frames. Accepted counts follow timestamp, focus, source cap and pool checks. Mailbox replacements and abandoned real tickets are separate.
 - Jobs, completed GPU calls and successful generated Presents are different counts. A generated slot may show an endpoint on static content, cuts or motion failures. Late, skipped and expired work never increments successful Presents.
 - Capture copy and back-buffer copy are host submission durations. Vulkan timestamps cover interpolation including its output blit. Submit/fence wall time includes queue contention. Worker time also includes interop. These measures overlap. Present call time excludes waiting for a credit. Real and midpoint ages use WGC QPC times, with the midpoint time halfway between inputs.
 - The game may slow down or exhibit ghosting, especially during camera movement, occlusion, HUD changes or cuts. No game motion vectors or depth are available. The validation target is less than 10% game FPS loss. Physical performance, visual quality and compatibility remain unverified.
+
+## Diagnose a burst or freeze
+
+Start with the same cap and resolution in Capture only, Real only, then X2. Keep focus on the game. Inspect the final session line in **qwfg.log** for each mode. A successful capture-only run has zero Presents and jobs. Real-only has zero generated Presents and jobs. In X2, the clock warning means real-only fallback until a trusted pair is available.
+
+- `WGC = drained_extra + focus_discard + evaluated`. Only the newest frame in each batch is evaluated in focus. `invalid_stamp` separates zero/nonpositive, duplicate, backward, future and old in that order. A repeated old timestamp counts once per evaluation as a duplicate. `raw_age` is host minus WGC time for positive evaluated stamps. Negative values mean the stamp leads. Compare `raw_delta` with local `arrival_delta` for successive focused evaluations. No offset is applied.
+- `limited` records cap drops. `pool_busy`, `copy_expired` and `copy_focus_lost` separate ownership failures. `accepted` counts distinct timestamps published to the mailbox. Different timestamps can still have identical pixels. `lead_over_1ms` and `clock_real_only` describe subsets of accepted frames.
+- `capture_copy_host` now covers attempted ownership copies, including failed attempts. Check `surface`, `context_enter`, `pool_query`, `copy_end` and `frame_close` for spikes. `drain` and `capture_flush` are separate. These are host durations. Context entry includes time waiting on the D3D11 runtime lock. The counters do not identify the cause of a driver stall.
+- `focus_reset` counts focus losses. `idle_hide` counts prolonged output gaps without clearing the mailbox. `source_gap` marks a large timestamp step. The `skip_*` counts partition admission skips by the first failing guard, including source/arrival cadence, sequence, clock, output pressure, worker availability and budget. A skipped job is distinct from a submitted job missing its deadline.
 
 See [TESTS.md](TESTS.md) for the offline benchmark, manual A/B procedure and log sharing. [ARCHITECTURE.md](ARCHITECTURE.md) describes synchronization, limitations and the upstream fix. The wrapper and adapted LarpFG code are MIT licensed. ZeroFG and Vulkan headers use Apache-2.0. See LICENSE, NOTICE and licenses/.

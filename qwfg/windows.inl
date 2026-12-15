@@ -11,10 +11,13 @@ struct Apartment {
 void hr(HRESULT rc,const char* op){
     if(FAILED(rc))throw std::runtime_error(std::string(op)+" HRESULT="+std::to_string(uint32_t(rc)));
 }
-Us nowUs(){
+Us qpcFrequency(){
     static const auto freq=[](){LARGE_INTEGER f;QueryPerformanceFrequency(&f);return f.QuadPart;}();
+    return freq;
+}
+Us nowUs(){
     LARGE_INTEGER t; QueryPerformanceCounter(&t);
-    return t.QuadPart/freq*1000000+(t.QuadPart%freq)*1000000/freq;
+    return qpcUs(t.QuadPart,qpcFrequency());
 }
 struct Event {
     winrt::handle h;
@@ -50,7 +53,27 @@ struct Average {
 std::ostream& operator<<(std::ostream& o,const Average& a){
     return o<<a.n<<"/"<<a.mean()<<"/"<<(a.n?a.peak:-1.);
 }
+struct Range {
+    uint64_t n=0;
+    double sum=0,lo=0,hi=0;
+    void add(Us us){
+        double v=us/1000.;
+        if(!n||v<lo)lo=v;
+        if(!n||v>hi)hi=v;
+        ++n;sum+=v;
+    }
+};
+std::ostream& operator<<(std::ostream& o,const Range& r){
+    if(!r.n)return o<<"0/-/-/-";
+    return o<<r.n<<"/"<<r.lo<<"/"<<r.sum/r.n<<"/"<<r.hi;
+}
 struct Metrics {
+    uint64_t drained=0,evaluated=0,unfocused=0,focusReset=0,idleHide=0,preFocus=0;
+    uint64_t duplicate=0,backward=0,zero=0,future=0,old=0,lead=0,untrusted=0,jumps=0;
+    uint64_t expiredCopy=0,lostFocus=0,seeds=0,expiredReal=0;
+    std::array<uint64_t,size_t(Skip::count)> skip{};
+    Range rawAge,rawDelta,arrivalDelta;
+    Average drain,surface,waitContext,queryCall,copyCall,close;
     uint64_t captured=0,accepted=0,limited=0,invalid=0,busy=0,replaced=0;
     uint64_t jobs=0,completed=0,real=0,mid=0,late=0,skipped=0,stale=0,abandoned=0;
     uint64_t noCredit=0,drawing=0,cached=0,paused=0;
@@ -95,11 +118,25 @@ void summary(Session& s,Us start,const char* label){
     report(std::fixed,std::setprecision(3),label," seconds=",(nowUs()-start)/1e6,
         " hz=",m.hz," WGC=",m.captured," accepted=",m.accepted," limited=",m.limited,
         " invalid_stamp=",m.invalid," pool_busy=",m.busy," mailbox_replaced=",m.replaced,
+        " drained_extra=",m.drained," evaluated=",m.evaluated," focus_discard=",m.unfocused,
+        " zero=",m.zero," duplicate=",m.duplicate," backward=",m.backward," future=",m.future," old=",m.old,
+        " lead_over_1ms=",m.lead," clock_real_only=",m.untrusted," source_gap=",m.jumps,
+        " copy_expired=",m.expiredCopy," copy_focus_lost=",m.lostFocus,
+        " focus_reset=",m.focusReset," idle_hide=",m.idleHide," pre_focus=",m.preFocus,
+        " seeds=",m.seeds," expired_real=",m.expiredReal,
         " jobs=",m.jobs," completed=",m.completed," cached_A=",m.cached,
         " real_present=",m.real," generated_present=",m.mid," late_mid=",m.late,
         " admission_skip=",m.skipped," stale=",m.stale," replaced_real=",m.abandoned,
         " no_credit=",m.noCredit," still_drawing=",m.drawing," pauses=",m.paused,
-        " [n/mean/peak_ms] WGC_age=",m.age," capture_copy_host=",m.copy," shared_flush=",m.flush,
+        " skip_replace=",m.skip[size_t(Skip::replace)]," skip_worker=",m.skip[size_t(Skip::worker)],
+        " skip_credit=",m.skip[size_t(Skip::credit)]," skip_retry=",m.skip[size_t(Skip::retry)],
+        " skip_cooldown=",m.skip[size_t(Skip::cooldown)]," skip_id=",m.skip[size_t(Skip::sequence)],
+        " skip_source_fast=",m.skip[size_t(Skip::sourceFast)]," skip_source_slow=",m.skip[size_t(Skip::sourceSlow)],
+        " skip_host_fast=",m.skip[size_t(Skip::hostFast)]," skip_host_slow=",m.skip[size_t(Skip::hostSlow)],
+        " skip_budget=",m.skip[size_t(Skip::budget)]," skip_clock=",m.skip[size_t(Skip::clock)],
+        " [n/min/mean/max_ms] raw_age=",m.rawAge," raw_delta=",m.rawDelta," arrival_delta=",m.arrivalDelta,
+        " [n/mean/peak_ms] drain=",m.drain," surface=",m.surface," context_enter=",m.waitContext,
+        " pool_query=",m.queryCall," copy_end=",m.copyCall," frame_close=",m.close," WGC_age=",m.age," capture_copy_host=",m.copy," shared_flush=",m.flush,
         " output_flush=",m.outputFlush," capture_flush=",m.captureFlush," worker=",m.worker," interpolate_gpu=",m.flow," submit_fence_host=",m.submit,
         " back_copy_host=",m.backcopy," Present_host=",m.present," gap=",m.gap,
         " real_age=",m.realAge," mid_age=",m.midAge);
@@ -149,15 +186,31 @@ struct Graphics {
         hr(dev->CreateTexture2D(&d,nullptr,t.put()),"Create frame");
         return t;
     }
-    void copy(ID3D11Texture2D* dst,ID3D11Texture2D* src){
+    void validateSurface(ID3D11Texture2D* src){
         D3D11_TEXTURE2D_DESC d{};src->GetDesc(&d);
         require(d.Width>=w&&d.Height>=h&&d.Format==DXGI_FORMAT_B8G8R8A8_UNORM&&
                 d.SampleDesc.Count==1&&d.ArraySize==1,"Unexpected WGC texture");
+    }
+    void copy(ID3D11Texture2D* dst,ID3D11Texture2D* src){
         D3D11_BOX box{0,0,0,w,h,1};
         ctx->CopySubresourceRegion(dst,0,0,0,0,src,0,&box);
     }
 };
 
+struct CopyTiming {
+    Us enter=0,query=0,copy=0;
+    bool expired=false;
+};
+// Explicitly enter the same runtime lock used by the protected immediate
+// context. No session lock, WGC Close, allocation or GPU wait inside it.
+struct ContextGuard {
+    ID3D11Multithread* mt;
+    Us entered;
+    ContextGuard(ID3D11Multithread* m,CopyTiming& cost):mt(m){
+        Us t=nowUs();mt->Enter();entered=nowUs();cost.enter+=entered-t;
+    }
+    ~ContextGuard(){mt->Leave();}
+};
 struct CapturePool {
     struct Storage {
         std::weak_ptr<ImageSlot> lease;
@@ -167,23 +220,31 @@ struct CapturePool {
     };
     std::array<Storage,6> slots;
     Graphics& g;
-    explicit CapturePool(Graphics& gfx):g(gfx){
+    com_ptr<ID3D11Multithread> mt;
+    explicit CapturePool(Graphics& gfx):g(gfx),mt(g.ctx.as<ID3D11Multithread>()){
         for(auto& p:slots){
             p.tex=g.texture();
             D3D11_QUERY_DESC q{D3D11_QUERY_EVENT,0};
             hr(g.dev->CreateQuery(&q,p.copied.put()),"Copy completion");
         }
     }
-    Real publish(ID3D11Texture2D* src,Frame frame){
+    Real publish(ID3D11Texture2D* src,Frame frame,CopyTiming& cost,Us expiry){
         for(auto& slot:slots){
             if(!slot.lease.expired())continue;
             if(slot.pending){
+                ContextGuard guard(mt.get(),cost);
                 HRESULT r=g.ctx->GetData(slot.copied.get(),nullptr,0,D3D11_ASYNC_GETDATA_DONOTFLUSH);
+                cost.query+=nowUs()-guard.entered;
                 if(r==S_FALSE)continue;
                 hr(r,"Capture completion");
             }
-            g.copy(slot.tex.get(),src);
-            g.ctx->End(slot.copied.get());
+            {
+                ContextGuard guard(mt.get(),cost);
+                if(guard.entered>=expiry){cost.expired=true;return {};}
+                g.copy(slot.tex.get(),src);
+                g.ctx->End(slot.copied.get());
+                cost.copy=nowUs()-guard.entered;
+            }
             slot.pending=true;
             auto lease=std::make_shared<ImageSlot>(ImageSlot{slot.tex,frame});
             slot.lease=lease;
@@ -218,7 +279,8 @@ void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
     cap.session.StartCapture();
     HANDLE waits[]={s.stop.h.get(),closed->h.get(),arrived->h.get()};
     Source source(s.cfg.cap);
-    Us lastKick=0;
+    Us lastKick=0,priorRaw=0,priorArrival=0;
+    unsigned queued=0;
     auto kick=[&]{
         auto t=nowUs();g.ctx->Flush();lastKick=nowUs();
         s.count([&](Metrics& m){m.captureFlush.add((lastKick-t)/1e3);});
@@ -228,6 +290,7 @@ void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
         if(r==WAIT_TIMEOUT)continue;
         if(r==WAIT_OBJECT_0)break;
         require(r==WAIT_OBJECT_0+2,"Capture ended or source closed");
+        Us drainStart=nowUs();
         capture::Direct3D11CaptureFrame f{nullptr};
         unsigned drained=0;
         for(unsigned i=0;i<3;++i){
@@ -237,37 +300,75 @@ void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
             f=std::move(next);++drained;
         }
         if(!f)continue;
-        s.count([&](Metrics& m){m.captured+=drained;});
+        Us drainedAt=nowUs();
         auto size=f.ContentSize();
         require(size.Width==int(g.w)&&size.Height==int(g.h),"Source resized. Restart capture");
-        if(!focused(s.cfg.target)){source.gap();f.Close();continue;}
-        Us stamp=f.SystemRelativeTime().count()/10, now=nowUs();
-        auto decision=source.accept(stamp,now);
-        if(decision!=Source::Take::frame){
-            f.Close();
-            s.count([&](Metrics& m){if(decision==Source::Take::limited)++m.limited;else ++m.invalid;});
-            continue;
-        }
+        bool active=focused(s.cfg.target);
+        Us stamp=active?wgcUs(f.SystemRelativeTime().count()):0;
+        Us now=nowUs();
+        auto decision=active?source.accept(stamp,now):Source::Take::invalid;
+        s.count([&](Metrics& m){
+            m.captured+=drained;m.drained+=drained-1;m.drain.add((drainedAt-drainStart)/1e3);
+            if(!active){++m.unfocused;return;}
+            ++m.evaluated;
+            if(stamp>0){
+                m.rawAge.add(now-stamp);
+                if(priorRaw)m.rawDelta.add(stamp-priorRaw);
+            }
+            if(priorArrival)m.arrivalDelta.add(now-priorArrival);
+            m.jumps+=source.jumped;
+            if(decision==Source::Take::limited)++m.limited;
+            if(decision==Source::Take::invalid)++m.invalid;
+            using R=Source::Reject;
+            switch(source.reason){
+                case R::duplicate:++m.duplicate;break;
+                case R::zero:++m.zero;break;
+                case R::backward:++m.backward;break;
+                case R::future:++m.future;break;
+                case R::old:++m.old;break;
+                default:break;
+            }
+        });
+        priorRaw=stamp>0?stamp:0;priorArrival=active?now:0;
+        if(!active)source.gap();
+        if(decision!=Source::Take::frame){f.Close();continue;}
+        Us surfaceStart=nowUs();
         auto access=f.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
         com_ptr<ID3D11Texture2D> tex;
         hr(access->GetInterface(__uuidof(ID3D11Texture2D),tex.put_void()),"Capture surface");
-        auto held=owned.publish(tex.get(),{source.serial,stamp,now});
-        f.Close();
+        g.validateSurface(tex.get());
+        Us surfaceEnd=nowUs(),expiry=stamp+maxAge(source.interval);
+        CopyTiming timing;
+        auto held=owned.publish(tex.get(),{source.serial,stamp,now,source.trusted},timing,expiry);
+        Us closing=nowUs();
+        tex=nullptr;access=nullptr;f.Close();
         Us copied=nowUs();
+        s.count([&](Metrics& m){
+            m.surface.add((surfaceEnd-surfaceStart)/1e3);
+            m.waitContext.add(timing.enter/1e3);m.queryCall.add(timing.query/1e3);
+            if(held)m.copyCall.add(timing.copy/1e3);
+            m.close.add((copied-closing)/1e3);
+            m.copy.add((copied-now)/1e3);
+        });
         if(!held){
-            source.gap();s.count([](Metrics& m){++m.busy;});
-            if(now-lastKick>50000){kick();}
+            source.gap();
+            s.count([&](Metrics& m){if(timing.expired)++m.expiredCopy;else ++m.busy;});
+            if(!timing.expired&&copied-lastKick>50000)kick();
             continue;
         }
-        // No Present to progress copies in capture-only. Batch one kick
-        // per four copies to avoid measuring a stalled pool.
-        if(s.cfg.mode==Mode::captureOnly && source.serial%4==0){
-            kick();
+        // Count actual copies, not source IDs which may include discontinuities.
+        if(s.cfg.mode==Mode::captureOnly && ++queued==4){kick();queued=0;}
+        bool focusLost=!focused(s.cfg.target);
+        if(focusLost||nowUs()>=expiry){
+            source.gap();
+            s.count([&](Metrics& m){if(focusLost)++m.lostFocus;else ++m.expiredCopy;});
+            continue;
         }
         {
             std::lock_guard guard(s.mutex);
             auto& m=s.totals;
-            ++m.accepted;m.age.add((now-stamp)/1e3);m.copy.add((copied-now)/1e3);
+            ++m.accepted;m.age.add((now-stamp)/1e3);
+            m.lead+=stamp>now+1000;m.untrusted+=!source.trusted;
             if(s.newest)++m.replaced;
             s.newest=std::move(held);
         }
