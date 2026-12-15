@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Included by output.inl. Only the presenter accesses these diagnostics.
+#include "content_probe.inl"
 struct Marker {
     std::array<std::array<uint32_t,markWidth*markHeight>,16> patterns{};
     Marker(){
@@ -29,6 +30,7 @@ struct Trace {
     static constexpr size_t limit=8192;
     std::vector<Row> rows;
     Marker marker;
+    ContentProbe content;
     PresentHistory history;
     Us chainToken=ticksNow(),nextProbe=0;
     uint64_t overflow=0,matches=0,disjoint=0,errors=0,probes=0;
@@ -80,6 +82,7 @@ struct Trace {
         report("trace_saved=",out.good()," chain_token=",chainToken," attempts=",rows.size(),
             " omitted=",overflow," os_stats_probes=",probes," disjoint=",disjoint," stats_errors=",errors,
             " sampled_id_matches=",matches," physical_scanout=unknown");
+        content.save();
     }
 };
 

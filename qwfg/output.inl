@@ -108,7 +108,10 @@ struct Output {
         rect=r;
     }
     void open(HMONITOR mon){
-        if(s.cfg.trace)trace=std::make_unique<Trace>();
+        if(s.cfg.trace){
+            trace=std::make_unique<Trace>();
+            trace->content.open(g);
+        }
         monitor=mon;
         mt=g.ctx.as<ID3D11Multithread>();
         WNDCLASSW wc{};wc.lpfnWndProc=overlayProc;wc.hInstance=GetModuleHandleW(nullptr);
@@ -243,11 +246,12 @@ struct Hud {
             <<L" ms\nPresent "<<fmt(sample.present)<<L" ms   Credit "<<fmt(sample.credit)
             <<L" ms\nPresent gap "<<fmt(sample.gap)<<L" ms\nJobs "<<sample.jobs<<L"  Late "<<sample.late
             <<L"  Replace "<<sample.replace<<L"\nEarly reject "<<sample.earlyReject<<L"  Abort "<<sample.preSubmitAbort<<L"\nBudget skips "<<sample.budget<<L"  No credit "<<sample.noCredit
-            <<L"\nRates are not game FPS  |  HUD: Ctrl+Shift+F10";
+            <<L"\nPresent pressure "<<sample.presentPressure<<L"  Probes "<<sample.budgetProbes
+            <<L"\nRates are not game FPS  |  HUD: "<<(s.hudPlain?L"F10":L"Ctrl+Shift+F10");
         RECT r{};
         if(FAILED(DwmGetWindowAttribute(s.cfg.target.hwnd,DWMWA_EXTENDED_FRAME_BOUNDS,&r,sizeof(r)))&&
            !GetWindowRect(s.cfg.target.hwnd,&r))return;
-        int width=std::min<int>(340,r.right-r.left),height=requested==2?220:89;
+        int width=std::min<int>(340,r.right-r.left),height=requested==2?240:89;
         if(width<=0)return;
         int y=r.top+12;
         if(s.cfg.mode==Mode::preview)y=out.rect.bottom+8;
@@ -281,6 +285,7 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
         }
         if(!s.running())break;
         Us now=nowUs();
+        if(display.trace)display.trace->content.poll(g,now);
         if(now-lastReport>=5000000){
             auto m=s.snapshot();
             intervalLog(Sample(m,lastReportMetrics,now-lastReport),s.hud.load());
@@ -356,7 +361,7 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                     else if(sentMid)++m.replaceAfter;
                     else ++m.replaceOnly;
                 }
-                if(decision==Admission::generate){++m.jobs;m.paceDelayed+=p.midDelayed;}
+                if(decision==Admission::generate){++m.jobs;m.paceDelayed+=p.midDelayed;m.budgetProbes+=p.recoveryProbe;}
                 else if(decision==Admission::seed)++m.seeds;
                 else if(p.skip!=Skip::none){++m.skipped;++m.skip[size_t(p.skip)];}
             });
@@ -379,8 +384,10 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
             }else if(kind==Kind::mid||kind==Kind::real){
                 bool mid=kind==Kind::mid;
                 auto* texture=mid?worker.gpu->result.get():current->tex.get();
+                auto drawStart=nowUs();
                 auto result=display.draw(texture,current->frame.id*2-(mid?1:0),mid?p.cutoff:p.expiry);
                 auto end=nowUs();
+                if(result==Draw::ok||result==Draw::drawing)p.samplePresent(end-drawStart,end);
                 p.result(kind,result,end);
                 if(result==Draw::ok){
                     lastSuccess=end;
@@ -397,12 +404,16 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                         }
                         m.last=end;
                     });
+                    if(mid&&display.trace&&display.trace->rows.size()<Trace::limit&&!s.newer())
+                        display.trace->content.submit(g,previous->tex.get(),current->tex.get(),texture,
+                            current->frame.id*2-1,nowUs());
                     bool clockFallback=!current->frame.trusted||p.skip==Skip::clock;
                     if(!mid)previous=std::move(current);
                     s.state(p.enabled&&clockFallback?L"Real only  /  checking capture clock":
                         p.enabled&&p.skip==Skip::budget?L"Real priority  /  GPU budget":
                         p.enabled&&p.skip==Skip::credit?L"Real priority  /  output busy":
                         p.enabled&&p.skip==Skip::pacing?L"Real priority  /  pacing guard":
+                        p.enabled&&p.skip==Skip::presentPressure?L"Real priority  /  slow output":
                         p.enabled?L"Active  /  adaptive X2":
                         s.cfg.mode==Mode::real?L"Active  /  real only":L"Real only  /  refresh below X2 target");
                 }else if(result==Draw::late){
@@ -436,7 +447,7 @@ void runSession(Session& s){
     bool automatic=s.cfg.cap==0;
     if(automatic)s.cfg.cap=autoCap(hz?hz:120);
     s.count([&](Metrics& m){m.hz=hz;m.frameBytes=uint64_t(g.w)*g.h*4;});
-    report("QWFG 1.0.3.5 start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
+    report("QWFG 1.0.3.6 start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
         " adapter=",winrt::to_string(s.cfg.adapter)," dimensions=",g.w,"x",g.h,
         " frame_payload_bytes=",uint64_t(g.w)*g.h*4," cap=",s.cfg.cap," automatic=",automatic," hz=",hz," mode=",s.cfg.mode==Mode::x2?"X2":s.cfg.mode==Mode::preview?"preview":
         s.cfg.mode==Mode::real?"real_only":"capture_only"," qpc_hz=",qpcFrequency()," wgc_tick_ns=100");
@@ -458,7 +469,10 @@ void runSession(Session& s){
         if(producer.joinable())producer.join();
         if(compute.joinable())compute.join();
         summary(s,start,"session");
-        if(display.trace)display.trace->save();
+        if(display.trace){
+            display.trace->content.poll(g,nowUs(),true); // never wait for a final sample
+            display.trace->save();
+        }
     };
     try{
         if(worker.gpu)compute=std::thread([&]{s.protect([&]{worker.loop();});});
@@ -473,6 +487,7 @@ void warpTest(unsigned width,unsigned height){
     b.real=8;b.mid=4;b.captured=12;b.accepted=10;b.flow.add(4);
     a=b;a.real+=60;a.mid+=30;a.captured+=68;a.accepted+=65;a.flow.add(2);
     a.workerSubmitted.add(3);++a.earlyMidReject;++a.workerPreSubmitAbort;
+    a.requestCost.add(4);a.requestBudget.add(5);++a.budgetProbes;++a.skip[size_t(Skip::presentPressure)];
     a.frameBytes=1048576;
     a.copyCall.add(1);a.inputCopies+=2;a.outputFlush.add(1);a.backcopy.add(1);
     ++a.inputAvoided;++a.backAvoided;++a.cacheReuseAfterCancel;
@@ -485,6 +500,7 @@ void warpTest(unsigned width,unsigned height){
     require(interval.real==60&&interval.mid==30&&interval.capture==68&&interval.accepted==65&&
             interval.coverage==50&&interval.gpu==2&&interval.worker==-1&&interval.submitted==3&&
             interval.earlyReject==1&&interval.preSubmitAbort==1&&
+            interval.requestCost==4&&interval.requestBudget==5&&interval.presentPressure==1&&interval.budgetProbes==1&&
             interval.copies.total()==5&&interval.logicalCopyMiBs==5&&interval.avoided==2&&interval.reused==1&&
             interval.paceSkip==1&&interval.paceDelayed==2&&interval.shortToMid==1&&interval.shortToReal==3,
             "Interval delta failed");
@@ -542,6 +558,36 @@ void warpTest(unsigned width,unsigned height){
     require(data.find(",16,FG,31,")!=std::string::npos&&data.find(",0,,,,,,,\n")!=std::string::npos&&
             data.find(",1,0,7,0,7,0,0,31")!=std::string::npos,"Trace attempt or ID fields");
     report("WARP trace capture/FG marker and CSV passed");
+    ContentProbe probe;
+    probe.open(g);
+    require(probe.enabled,"WARP content probe resources");
+    auto imageA=g.texture(), imageB=g.texture(), imageG=g.texture();
+    std::vector<uint32_t> colorPixels(g.w*g.h,0xff000000u);
+    auto uploadSolid=[&](ID3D11Texture2D* dst,uint32_t color){
+        std::fill(colorPixels.begin(),colorPixels.end(),color);
+        g.ctx->UpdateSubresource(dst,0,nullptr,colorPixels.data(),g.w*4,0);
+    };
+    uploadSolid(imageA.get(),0xff000000u);
+    uploadSolid(imageB.get(),0xffc8c8c8u);
+    uploadSolid(imageG.get(),0xff646464u);
+    auto readSample=[&](ID3D11Texture2D* gen,Id token,size_t expected){
+        auto t=nowUs()+Us(expected)*ContentProbe::interval;
+        probe.submit(g,imageA.get(),imageB.get(),gen,token,t);
+        require(probe.pending==token,"WARP content probe request");
+        g.ctx->Flush(); // test only; the live probe never flushes
+        auto until=nowUs()+2000000;
+        while(probe.pending&&nowUs()<until){probe.poll(g,nowUs(),true);if(probe.pending)Sleep(1);}
+        require(probe.rows.size()==expected&&probe.rows.back().token==token,"WARP content probe completion");
+        return probe.rows.back().stats;
+    };
+    auto mixed=readSample(imageG.get(),31,1);
+    require(mixed.pixels==ContentProbe::tiles*ContentProbe::tile*ContentProbe::tile&&
+            mixed.mean(mixed.ab)==200&&mixed.mean(mixed.ag)==100&&mixed.mean(mixed.bg)==100&&
+            std::string_view(mixed.category())=="distinct_sample","WARP content difference");
+    auto endpoint=readSample(imageA.get(),33,2);
+    require(endpoint.ag==0&&endpoint.mean(endpoint.bg)==200&&
+            std::string_view(endpoint.category())=="near_endpoint_sample","WARP endpoint classification");
+    report("WARP sparse content sample, exact token and endpoint passed");
     held[0].reset();
     require(bool(pool.publish(src.get(),{},cost,INT64_MAX)),"Completed slot was not recycled");
     // Two independent WARP devices exercise the actual NT-handle and

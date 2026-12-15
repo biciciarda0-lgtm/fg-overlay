@@ -1,4 +1,4 @@
-name: QWFG 1.0.3.5 Windows x64
+name: QWFG 1.0.3.6 Windows x64
 on:
   push:
     branches: [qwfg]
@@ -14,7 +14,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Verify scope and replay QWFG 1.0.0, 1.0.1 and 1.0.3.4 policies
+      - name: Verify scope and replay QWFG 1.0.0, 1.0.1, 1.0.3.4 and 1.0.3.5 policies
         shell: bash
         run: |
           set -euo pipefail
@@ -41,7 +41,10 @@ jobs:
           capturebase=c5e7a6bf85af209c043a61ddd4c1dd683da1b72a
           test "$(git rev-parse refs/tags/qwfg-v1.0.3.4)" = "$capturebase"
           git merge-base --is-ancestor "$capturebase" HEAD
-          git diff --no-renames --name-status "$capturebase" HEAD > "$RUNNER_TEMP/scope"
+          recoverybase=4b2750dc35740834cfbb3915eecd07241bd97fa5
+          test "$(git rev-parse refs/tags/qwfg-v1.0.3.5)" = "$recoverybase"
+          git merge-base --is-ancestor "$recoverybase" HEAD
+          git diff --no-renames --name-status "$recoverybase" HEAD > "$RUNNER_TEMP/scope"
           cat "$RUNNER_TEMP/scope"
           awk -F '\t' '($1 != "A" && $1 != "M") || ($2 !~ /^qwfg\// && $2 != ".github/workflows/qwfg-windows.yml") {exit 1}' "$RUNNER_TEMP/scope"
           git show "$original:qwfg/pacing.h" > "$RUNNER_TEMP/pacing.h"
@@ -53,6 +56,9 @@ jobs:
           git show "$capturebase:qwfg/pacing.h" > "$RUNNER_TEMP/pacing.h"
           g++ -std=c++20 -DQWFG_CLOSE_FIRST -I"$RUNNER_TEMP" qwfg/capture_replay.cpp -o "$RUNNER_TEMP/replay-close"
           "$RUNNER_TEMP/replay-close"
+          git show "$recoverybase:qwfg/pacing.h" > "$RUNNER_TEMP/pacing.h"
+          g++ -std=c++20 -DQWFG_PROBE_BASELINE -I"$RUNNER_TEMP" qwfg/recovery_replay.cpp -o "$RUNNER_TEMP/replay-recovery"
+          "$RUNNER_TEMP/replay-recovery"
       - name: Linux software Vulkan with synchronization validation
         shell: bash
         run: |
@@ -81,7 +87,7 @@ jobs:
       - name: Check portable ZIP and extracted CLI without assuming a GPU
         shell: pwsh
         run: |
-          $zip = 'QWFG-v1.0.3.5-windows-x64.zip'
+          $zip = 'QWFG-v1.0.3.6-windows-x64.zip'
           Compress-Archive -Path package/* -DestinationPath $zip
           Expand-Archive $zip -DestinationPath verified
           $expected = 'QWFG.exe','README.md','ARCHITECTURE.md','TESTS.md','LICENSE','NOTICE','licenses/ZeroFG-Apache-2.0.txt','licenses/ZeroFG-ATTRIBUTION.md','licenses/Vulkan-Headers-LICENSE.md'
@@ -107,13 +113,13 @@ jobs:
           Invoke-QwfgCheck '--live' 1
           Invoke-QwfgCheck '--list-adapters' @(0,1)
           $log = Get-Content './verified/qwfg-benchmark.log' -Raw
-          if (!$log.Contains('QWFG 1.0.3.5 offline') -or $log -notmatch 'adapter=|ERROR ') { throw 'Missing enumeration report' }
+          if (!$log.Contains('QWFG 1.0.3.6 offline') -or $log -notmatch 'adapter=|ERROR ') { throw 'Missing enumeration report' }
           Write-Host 'Device enumeration is diagnostic only. No physical Windows GPU test.'
           Get-FileHash $zip -Algorithm SHA256 | Format-List
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: qwfg-tested-zip
-          path: QWFG-v1.0.3.5-windows-x64.zip
+          path: QWFG-v1.0.3.6-windows-x64.zip
           if-no-files-found: error
   publish:
     needs: [windows, software]
@@ -131,13 +137,13 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          tag=qwfg-v1.0.3.5
-          zip=QWFG-v1.0.3.5-windows-x64.zip
+          tag=qwfg-v1.0.3.6
+          zip=QWFG-v1.0.3.6-windows-x64.zip
           unzip -t "$zip"
           sha256sum "$zip"
           test "$(gh api "repos/$GH_REPO/branches/qwfg" --jq .commit.sha)" = "$GITHUB_SHA"
           tags=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$tag" --jq '.[].ref')
           test -z "$tags"
           gh release create "$tag" "$zip" --target "$GITHUB_SHA" --prerelease --latest=false \
-            --title 'QWFG 1.0.3.5 | WGC pacing and presentation diagnostics' \
-            --notes 'System WGC remains the default. Compare optional Paced WGC at the same cap. Private capture copies can reach the presenter before WGC frame closure. Optional trace and marker help check which submissions reach the screen. Native and Half FG are unchanged. See README for A/B and camera instructions. Windows WARP, extracted ZIP and Linux software Vulkan checks passed. Live cadence, game FPS and physical visibility are unverified.'
+            --title 'QWFG 1.0.3.6 | Adaptive recovery and frame-content diagnostics' \
+            --notes 'Adaptive transient overload probes back off 250/500/1000 ms; recent slow draws can skip optional midpoints without delaying the real target. F10 toggles the detailed HUD; Ctrl+Shift+F10 cycles when available. Trace mode adds bounded sparse RGB differences for successful FG submissions in qwfg-content.csv (no pixels written). Native and Half FG shaders unchanged. Windows WARP, extracted ZIP and Linux software Vulkan checks passed. Live FPS, quality and physical scanout remain unverified.'

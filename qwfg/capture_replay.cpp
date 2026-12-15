@@ -9,6 +9,7 @@ constexpr bool old=false;
 #endif
 #include <iostream>
 #include <stdexcept>
+#include <string_view>
 using namespace qw;
 #define CHECK(x) do{if(!(x))throw std::runtime_error(#x);}while(0)
 
@@ -52,10 +53,10 @@ void replay(unsigned rate,bool slowClose,bool pressure,bool slowPresent=false){
         prior=plan.realDue+(slowPresent&&i%4==1?13300:200);
         plan.result(Kind::real,Draw::ok,prior);++real;
     }
-    std::cout<<"simulated "<<(old?"1.0.3.4":"1.0.3.5")<<" source="<<rate<<" slow_close="<<slowClose
+    std::cout<<"simulated "<<(old?"1.0.3.4":"1.0.3.6")<<" source="<<rate<<" slow_close="<<slowClose
              <<" slow_present="<<slowPresent<<" pressure="<<pressure<<" real="<<real<<" fg="<<fg<<" budget="<<budget<<" pacing="<<pacing<<" late="<<late<<std::endl;
     CHECK(real==120);
-    if(pressure)CHECK(fg==0&&budget>100);
+    if(pressure)CHECK(fg==0&&budget>=100&&late<=4);
     else if(slowPresent)CHECK(fg==89&&pacing==30);
     else CHECK(fg==(old&&slowClose?89:119)&&fg+budget+late==119);
 }
@@ -63,6 +64,8 @@ void replay(unsigned rate,bool slowClose,bool pressure,bool slowPresent=false){
 #ifndef QWFG_CLOSE_FIRST
 void diagnostics(){
     CHECK(requestedTicks(72)==130000&&requestedTicks(60)==160000&&requestedTicks(30)==330000);
+    CHECK(nextHudMode(0,true)==2&&nextHudMode(1,true)==2&&nextHudMode(2,true)==0);
+    CHECK(nextHudMode(0,false)==1&&nextHudMode(1,false)==2&&nextHudMode(2,false)==0);
     CHECK(requestedTicks(144)==60000&&requestedTicks(0)==500000);
     for(Us value:{0,1,9999,10000,120000,130000,166667}){
         CHECK(!changeInterval(false,value,130000));
@@ -93,6 +96,16 @@ void diagnostics(){
     CHECK(markerPixel(31,4,4)<markerPixel(31,45,4));
     CHECK(markerPixel(32,4,4)>markerPixel(32,45,4));
     CHECK(markerPixel(2,17,4)>markerPixel(4,17,4));
+    const uint8_t black[]={0,0,0,255},white[]={200,200,200,0},mid[]={100,100,100,128};
+    ContentStats content;
+    CHECK(std::string_view(content.category())=="unavailable");
+    content.add(black,white,mid);
+    CHECK(content.pixels==1&&content.mean(content.ab)==200&&content.mean(content.ag)==100&&
+          content.mean(content.bg)==100&&std::string_view(content.category())=="distinct_sample");
+    content={};content.add(black,white,black);
+    CHECK(std::string_view(content.category())=="near_endpoint_sample");
+    content={};content.add(black,black,black);
+    CHECK(std::string_view(content.category())=="low_motion_sample");
 }
 #endif
 int main(){

@@ -13,6 +13,9 @@ constexpr Us requestedTicks(unsigned cap){
 constexpr bool changeInterval(bool optIn,Us before,Us target){
     return optIn && before>=0 && (before<10000 || before>target);
 }
+constexpr unsigned nextHudMode(unsigned current,bool direct){
+    return direct?(current==2?0u:2u):(current+1)%3;
+}
 
 struct Cadence {
     std::array<uint64_t,7> counts{};
@@ -73,4 +76,25 @@ constexpr uint32_t markerPixel(Id token,unsigned x,unsigned y){
     }
     return bright?0xff989898u:0xff686868u;
 }
+
+// Aggregate RGB8 differences only. Alpha is intentionally ignored. This
+// classifies a sparse sample, not the whole picture or its visual quality.
+struct ContentStats {
+    uint64_t pixels=0,ab=0,ag=0,bg=0;
+    void add(const uint8_t* a,const uint8_t* b,const uint8_t* g){
+        ++pixels;
+        for(unsigned c=0;c<3;++c){
+            auto delta=[](unsigned x,unsigned y){return x>y?x-y:y-x;};
+            ab+=delta(a[c],b[c]);ag+=delta(a[c],g[c]);bg+=delta(b[c],g[c]);
+        }
+    }
+    double mean(uint64_t sum)const{return pixels?double(sum)/(pixels*3):-1.;}
+    const char* category()const{
+        if(!pixels)return "unavailable";
+        auto near=[&](uint64_t n){return n*10<=pixels*3;}; // <=0.1 RGB8 level
+        if(near(ab))return "low_motion_sample";
+        if(near(ag)||near(bg))return "near_endpoint_sample";
+        return "distinct_sample";
+    }
+};
 }

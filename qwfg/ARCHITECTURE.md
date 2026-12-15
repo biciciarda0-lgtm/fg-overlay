@@ -1,4 +1,48 @@
-# QWFG 1.0.3.5 engineering review
+# QWFG 1.0.3.6 engineering review
+
+## 1.0.3.6 · Transient GPU pressure and sampled content
+
+Real game logs in 1.0.3.5 showed low shader timestamps alongside much
+longer fence and Present host waits. No measured causal separation of
+the game, compositor and graphics driver is available. Avoid moving
+work to another device or weakening synchronization without evidence.
+The single worker, shared texture protocol, upstream shader set, capture
+interval and DXGI configuration are unchanged.
+
+For adaptive admission, use the request-to-completion cost of submitted
+jobs (including dispatch delay), measured even when publication is
+cancelled. Compare to the remaining request-to-cutoff interval with
+the existing margin. A measured overrun starts 250 ms probe delay;
+successive overt deadline cost samples double to 500/1000 ms. An
+affordable probe replaces the expired cost rather than retaining the peak.
+Separate Draw wall-time observation (including copy, Present and trace
+overhead in trace mode) retains a recent decaying peak for 250 ms.
+If predicted midpoint draw completion reaches the original real target,
+skip optional work without shifting real time, issuing a GPU job, or
+charging a failed midpoint. Both checks are estimates, not preemption.
+Repeated slow draws can suppress FG. Credit, freshness and actual
+cutoffs remain authoritative.
+
+Trace mode only: after a successful FG submission, take 5 × 16 × 16
+aligned sparse samples of the exact private A/B/FG textures into one
+80 × 48 BGRA staging texture, then issue an event. The owner polls once
+per 50 ms at most, no Flush, no blocking map and no new fence. No probe
+starts more often than every 500 ms or while a previous probe is pending.
+The owner serializes this copy before another job can reuse the FG
+result, and immutable A/B leases survive until submission. D3D context
+command order and normal resource tracking protect the queued read;
+producer reuse is ordered after it on the same context. A failed probe
+disables content diagnostics, not the primary output. Results are
+bounded to 1,024 rows, token-associated, and saved at stop; the last
+pending sample is not waited on. Only mean absolute RGB8 differences
+and classifications are written. This sparse readback is not included
+in ordinary live operation, and does not prove full-frame interpolation
+or physical scanout. The trace marker is excluded because the sample
+uses the private generated image rather than the marked back buffer.
+
+Plain F10 is registered for the lifetime of a capture session,
+toggles detailed/off, and is released on teardown; the independent
+legacy chord retains its cycle behavior. Hotkey conflicts are reported.
 
 ## 1.0.3.5 · Capture and output audit
 

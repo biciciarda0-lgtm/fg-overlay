@@ -1,4 +1,50 @@
-# QWFG 1.0.3.5 · Windows x64 validation candidate
+# QWFG 1.0.3.6 · Windows x64 validation candidate
+
+## 1.0.3.6 · Adaptive recovery and content diagnostics
+
+- **F10** opens the detailed HUD directly and toggles it off. The previous
+  Ctrl+Shift+F10 shortcut still cycles off/compact/detailed when available.
+  Both hotkeys are registered only for the capture session; if plain F10
+  conflicts with a game or another app, use the legacy shortcut if available.
+  Ctrl+Shift+F11 remains the required stop shortcut.
+- A submitted worker job is now budgeted by request-to-completion wall time,
+  including pickup delay. A first measured budget overrun permits another
+  eligible probe after 250 ms, repeated overruns after 500 ms and then 1 s.
+  Keep the original deadline, native credit, one worker and real-first policy.
+  A recent expensive output draw can skip an optional FG slot to protect the
+  already scheduled real target. This is a bounded experiment, not a fix for
+  a driver stall or proof of higher game FPS. It can lower FG coverage under
+  persistent output pressure and add a recovery probe after a transient stall.
+- New five-second fields: `worker_request_ms`, `worker_budget_ms`,
+  `worker_recovery_probes`, `skip_present_pressure`. The request and budget
+  means describe actually submitted jobs only, not skipped candidates.
+  Compare fence, GPU, Present and independent game FPS at the same cap.
+- Optional trace mode also saves **qwfg-content.csv** and the summary
+  `content_probe_saved` in qwfg.log. At most two samples/s, after successful
+  FG Present, sample five 16×16 regions in A, B and the private unmarked
+  generated image. A single staging texture and event query are polled
+  without flushing or waiting; unfinished samples may be omitted. CSV
+  contains exact trace token, B ID, 1,280 sampled pixels, mean RGB8
+  differences AB/AG/BG and a classification. No pixel values are retained
+  in the file. `low_motion_sample` means A and B are nearly equal in
+  the sample; `near_endpoint_sample` means FG nearly matches A or B;
+  `distinct_sample` means the sample differs from both endpoints.
+  This does not establish correct motion, uniqueness across the full
+  picture, display scanout or FPS. Samples are bounded and may be biased
+  toward available time. Trace mode adds GPU copies and diagnostic work;
+  keep it off for cost comparisons. Save both CSVs before the next trace.
+
+### Suggested A/B
+
+Run the same focused Minecraft route, power profile, game cap and resolution
+with shader off and on, comparing 1.0.3.5 and 1.0.3.6 with Paced WGC held
+constant. Use Native and Half FG separately; start with trace and HUD off.
+Then run a short trace session for content evidence. Combine the two CSVs
+by token. Keep the game-process FPS measurement separate from QWFG rates.
+Report no improvement if real FPS falls, misses increase or output becomes
+less stable. If 1.0.3.6 is worse, revert to 1.0.3.5 for gameplay.
+
+The older sections below describe the behavior introduced in earlier releases.
 
 ## 1.0.3.5 · Capture cadence and visibility
 

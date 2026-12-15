@@ -257,7 +257,7 @@ struct Worker {
     std::optional<Job> job;
     bool busy=false;
     Publication pub;
-    Us cost=0;
+    Us cost=0,costWindow=0;
     Worker(Session& session,Graphics& graphics):s(session),g(graphics){}
     ~Worker(){
         if(gpu&&gpu->vk.uncertain){
@@ -269,7 +269,7 @@ struct Worker {
     }
     bool available(Plan& plan,Us now){
         std::lock_guard guard(lock);
-        if(cost){plan.sample(cost,now);cost=0;}
+        if(cost){plan.sample(cost,now,costWindow);cost=0;}
         return gpu&&!busy;
     }
     void cancel(){
@@ -277,7 +277,7 @@ struct Worker {
     }
     Completion poll(Plan& plan,Us now){
         std::lock_guard guard(lock);
-        if(cost){plan.sample(cost,now);cost=0;}
+        if(cost){plan.sample(cost,now,costWindow);cost=0;}
         return {pub.ready,pub.rejected};
     }
     void start(Job j){
@@ -301,12 +301,16 @@ struct Worker {
             {
                 std::lock_guard guard(lock);busy=false;
                 published=pub.finish(j.b->frame.id,ok)&&ok;
-                if(submitted)cost=took;
+                if(submitted){cost=t+took-j.enqueued;costWindow=j.deadline-j.enqueued;}
             }
             s.count([&](Metrics& m){
                 m.dispatch.add((t-j.enqueued)/1e3);
                 m.worker.add(took/1000.);
-                if(submitted){++m.submittedCost;m.workerSubmitted.add(took/1000.);}
+                if(submitted){
+                    ++m.submittedCost;m.workerSubmitted.add(took/1000.);
+                    m.requestCost.add((t+took-j.enqueued)/1e3);
+                    m.requestBudget.add((j.deadline-j.enqueued)/1e3);
+                }
                 else ++m.workerPreSubmitAbort;
                 m.workerNoResult+=!published;
             });

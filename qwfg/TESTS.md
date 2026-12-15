@@ -1,4 +1,31 @@
-# QWFG 1.0.3.5 validation
+# QWFG 1.0.3.6 validation
+
+## 1.0.3.6 · Transient pressure and sparse content
+
+The recovery replay compiles the same virtual 72 Hz / 144 Hz input against
+the pinned 1.0.3.5 production header and the current one. One 30 ms
+submitted excursion is followed by 1.8 ms jobs. Both must preserve all
+90 real tickets; the first eligible retry moves from about 1 s to 250 ms.
+The policy test verifies 250/500/1000 ms successive overrun backoff, a
+cheap recovery, focus reset, and recent slow-draw rejection without
+changing the original real target or cutoff. The sustained 35 ms overload
+trace still bounds probes. These are pure policy and virtual workload
+tests, not physical FPS or GPU measurements.
+
+Content helper tests distinguish static, endpoint and different synthetic
+RGB samples and ignore alpha. WARP exercises the real staging-copy and
+event-query code using known solid colors and verifies sample count,
+exact token and endpoint classification. The WARP test explicitly flushes
+and waits within a bounded test loop; the live diagnostic never does.
+Hotkey tests check the detailed toggle and legacy cycle transitions.
+
+For physical measurements use the same shader-on and shader-off scene
+and game cap on 1.0.3.5 and 1.0.3.6. Compare request duration versus
+request budget, recovery probes, present-pressure skips, fence wait,
+real/generated Presents and independent game-process FPS. The trace
+CSV and new content CSV should be collected separately from performance
+runs. A sparse distinct sample is not a proof of quality or scanout.
+The physical Minecraft A/B checklist below still applies.
 
 ## 1.0.3.5 · Controlled capture replay
 

@@ -74,7 +74,7 @@ std::ostream& operator<<(std::ostream& o,const Range& r){
 struct Metrics {
     Cadence stamps,arrivals;
     uint64_t notices=0,wakes=0,empty=0,multiple=0;
-    Average handoff,dispatch,keyIn,keyOut,queue,fence,resultHost;
+    Average handoff,dispatch,keyIn,keyOut,queue,fence,resultHost,requestCost,requestBudget;
     uint64_t drained=0,evaluated=0,unfocused=0,focusReset=0,idleHide=0,preFocus=0;
     uint64_t duplicate=0,backward=0,zero=0,future=0,old=0,lead=0,untrusted=0,jumps=0;
     uint64_t expiredCopy=0,lostFocus=0,seeds=0,expiredReal=0;
@@ -86,6 +86,7 @@ struct Metrics {
     uint64_t noCredit=0,drawing=0,cached=0,paused=0;
     uint64_t workerPreSubmitAbort=0,workerNoResult=0,earlyMidReject=0;
     uint64_t paceDelayed=0,shortToMid=0,shortToReal=0;
+    uint64_t budgetProbes=0;
     uint64_t frameBytes=0,inputCopies=0,inputAvoided=0,inputAbortBeforeCopy=0;
     uint64_t cachedAfterCancel=0,cacheReuseAfterCancel=0,backAvoided=0;
     uint64_t noCreditMid=0,noCreditReal=0,creditProbe=0,creditCanceled=0,midLostCredit=0;
@@ -111,6 +112,7 @@ struct Session {
     Event stop{true},wake;
     std::atomic<bool> done=false,quarantined=false;
     std::atomic<unsigned> hud{0};
+    bool hudPlain=false; // immutable after hotkey registration, before worker start
     std::mutex mutex;
     Metrics totals;
     Real newest;
@@ -171,10 +173,12 @@ void summary(Session& s,Us start,const char* label){
         " skip_host_fast=",m.skip[size_t(Skip::hostFast)]," skip_host_slow=",m.skip[size_t(Skip::hostSlow)],
         " skip_budget=",m.skip[size_t(Skip::budget)]," skip_clock=",m.skip[size_t(Skip::clock)],
         " skip_pacing=",m.skip[size_t(Skip::pacing)]," pacing_delayed_jobs=",m.paceDelayed,
+        " skip_present_pressure=",m.skip[size_t(Skip::presentPressure)]," worker_recovery_probes=",m.budgetProbes,
         " short_present_gap_to_mid=",m.shortToMid," short_present_gap_to_real=",m.shortToReal,
         " [n/min/mean/max_ms] raw_age=",m.rawAge," raw_delta=",m.rawDelta," arrival_delta=",m.arrivalDelta,
         " [n/mean/peak_ms] drain=",m.drain," surface=",m.surface," context_enter=",m.waitContext,
-        " capture_to_publish=",m.handoff," worker_dispatch=",m.dispatch," input_key=",m.keyIn,
+        " capture_to_publish=",m.handoff," worker_dispatch=",m.dispatch,
+        " worker_request_to_completion=",m.requestCost," worker_request_budget=",m.requestBudget," input_key=",m.keyIn,
         " queue_submit=",m.queue," fence_wait=",m.fence," output_key=",m.keyOut," result_host=",m.resultHost,
         " pool_query=",m.queryCall," copy_end=",m.copyCall," frame_close=",m.close," WGC_age=",m.age," capture_copy_host=",m.copy," shared_flush=",m.flush,
         " downscale_gpu=",m.down," engine_gpu=",m.engine," upscale_gpu=",m.up,
@@ -188,7 +192,7 @@ void summary(Session& s,Us start,const char* label){
 struct Sample {
     Cadence stamps,arrivals;
     uint64_t notices,wakes,empty,multiple,extra,evaluated,unfocused;
-    double handoff,dispatch,keyIn,keyOut,queue,fence,resultHost,close,flush,creditMid,context;
+    double handoff,dispatch,keyIn,keyOut,queue,fence,resultHost,close,flush,creditMid,context,requestCost,requestBudget;
     WorkSize work{};
     bool reduced=false;
     double down=-1,engine=-1,up=-1;
@@ -196,6 +200,7 @@ struct Sample {
     double gpu=-1,worker=-1,submitted=-1,copy=-1,present=-1,credit=-1,gap=-1;
     uint64_t jobs=0,late=0,replace=0,budget=0,noCredit=0,earlyReject=0,preSubmitAbort=0,noResult=0;
     uint64_t paceSkip=0,paceDelayed=0,shortToMid=0,shortToReal=0;
+    uint64_t presentPressure=0,budgetProbes=0;
     CopyCounts copies{};
     uint64_t avoided=0,reused=0;
     double logicalCopyMiBs=0;
@@ -212,6 +217,7 @@ struct Sample {
         multiple=a.multiple-b.multiple;extra=a.drained-b.drained;
         evaluated=a.evaluated-b.evaluated;unfocused=a.unfocused-b.unfocused;
         handoff=mean(a.handoff,b.handoff);dispatch=mean(a.dispatch,b.dispatch);
+        requestCost=mean(a.requestCost,b.requestCost);requestBudget=mean(a.requestBudget,b.requestBudget);
         keyIn=mean(a.keyIn,b.keyIn);keyOut=mean(a.keyOut,b.keyOut);
         queue=mean(a.queue,b.queue);fence=mean(a.fence,b.fence);resultHost=mean(a.resultHost,b.resultHost);
         close=mean(a.close,b.close);flush=mean(a.flush,b.flush);creditMid=mean(a.creditMid,b.creditMid);
@@ -227,6 +233,8 @@ struct Sample {
         noResult=a.workerNoResult-b.workerNoResult;
         paceSkip=a.skip[size_t(Skip::pacing)]-b.skip[size_t(Skip::pacing)];
         paceDelayed=a.paceDelayed-b.paceDelayed;
+        presentPressure=a.skip[size_t(Skip::presentPressure)]-b.skip[size_t(Skip::presentPressure)];
+        budgetProbes=a.budgetProbes-b.budgetProbes;
         shortToMid=a.shortToMid-b.shortToMid;shortToReal=a.shortToReal-b.shortToReal;
         copies={a.copyCall.n-b.copyCall.n,a.inputCopies-b.inputCopies,
                 a.outputFlush.n-b.outputFlush.n,a.backcopy.n-b.backcopy.n};
@@ -246,13 +254,15 @@ void intervalLog(const Sample& v,unsigned hud){
         " down_ms=",v.down," engine_ms=",v.engine," up_ms=",v.up,
         " gpu_ms=",v.gpu," worker_ms=",v.worker," worker_submitted_ms=",v.submitted," capture_copy_ms=",v.copy," present_ms=",v.present,
         " capture_to_publish_ms=",v.handoff," frame_close_ms=",v.close," capture_context_ms=",v.context,
-        " worker_dispatch_ms=",v.dispatch," input_key_ms=",v.keyIn," shared_flush_ms=",v.flush,
+        " worker_dispatch_ms=",v.dispatch," worker_request_ms=",v.requestCost," worker_budget_ms=",v.requestBudget,
+        " input_key_ms=",v.keyIn," shared_flush_ms=",v.flush,
         " queue_submit_ms=",v.queue," fence_wait_ms=",v.fence," output_key_ms=",v.keyOut,
         " result_host_ms=",v.resultHost," mid_credit_ms=",v.creditMid,
         " real_credit_ms=",v.credit," present_gap_ms=",v.gap," jobs=",v.jobs," late=",v.late,
         " replaced_real=",v.replace," budget_skip=",v.budget," no_credit=",v.noCredit,
         " early_mid_reject=",v.earlyReject," pre_submit_abort=",v.preSubmitAbort," worker_no_result=",v.noResult,
         " skip_pacing=",v.paceSkip," pacing_delayed_jobs=",v.paceDelayed,
+        " skip_present_pressure=",v.presentPressure," worker_recovery_probes=",v.budgetProbes,
         " short_present_gap_to_mid=",v.shortToMid," short_present_gap_to_real=",v.shortToReal,
         " capture_copies=",v.copies.capture," input_copies=",v.copies.input," result_copies=",v.copies.result," back_copies=",v.copies.back,
         " logical_copy_mib_s=",v.logicalCopyMiBs," stale_copies_avoided=",v.avoided," canceled_input_reused=",v.reused," hud=",hud);

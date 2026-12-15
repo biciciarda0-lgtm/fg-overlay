@@ -13,7 +13,7 @@ struct Frame { Id id{}; Us source{}, arrival{}; bool trusted=true; };
 enum class Kind {wait, real, mid, expired};
 enum class Admission {seed, pressure, cadence, refresh, budget, generate, stale};
 enum class Skip {none,replace,worker,credit,retry,cooldown,sequence,sourceFast,sourceSlow,
-                 hostFast,hostSlow,budget,clock,pacing,count};
+                 hostFast,hostSlow,budget,clock,pacing,presentPressure,count};
 enum class Draw {ok, credit, drawing, late};
 constexpr Us period(unsigned hz){return (1000000+hz/2)/hz;}
 inline bool doubleRate(unsigned cap,unsigned refresh){
@@ -50,6 +50,8 @@ constexpr Us minPresentGap(unsigned hz){return hz?period(hz)/2:0;}
 inline Us maxAge(Us step){return std::max<Us>(50000,2*step);}
 constexpr Us adaptiveMaxSpan=50000; // no interpolation across stalls below 20 Hz
 constexpr Us adaptiveRetry=1000000; // at most one overload probe per second
+constexpr Us transientRetry=250000; // first excursion can recover earlier
+constexpr Us presentHistoryAge=250000;
 inline unsigned autoCap(unsigned hz){return std::clamp((hz+1)/2,20u,144u);}
 inline Us maxLead(Us step){return std::min<Us>(8000,step/2);}
 inline bool inFocusEpoch(const Frame& f,Us since){return f.source>=since && f.arrival>=since;}
@@ -102,27 +104,43 @@ struct Source {
 struct Plan {
     Us step,midDue=0,cutoff=0,realDue=0,expiry=0,retry=0;
     Us cost=0,costAt=0,cool=0,lastRealPresent=0;
+    Us probeDelay=transientRetry,presentCost=0,presentAt=0;
     unsigned failures=0,backoff=0;
     Frame last{}, pending{};
     Skip skip=Skip::none;
     bool mid=false,creditMissing=false,enabled,stopped=false,afterMid=false;
     bool adaptive; Us refreshSpan,minMidGap;
-    bool midDelayed=false;
+    bool midDelayed=false,overBudget=false,recoveryProbe=false;
     explicit Plan(unsigned cap,unsigned hz,bool x2,bool dynamic=false):
         step(period(cap)),enabled(x2&&doubleRate(cap,hz)),adaptive(dynamic),
         refreshSpan(hz?period(hz)*2:step),minMidGap(minPresentGap(hz)){}
     void reset(){
         last={};pending={};mid=creditMissing=afterMid=false;
-        retry=cost=cool=costAt=lastRealPresent=0; failures=backoff=0;midDelayed=false;
+        retry=cost=cool=costAt=lastRealPresent=presentCost=presentAt=0;
+        probeDelay=transientRetry;overBudget=recoveryProbe=false;
+        failures=backoff=0;midDelayed=false;
     }
     void stop(){reset();stopped=true;}
-    void sample(Us duration,Us now){
+    void sample(Us duration,Us now,Us available=0){
         if(duration<=0)return;
-        // The actual submitted job is measured even when its ticket was cancelled.
-        // After a controlled probe, replace a stale estimate rather than dragging
-        // an old overload forward forever.
-        cost=adaptive&&now-costAt>=adaptiveRetry?duration:std::max(duration,cost*3/4);
+        // Measure submitted request-to-completion time even after cancellation.
+        // A single transient excursion permits a probe after 250 ms. Repeated
+        // expensive measurements back off to 500 ms then 1 s. A cheap
+        // recovery measurement replaces the expired peak immediately.
+        if(adaptive){
+            bool expensive=duration+350>=(available>0?available:step*9/20);
+            Us oldWindow=overBudget?probeDelay:adaptiveRetry;
+            cost=now-costAt>=oldWindow||(!expensive&&overBudget)
+                ?duration:std::max(duration,cost*3/4);
+            probeDelay=expensive?(overBudget?std::min(adaptiveRetry,probeDelay*2):transientRetry):transientRetry;
+            overBudget=expensive;
+        }else cost=std::max(duration,cost*3/4);
         costAt=now;
+    }
+    void samplePresent(Us duration,Us now){
+        if(!adaptive||duration<=0)return;
+        presentCost=now-presentAt>=presentHistoryAge?duration:std::max(duration,presentCost*3/4);
+        presentAt=now;
     }
     void pressure(Us now){
         if(++failures>=2)cool=now+std::max<Us>(100000,step*4);
@@ -132,7 +150,7 @@ struct Plan {
            now-f.source>=maxAge(step)||
            f.id<=std::max(last.id,pending.id)||f.source<=std::max(last.source,pending.source))
             return Admission::stale;
-        skip=Skip::none;midDelayed=false;
+        skip=Skip::none;midDelayed=recoveryProbe=false;
         bool replacing=pending.id!=0;
         // A drawing retry belongs to a ticket, not the next real after
         // expiry. Native credit ownership is independent and stays latched.
@@ -179,8 +197,16 @@ struct Plan {
             if(earliest>=cutoff){skip=Skip::pacing;return Admission::pressure;}
             if(earliest>midDue){midDue=earliest;midDelayed=true;}
         }
-        Us estimate=now-costAt<(adaptive?adaptiveRetry:350000) ? cost : 0;
+        Us window=adaptive?(overBudget?probeDelay:adaptiveRetry):350000;
+        Us estimate=now-costAt<window ? cost : 0;
         if(now+std::max<Us>(800,estimate+350)>=cutoff){skip=Skip::budget;return Admission::budget;}
+        // A long draw can occupy the presenter through the next real target
+        // even when interpolation itself is cheap. Never move the real target.
+        if(adaptive&&presentAt&&now-presentAt<presentHistoryAge&&
+           std::max(midDue,now+std::max<Us>(800,estimate+350))+presentCost>=targetReal){
+            skip=Skip::presentPressure;return Admission::pressure;
+        }
+        recoveryProbe=adaptive&&overBudget&&cost&&now-costAt>=window;
         realDue=targetReal;
         mid=true;
         return Admission::generate;

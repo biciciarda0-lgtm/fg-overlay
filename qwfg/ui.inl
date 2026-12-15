@@ -17,7 +17,7 @@ struct App {
     std::thread thread;
     std::wstring status=L"Choose a window, start, then return to the game.";
     Metrics last;
-    bool closing=false,disabled=false,bad=false,hudKey=false;
+    bool closing=false,disabled=false,bad=false,hudKey=false,hudLegacy=false;
     ~App(){
         if(session)session->stop.set();
         if(thread.joinable())thread.join();
@@ -128,15 +128,22 @@ struct App {
         auto run=std::make_shared<Session>(Config{choices[src],outputMode(mode),caps[rate],selectedDevice.luid,selectedDevice.name,mode>=4,bool(option&1),option>=2});
         require(RegisterHotKey(window,11,MOD_CONTROL|MOD_SHIFT|MOD_NOREPEAT,VK_F11)!=0,
                 "Ctrl + Shift + F11 is already in use. Capture did not start.");
-        hudKey=RegisterHotKey(window,10,MOD_CONTROL|MOD_SHIFT|MOD_NOREPEAT,VK_F10)!=0;
-        if(!hudKey)report("hud_hotkey_unavailable=1");
+        run->hudPlain=RegisterHotKey(window,10,MOD_NOREPEAT,VK_F10)!=0;
+        hudLegacy=RegisterHotKey(window,12,MOD_CONTROL|MOD_SHIFT|MOD_NOREPEAT,VK_F10)!=0;
+        hudKey=run->hudPlain||hudLegacy;
+        report("hud_hotkey=",run->hudPlain?"F10":hudKey?"Ctrl+Shift+F10":"unavailable");
         try{
             thread=std::thread([run]{
                 run->protect([&]{runSession(*run);});
                 if(!run->error.empty())report("stop_error=",run->error);
                 run->done=true;
             });
-        }catch(...){UnregisterHotKey(window,11);if(hudKey)UnregisterHotKey(window,10);throw;}
+        }catch(...){
+            UnregisterHotKey(window,11);
+            if(run->hudPlain)UnregisterHotKey(window,10);
+            if(hudLegacy)UnregisterHotKey(window,12);
+            hudKey=hudLegacy=false;throw;
+        }
         last={};bad=false;session=run;controls(false);
     }
     void tick(){
@@ -147,7 +154,10 @@ struct App {
             status=session->running()?session->status:L"Stopping...";
         }
         if(session->done){
-            thread.join();UnregisterHotKey(window,11);if(hudKey)UnregisterHotKey(window,10);hudKey=false;
+            thread.join();UnregisterHotKey(window,11);
+            if(session->hudPlain)UnregisterHotKey(window,10);
+            if(hudLegacy)UnregisterHotKey(window,12);
+            hudKey=hudLegacy=false;
             bad=!session->error.empty();
             status=bad?std::wstring(winrt::to_hstring(session->error)):L"Stopped   /   session totals retained";
             disabled=session->quarantined;
@@ -190,7 +200,7 @@ struct App {
         fill(dc,r,bg);
         for(int i=0;i<3;i++)fill(dc,box(32+i*10,29+i*4,6,30-i*4),i==1?blue:mint);
         text(dc,box(75,16,160,54),L"QWFG",large,ink);
-        text(dc,box(234,25,220,36),L"1.0.3.5   /   VALIDATION",bold,muted);
+        text(dc,box(234,25,220,36),L"1.0.3.6   /   VALIDATION",bold,muted);
         text(dc,box(449,25,219,36),session?L"●   SESSION ON":L"○   IDLE",bold,session?mint:muted,DT_RIGHT);
         fill(dc,box(32,80,636,1),edge);
         text(dc,box(32,97,636,23),L"Source window",bold,muted);
@@ -216,7 +226,10 @@ struct App {
         text(dc,box(32,536,636,25),status,bold,bad?amber:mint);
         std::wstring display=last.hz?std::to_wstring(last.hz)+L" Hz   /   ":L"";
         text(dc,box(32,563,636,24),display+L"Session counts and means   ·   Presents may include identical images",normal,muted);
-        text(dc,box(32,662,636,29),L"Ctrl+Shift+F10: HUD   ·   Ctrl+Shift+F11: Stop   ·   Local metrics",normal,muted,DT_CENTER);
+        text(dc,box(32,662,636,29),
+             session&&!hudKey?L"HUD hotkey unavailable   ·   Ctrl+Shift+F11: Stop":
+             session&&!session->hudPlain?L"Ctrl+Shift+F10: HUD   ·   Ctrl+Shift+F11: Stop":
+             L"F10: HUD   ·   Ctrl+Shift+F11: Stop   ·   Local metrics",normal,muted,DT_CENTER);
         BitBlt(dest,0,0,r.right,r.bottom,dc,0,0,SRCCOPY);
         SelectObject(dc,old);DeleteObject(image);DeleteDC(dc);EndPaint(window,&ps);
     }
@@ -241,8 +254,8 @@ struct App {
             case WM_TIMER:a->tick();return 0;
             case WM_HOTKEY:
                 if(w==11)a->stop();
-                else if(w==10&&a->session){
-                    auto mode=(a->session->hud.load()+1)%3;
+                else if((w==10||w==12)&&a->session){
+                    auto mode=nextHudMode(a->session->hud.load(),w==10);
                     a->session->hud.store(mode);a->session->wake.set();
                     report("hud_mode=",mode);
                 }
@@ -276,7 +289,7 @@ int gui(bool test=false){
         RECT r=app.box(0,0,700,708);
         DWORD style=WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX;
         AdjustWindowRectExForDpi(&r,style,FALSE,0,app.dpi);
-        auto h=CreateWindowExW(0,wc.lpszClassName,L"QWFG 1.0.3.5   /   External frame generation",
+        auto h=CreateWindowExW(0,wc.lpszClassName,L"QWFG 1.0.3.6   /   External frame generation",
             style,CW_USEDEFAULT,CW_USEDEFAULT,r.right-r.left,r.bottom-r.top,nullptr,nullptr,wc.hInstance,&app);
         require(h!=nullptr,"Cannot open control panel");
         app.init();

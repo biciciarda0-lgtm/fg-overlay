@@ -313,6 +313,59 @@ void rejectedWorkerRegression(){
     VERIFY(blocked.action(next+700,0,7)==Kind::real);
     std::cout<<"Rejected current worker result promotes real immediately; stale results and source floor passed\n";
 }
+void transientRecoveryRegression(){
+    Plan p(72,144,true,true);
+    p.sample(30000,start,6000);
+    VERIFY(p.overBudget&&p.probeDelay==250000&&p.cost==30000);
+    p.sample(30000,start+250000,6000);
+    VERIFY(p.probeDelay==500000);
+    p.sample(30000,start+750000,6000);
+    VERIFY(p.probeDelay==1000000);
+    p.sample(30000,start+1750000,6000);
+    VERIFY(p.probeDelay==1000000);
+    p.sample(1800,start+2750000,6000);
+    VERIFY(!p.overBudget&&p.probeDelay==250000&&p.cost==1800);
+    p.reset();
+    VERIFY(!p.overBudget&&!p.cost&&!p.recoveryProbe&&!p.presentCost);
+    // Single spike and then a sustained cheap stream. Every real survives,
+    // and recovery occurs on the first eligible input after 250 ms.
+    VERIFY(p.take({1,start,start},start,true)==Admission::seed);
+    p.result(Kind::real,Draw::ok,start);
+    p.sample(30000,start,6000);
+    unsigned reals=1,probes=0,mids=0;Us recovered=0;
+    for(Id i=2;i<=90;++i){
+        Us now=start+Us(i-1)*p.step;
+        auto decision=p.take({i,now,now},now,true);
+        if(decision==Admission::generate){
+            if(p.recoveryProbe){++probes;recovered=now;}
+            p.sample(1800,now+1800,p.cutoff-now);
+            VERIFY(p.action(p.midDue,i)==Kind::mid);
+            p.result(Kind::mid,Draw::ok,p.midDue);++mids;
+        }else VERIFY(decision==Admission::budget);
+        VERIFY(p.action(p.realDue,0)==Kind::real);
+        p.result(Kind::real,Draw::ok,p.realDue);++reals;
+    }
+    VERIFY(reals==90&&probes==1&&recovered>=start+250000&&recovered<start+250000+p.step&&mids>65);
+    std::cout<<"Transient overload recovery: real="<<reals<<" mid="<<mids
+             <<" first probe at "<<(recovered-start)/1000.<<" ms; bounded backoff passed\n";
+}
+void slowDrawRegression(){
+    Plan p(72,144,true,true);
+    VERIFY(p.take({1,start,start},start,true)==Admission::seed);
+    p.result(Kind::real,Draw::ok,start);
+    p.samplePresent(9000,start);
+    auto t=start+p.step;
+    VERIFY(p.take({2,t,t},t,true)==Admission::pressure&&p.skip==Skip::presentPressure);
+    VERIFY(p.realDue==t&&!p.mid&&!p.failures);
+    VERIFY(p.action(t,0)==Kind::real);
+    p.result(Kind::real,Draw::ok,t);
+    p.samplePresent(200,t);
+    p.samplePresent(200,t+1);
+    t+=p.step;
+    VERIFY(p.take({3,t,t},t,true)==Admission::generate);
+    VERIFY(p.cutoff==t+p.step/4+p.step/5&&p.realDue==t+p.step/4+p.step/2);
+    std::cout<<"Slow draw pressure skips optional midpoint without moving real target; cheap draws recover\n";
+}
 void retiredRetryRegression(){
     for(bool replace:{false,true}){
         Plan p(60,144,false,true);
@@ -416,6 +469,8 @@ int main(){
     retiredRetryRegression();
     adaptiveReplay();
     overloadReplay();
+    transientRecoveryRegression();
+    slowDrawRegression();
     pressureReplay();
     leadBoundary();
     VERIFY(wgcUs(10000019)==1000001);
