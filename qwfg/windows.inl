@@ -119,10 +119,11 @@ struct Session {
     Real newest;
     std::wstring status=L"Preparing capture";
     std::string error;
+    std::optional<int32_t> errorCode;
     explicit Session(Config c):cfg(std::move(c)){}
     bool running()const{return !stop.signaled();}
-    void fail(std::string e){
-        {std::lock_guard g(mutex);if(error.empty())error=std::move(e);}
+    void fail(std::string e,std::optional<int32_t> code={}){
+        {std::lock_guard g(mutex);if(error.empty()){error=std::move(e);errorCode=code;}}
         stop.set();
     }
     void state(const wchar_t* message){std::lock_guard g(mutex);status=message;}
@@ -132,7 +133,7 @@ struct Session {
     bool newer(){std::lock_guard g(mutex);return bool(newest);}
     template<class F> void protect(F fn){
         try{Apartment apt;fn();}
-        catch(const winrt::hresult_error& e){fail("Windows capture error "+std::to_string(int32_t(e.code())));}
+        catch(const winrt::hresult_error& e){fail("Windows capture error "+std::to_string(int32_t(e.code())),int32_t(e.code()));}
         catch(const std::exception& e){fail(e.what());}
         catch(...){fail("Unexpected session failure");}
     }

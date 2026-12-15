@@ -288,3 +288,8 @@ Start with the same cap and resolution in Capture only, Real only, then X2. Keep
 - `pending_seen` counts arrivals evaluated with a pending ticket. A stale candidate leaves it intact (`pending_kept`). Actual replacements (`replaced_real`) split into `replace_mid_pending`, `replace_after_mid` and `replace_real_only`. The overlapping subsets `replace_missing_credit` and `replace_expired` indicate missing permission or an already expired ticket. Mailbox replacements happen upstream.
 
 See [TESTS.md](TESTS.md) for the offline benchmark, manual A/B procedure and log sharing. [ARCHITECTURE.md](ARCHITECTURE.md) describes synchronization, limitations and the upstream fix. The wrapper and adapted LarpFG code are MIT licensed. ZeroFG and Vulkan headers use Apache-2.0. See LICENSE, NOTICE and licenses/.
+
+
+### Security-only privacy baseline
+
+Session ZIP names use opaque random reservation IDs, not the local clock or process ID. The legacy trace PID column is retained as zero for analysis compatibility. Absolute wall-clock timestamps and raw exception strings are not persisted; the UI may show technical errors locally, and log errors contain fixed stage labels plus numeric Windows codes where available. GPU model/driver, resolution, timings, relative/monotonic counters and frame statistics remain diagnostic data. Do not publish diagnostic archives without inspecting them. No automatic log upload is implemented.

@@ -19,10 +19,15 @@ jobs:
         with:
           persist-credentials: false
       - run: cmake -S qwfg -B build -A "x64,version=10.0.26100.0" -DCMAKE_REQUIRE_FIND_PACKAGE_Python3=ON
+      - name: Inspect pinned dependency source trees
+        run: python qwfg/security_dependency_audit.py build/_deps
       - run: cmake --build build --config Release --parallel 2
       - run: ctest --test-dir build -C Release --verbose --output-on-failure
       - name: Install the tested build
         run: cmake --install build --config Release --prefix package
+      - name: Isolated Windows privacy and runtime monitoring
+        shell: pwsh
+        run: ./qwfg/security_runtime_audit.ps1 -Executable package/QWFG.exe
       - name: Record executable SHA-256 before transfer
         id: hash
         shell: pwsh

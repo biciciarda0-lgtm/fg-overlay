@@ -146,7 +146,7 @@ struct App {
                     report("QWFG 1.1.0 Alpha 2.3 hud_hotkey=",run->hudPlain?"F10":key?"Ctrl+Shift+F10":"unavailable");
                     runSession(*run);
                 });
-                if(!run->error.empty())report("stop_error=",run->error);
+                if(!run->error.empty())reportFailure(FailureStage::session,run->errorCode); // raw text remains UI-only
                 try{endSessionLog(run->traceWritten,run->filesOK);}
                 catch(const std::exception& e){run->fail(e.what());}
                 run->done=true;
