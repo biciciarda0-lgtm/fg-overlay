@@ -9,6 +9,10 @@ struct Marker {
                 for(unsigned x=0;x<markWidth;++x)
                     patterns[t][y*markWidth+x]=markerPixel(t,x,y);
     }
+    void paint(Graphics& g,ID3D11Texture2D* back,Id token,bool enabled)const{
+        if(!enabled)return;
+        put(g,back,token);
+    }
     void put(Graphics& g,ID3D11Texture2D* back,Id token)const{
         unsigned left=(g.w-markWidth)/2,top=g.h-markHeight-8;
         D3D11_BOX box{left,top,0,left+markWidth,top+markHeight,1};
@@ -80,12 +84,12 @@ struct Trace {
     bool save()const{
         const char* traceName="qwfg-trace.csv";
         const char* phaseName="qwfg-phase.csv";
-        std::ofstream out(sessionFolder/traceName);
+        std::ofstream out(qw::archive::newOutput(sessionFolder,traceName));
         csv(out);out.close();
         report("trace_saved=",out.good()," file=",traceName," chain_token=",chainToken," attempts=",rows.size(),
             " omitted=",overflow," os_stats_probes=",probes," disjoint=",disjoint," stats_errors=",errors,
             " sampled_id_matches=",matches," physical_scanout=unknown");
-        std::ofstream slots(sessionFolder/phaseName);
+        std::ofstream slots(qw::archive::newOutput(sessionFolder,phaseName));
         phase.csv(slots,chainToken);slots.close();
         report("phase_saved=",slots.good()," file=",phaseName," chain_token=",chainToken," tickets=",phase.rows.size(),
                " omitted=",phase.omitted," focus_resets=",phase.focusResets," physical_scanout=unknown");

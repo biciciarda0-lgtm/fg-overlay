@@ -1,4 +1,36 @@
-# QWFG 1.1.0 Alpha 2 · budget and logging
+# QWFG 1.1.0 Alpha 3.1.1 · capture path experiment
+
+
+## Alpha 3.1.1: capture path A/B (original Alpha 2.3 base)
+
+- Default timing: X2 stutter / Alpha 2.3, the reference path. Select
+  X2 capture / Alpha 3.1.1 for the same scheduling policy with a different
+  D3D11 capture-slot lookup. The original timing code and FG worker are
+  byte-identical to Alpha 2.3. No 1.2.x timing, shader or executable
+  reused. Carry forward only the reviewed local session archive safety
+  patch (no-follow reads, exclusive temporary creation and safe cleanup).
+- The experimental slot lookup prefers free unused slots and checks up
+  to six released slots under one context access, using non-flushing
+  completion queries. It refuses expired work before queries and copy.
+  No extra textures, queues, polling loop or wait for GPU completion.
+  It may still increase lock hold duration with several busy slots.
+- System WGC + trace (no marker) preserves the diagnostics without
+  drawing the existing 56x12 bottom-center marker. Older marker modes
+  remain available. This does not repair general interpolation artifacts.
+- Session summary adds capture_lock_entries, capture_query_polls, host
+  Present gap count, p95/p99 2 ms histogram upper bounds, exact max and
+  gaps over 100 ms. Overflow quantiles use exact worst as a conservative
+  bound. Focus resets do not create artificial gap samples.
+- Test Auto, game overlay Native and System WGC + trace. Compare the
+  reference and new timing modes for 50 seconds each at both 30 FPS and
+  uncapped; compare independent game FPS, accepted/received, FG/real,
+  host p95/p99, worst gaps and capture-context time. A lower query/lock
+  count alone does not establish better FPS or smoothness. If worse,
+  use the reference; source/game stalls and physical scanout remain
+  unverified. WARP tests ensure six-slot lease bound, expiry, pixel
+  equality, query reuse and marker-free pixels; portable gap test
+  checks exact bucket boundaries and overflow.
+
 
 ## What A2 changes
 

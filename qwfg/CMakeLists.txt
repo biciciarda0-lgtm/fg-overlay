@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(qwfg VERSION 1.1.0 LANGUAGES CXX) # Alpha 2.3
+project(qwfg VERSION 1.1.0 LANGUAGES CXX) # Alpha 3.1.1
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "64-bit build required")
 endif()
@@ -51,6 +51,9 @@ if(MSVC)
   target_compile_options(QWFG PRIVATE /bigobj /utf-8)
 endif()
 enable_testing()
+add_executable(gap_histogram_test gap_histogram_test.cpp)
+target_compile_features(gap_histogram_test PRIVATE cxx_std_20)
+add_test(NAME gap_histogram COMMAND gap_histogram_test)
 add_executable(cadence_guard_replay cadence_guard_replay.cpp)
 target_compile_features(cadence_guard_replay PRIVATE cxx_std_20)
 add_test(NAME cadence_guard COMMAND cadence_guard_replay)

@@ -168,7 +168,7 @@ struct Output {
                 ContextGuard guard(mt.get(),copyTiming);
                 if(copyBudget(guard.entered,deadline)&&s.running()){
                     g.ctx->CopyResource(back.get(),src);
-                    if(trace)trace->marker.put(g,back.get(),token);
+                    if(trace)trace->marker.paint(g,back.get(),token,s.cfg.traceMarker);
                     copied=true;
                 }
             }
@@ -266,6 +266,7 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
     Plan p(s.cfg.cap,hz,worker.gpu!=nullptr,true,s.cfg.stable,s.cfg.fastBudget,s.cfg.guardedCadence,s.cfg.balancedCadence,s.cfg.stutterRecovery);
     auto* slots=display.trace?&display.trace->phase:nullptr;
     report("x2_timing=",p.a23?"stutter_alpha23":p.a22?"balanced_alpha22":p.a21?"cadence_alpha21":p.a2?"adaptive_alpha2":p.stable?"stable_alpha11":p.enabled?"legacy":"off",
+           " capture_batch=",s.cfg.captureBatch," trace_marker=",s.cfg.traceMarker,
            " phase_limit_us=",p.stable?RealPhase::limit:0," physical_scanout=unknown");
     unsigned earlyProbes=0,guardClamps=0,balancedShifts=0,spikeProbes=0;
     Real previous,current;
@@ -412,7 +413,7 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                         else{++m.real;m.realAge.add((end-source)/1e3);}
                         if(m.last){
                             Us gap=end-m.last;
-                            m.gap.add(gap/1e3);
+                            m.gap.add(gap/1e3);m.presentGaps.add(gap);
                             if(gap<minPresentGap(m.hz)){
                                 if(mid)++m.shortToMid;else ++m.shortToReal;
                             }
@@ -469,12 +470,12 @@ void runSession(Session& s){
     bool automatic=s.cfg.cap==0;
     if(automatic)s.cfg.cap=autoCap(hz?hz:120);
     s.count([&](Metrics& m){m.hz=hz;m.frameBytes=uint64_t(g.w)*g.h*4;});
-    report("QWFG 1.1.0 Alpha 2.3 start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
+    report("QWFG 1.1.0 Alpha 3.1.1 start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
         " adapter=",winrt::to_string(s.cfg.adapter)," dimensions=",g.w,"x",g.h,
         " frame_payload_bytes=",uint64_t(g.w)*g.h*4," cap=",s.cfg.cap," automatic=",automatic," hz=",hz," mode=",s.cfg.mode==Mode::x2?"X2":s.cfg.mode==Mode::preview?"preview":
         s.cfg.mode==Mode::real?"real_only":"capture_only"," qpc_hz=",qpcFrequency()," wgc_tick_ns=100");
     logRefresh(mon);
-    report("trace_requested=",s.cfg.trace," game_fps=unknown scanout=unknown");
+    report("trace_requested=",s.cfg.trace," trace_marker=",s.cfg.traceMarker," capture_batch=",s.cfg.captureBatch," game_fps=unknown scanout=unknown");
     Worker worker(s,g);
     if((s.cfg.mode==Mode::x2||s.cfg.mode==Mode::preview)&&doubleRate(s.cfg.cap,hz)){
         worker.gpu=std::make_unique<Interop>();
@@ -558,11 +559,40 @@ void warpTest(unsigned width,unsigned height){
         pattern.data()+y*g.w,4*g.w);
     g.ctx->Unmap(staging.get(),0);
     require(same,"Capture copy mismatch");
+    {
+        CapturePool batched(g);
+        CopyTiming t;
+        auto expired=batched.publish(src.get(),{},t,nowUs()-1,true);
+        require(!expired&&t.expired&&t.entries==1,"Batched expired capture");
+        std::array<Real,6> live;
+        for(unsigned i=0;i<6;++i){
+            t={};live[i]=batched.publish(src.get(),{i+1,100,100},t,INT64_MAX,true);
+            require(live[i]&&t.entries==1&&t.polls==0,"Batched untouched slot");
+        }
+        t={};require(!batched.publish(src.get(),{},t,INT64_MAX,true)&&!t.entries,"Batched leased slots");
+        // Offline readback synchronizes this copy only in the test.
+        g.ctx->CopyResource(staging.get(),live[0]->tex.get());
+        hr(g.ctx->Map(staging.get(),0,D3D11_MAP_READ,0,&view),"WARP batched map");
+        bool ok=true;
+        for(unsigned y=0;y<g.h;++y)ok&=!memcmp(static_cast<char*>(view.pData)+view.RowPitch*y,pattern.data()+y*g.w,4*g.w);
+        g.ctx->Unmap(staging.get(),0);
+        require(ok,"Batched capture copy mismatch");
+        live[0].reset();
+        t={};auto reused=batched.publish(src.get(),{8,100,100},t,INT64_MAX,true);
+        require(reused&&t.entries==1&&t.polls==1,"Batched completion query and reuse");
+    }
     Trace trace;
     auto marked=g.texture();
+    g.ctx->CopyResource(marked.get(),held[0]->tex.get());
+    trace.marker.paint(g,marked.get(),31,false);
+    g.ctx->CopyResource(staging.get(),marked.get());
+    hr(g.ctx->Map(staging.get(),0,D3D11_MAP_READ,0,&view),"WARP marker-free map");
+    for(unsigned y=0;y<g.h;++y)same&=!memcmp(static_cast<char*>(view.pData)+view.RowPitch*y,pattern.data()+y*g.w,4*g.w);
+    g.ctx->Unmap(staging.get(),0);
+    require(same,"Marker-free copy changed pixels");
     for(Id token:{Id(31),Id(32)}){
         g.ctx->CopyResource(marked.get(),held[0]->tex.get());
-        trace.marker.put(g,marked.get(),token);
+        trace.marker.paint(g,marked.get(),token,true);
         g.ctx->CopyResource(staging.get(),marked.get());
         hr(g.ctx->Map(staging.get(),0,D3D11_MAP_READ,0,&view),"WARP marker map");
         for(unsigned y=0;y<g.h;++y){

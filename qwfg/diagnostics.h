@@ -33,6 +33,29 @@ inline Cadence difference(Cadence a,const Cadence& b){
     return a;
 }
 
+// Bounded host Present-gap evidence; not scanout or game FPS.
+struct GapHistogram {
+    static constexpr Us width=2000,maxBin=100000;
+    std::array<uint64_t,51> bins{};
+    uint64_t count=0,over100=0;
+    Us worst=0;
+    void add(Us gap){
+        if(gap<0)return;
+        size_t i=gap<=maxBin?size_t(gap?((gap-1)/width):0):50;
+        ++bins[i];++count;over100+=gap>maxBin;
+        worst=std::max(worst,gap);
+    }
+    Us percentile(unsigned percent)const{
+        if(!count||!percent||percent>100)return -1;
+        uint64_t target=count/100*percent+((count%100)*percent+99)/100;
+        uint64_t seen=0;
+        for(size_t i=0;i<bins.size();++i){
+            seen+=bins[i];if(seen>=target)return i==50?worst:Us(i+1)*width;
+        }
+        return worst;
+    }
+};
+
 // The caller has already submitted a copy to the protected immediate
 // context. Release can block. It only touches the producer's WGC handles.
 template<class Offer,class Release>

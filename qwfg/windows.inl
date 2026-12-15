@@ -47,6 +47,7 @@ struct Config {
     LUID luid;
     std::wstring adapter;
     bool reduced=false,paced=false,trace=false,stable=false,fastBudget=false,guardedCadence=false,balancedCadence=false,stutterRecovery=false;
+    bool captureBatch=false,traceMarker=false;
 };
 struct Average {
     uint64_t n=0;
@@ -81,6 +82,8 @@ struct Metrics {
     std::array<uint64_t,size_t(Skip::count)> skip{};
     Range rawAge,rawDelta,arrivalDelta;
     Average drain,surface,waitContext,queryCall,copyCall,close;
+    uint64_t captureLockEntries=0,captureQueryPolls=0;
+    GapHistogram presentGaps;
     uint64_t captured=0,accepted=0,limited=0,invalid=0,busy=0,replaced=0;
     uint64_t jobs=0,completed=0,real=0,mid=0,late=0,skipped=0,stale=0,abandoned=0,submittedCost=0;
     uint64_t noCredit=0,drawing=0,cached=0,paused=0;
@@ -112,7 +115,7 @@ struct Session {
     Event stop{true},wake;
     std::atomic<bool> done=false,quarantined=false;
     std::atomic<unsigned> hud{0};
-    bool traceWritten=false,filesOK=true;
+    bool traceWritten=false,filesOK=true,rawRetained=false;
     bool hudPlain=false; // immutable after hotkey registration, before worker start
     std::mutex mutex;
     Metrics totals;
@@ -151,6 +154,10 @@ void summary(Session& s,Us start,const char* label){
         " drained_extra=",m.drained," evaluated=",m.evaluated," focus_discard=",m.unfocused,
         " zero=",m.zero," duplicate=",m.duplicate," backward=",m.backward," future=",m.future," old=",m.old,
         " lead_over_1ms=",m.lead," clock_real_only=",m.untrusted," source_gap=",m.jumps,
+        " capture_lock_entries=",m.captureLockEntries," capture_query_polls=",m.captureQueryPolls,
+        " present_gap_count=",m.presentGaps.count," gap_p95_upper_us=",m.presentGaps.percentile(95),
+        " gap_p99_upper_us=",m.presentGaps.percentile(99)," gap_max_us=",m.presentGaps.worst,
+        " gap_over_100ms=",m.presentGaps.over100,
         " copy_expired=",m.expiredCopy," copy_focus_lost=",m.lostFocus,
         " focus_reset=",m.focusReset," idle_hide=",m.idleHide," pre_focus=",m.preFocus,
         " seeds=",m.seeds," expired_real=",m.expiredReal,
@@ -327,6 +334,7 @@ struct Graphics {
 struct CopyTiming {
     Us enter=0,query=0,copy=0;
     bool expired=false;
+    unsigned entries=0,polls=0;
 };
 // Explicitly enter the same runtime lock used by the protected immediate
 // context. No session lock, WGC Close, allocation or GPU wait inside it.
@@ -334,7 +342,7 @@ struct ContextGuard {
     ID3D11Multithread* mt;
     Us entered;
     ContextGuard(ID3D11Multithread* m,CopyTiming& cost):mt(m){
-        Us t=nowUs();mt->Enter();entered=nowUs();cost.enter+=entered-t;
+        Us t=nowUs();mt->Enter();entered=nowUs();cost.enter+=entered-t;++cost.entries;
     }
     ~ContextGuard(){mt->Leave();}
 };
@@ -355,11 +363,50 @@ struct CapturePool {
             hr(g.dev->CreateQuery(&q,p.copied.put()),"Copy completion");
         }
     }
-    Real publish(ID3D11Texture2D* src,Frame frame,CopyTiming& cost,Us expiry){
+    // Only the capture producer modifies slot leases/pending. Expired weak
+    // leases cannot become live again until this producer publishes anew.
+    // Keep at most six nonblocking queries in one context acquisition.
+    // No allocation, wait for GPU, frame Close or session lock under it.
+    Real publishBatched(ID3D11Texture2D* src,Frame frame,CopyTiming& cost,Us expiry){
+        bool free=false;
+        for(auto& slot:slots)free|=slot.lease.expired();
+        if(!free)return {};
+        Storage* chosen=nullptr;
+        {
+            ContextGuard guard(mt.get(),cost);
+            if(guard.entered>=expiry){cost.expired=true;return {};}
+            // First use untouched slots: no poll required.
+            for(auto& slot:slots)if(slot.lease.expired()&&!slot.pending){chosen=&slot;break;}
+            if(!chosen)for(auto& slot:slots){
+                if(!slot.lease.expired()||!slot.pending)continue;
+                Us t=nowUs();
+                if(t>=expiry){cost.expired=true;return {};}
+                ++cost.polls;
+                HRESULT r=g.ctx->GetData(slot.copied.get(),nullptr,0,D3D11_ASYNC_GETDATA_DONOTFLUSH);
+                cost.query+=nowUs()-t;
+                if(r==S_FALSE)continue;
+                hr(r,"Capture completion");
+                if(r==S_OK){chosen=&slot;break;}
+            }
+            if(!chosen)return {};
+            const Us start=nowUs();
+            if(start>=expiry){cost.expired=true;return {};}
+            g.copy(chosen->tex.get(),src);
+            g.ctx->End(chosen->copied.get());
+            cost.copy=nowUs()-start;
+        }
+        chosen->pending=true;
+        auto lease=std::make_shared<ImageSlot>(ImageSlot{chosen->tex,frame});
+        chosen->lease=lease;
+        return lease;
+    }
+    Real publish(ID3D11Texture2D* src,Frame frame,CopyTiming& cost,Us expiry,bool batched=false){
+        if(batched)return publishBatched(src,frame,cost,expiry);
         for(auto& slot:slots){
             if(!slot.lease.expired())continue;
             if(slot.pending){
                 ContextGuard guard(mt.get(),cost);
+                ++cost.polls;
                 HRESULT r=g.ctx->GetData(slot.copied.get(),nullptr,0,D3D11_ASYNC_GETDATA_DONOTFLUSH);
                 cost.query+=nowUs()-guard.entered;
                 if(r==S_FALSE)continue;
@@ -517,7 +564,7 @@ void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
         g.validateSurface(tex.get());
         Us surfaceEnd=nowUs(),expiry=stamp+maxAge(source.interval);
         CopyTiming timing;
-        auto held=owned.publish(tex.get(),{source.serial,stamp,now,source.trusted,evidence},timing,expiry);
+        auto held=owned.publish(tex.get(),{source.serial,stamp,now,source.trusted,evidence},timing,expiry,s.cfg.captureBatch);
         // The private lease and its query are already ordered on the
         // same protected context. Keep WGC refs here until Close returns.
         Us closing=0;
@@ -548,6 +595,7 @@ void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
         s.count([&](Metrics& m){
             m.surface.add((surfaceEnd-surfaceStart)/1e3);
             m.waitContext.add(timing.enter/1e3);m.queryCall.add(timing.query/1e3);
+            m.captureLockEntries+=timing.entries;m.captureQueryPolls+=timing.polls;
             if(held)m.copyCall.add(timing.copy/1e3);
             else if(timing.expired)++m.expiredCopy;
             else ++m.busy;

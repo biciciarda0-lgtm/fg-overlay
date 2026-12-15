@@ -1,0 +1,87 @@
+name: QWFG Alpha 3.1.1 capture optimization validation
+on:
+  push:
+    branches: [qwfg-alpha3-1-1]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - run: cmake -S qwfg -B build -A "x64,version=10.0.26100.0" -DCMAKE_REQUIRE_FIND_PACKAGE_Python3=ON
+      - run: python qwfg/security_dependency_audit.py build/_deps
+      - run: cmake --build build --config Release --parallel 2
+      - run: ctest --test-dir build -C Release --verbose --output-on-failure
+      - name: Validate isolated runtime behavior
+        shell: pwsh
+        run: ./qwfg/security_runtime_audit.ps1 -Executable build/Release/QWFG.exe
+      - name: Install audited candidate
+        run: cmake --install build --config Release --prefix package
+      - name: Verify package and record exact executable hash
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expected = @('QWFG.exe','README.md','ARCHITECTURE.md','TESTS.md','LICENSE','NOTICE','licenses/ZeroFG-Apache-2.0.txt','licenses/ZeroFG-ATTRIBUTION.md','licenses/Vulkan-Headers-LICENSE.md')
+          $root = (Resolve-Path package).Path
+          $actual = @(Get-ChildItem -LiteralPath $root -Recurse -File -Force | ForEach-Object { [IO.Path]::GetRelativePath($root,$_.FullName).Replace('\','/') })
+          if (Compare-Object ($expected | Sort-Object) ($actual | Sort-Object)) { throw 'Unexpected installed files' }
+          $hash = (Get-FileHash package/QWFG.exe -Algorithm SHA256).Hash
+          if ($hash -ne (Get-FileHash build/Release/QWFG.exe -Algorithm SHA256).Hash) { throw 'Installed executable differs from tested build' }
+          Write-Host "Candidate EXE SHA256: $hash"
+          Compress-Archive -Path package/* -DestinationPath QWFG-1.1.0-Alpha3.1.1-win-x64.zip
+          Expand-Archive -LiteralPath QWFG-1.1.0-Alpha3.1.1-win-x64.zip -DestinationPath candidate-check
+          foreach ($p in $expected) {
+            if ((Get-FileHash "package/$p").Hash -ne (Get-FileHash "candidate-check/$p").Hash) { throw "Archive round-trip mismatch: $p" }
+          }
+          $zipHash = (Get-FileHash QWFG-1.1.0-Alpha3.1.1-win-x64.zip).Hash
+          "QWFG_ZIP_SHA=$zipHash" >> $env:GITHUB_ENV
+          "QWFG_EXE_SHA=$hash" >> $env:GITHUB_ENV
+          Write-Host "Package SHA256: $zipHash"
+      - name: Microsoft Defender independent scan before publication
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $status = Get-MpComputerStatus
+          if (-not $status.AntivirusEnabled -or -not $status.AMServiceEnabled) { throw 'Defender unavailable or inactive; scan not verified' }
+          Update-MpSignature
+          $status = Get-MpComputerStatus
+          if ($status.DefenderSignaturesOutOfDate -or $status.AntivirusSignatureAge -gt 1) { throw 'Defender definitions not current' }
+          Write-Host "Defender signatures: $($status.AntivirusSignatureVersion)"
+          $platform = Join-Path $env:ProgramData 'Microsoft\Windows Defender\Platform'
+          $exe = Get-ChildItem -LiteralPath $platform -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | ForEach-Object { Join-Path $_.FullName 'MpCmdRun.exe' } | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          if (-not $exe) { $exe = Join-Path $env:ProgramFiles 'Windows Defender\MpCmdRun.exe' }
+          if (-not (Test-Path -LiteralPath $exe)) { throw 'Defender scanner unavailable' }
+          $before = Get-Date
+          foreach ($target in @('package','QWFG-1.1.0-Alpha3.1.1-win-x64.zip')) {
+            & $exe -Scan -ScanType 3 -File (Resolve-Path $target).Path
+            if ($LASTEXITCODE -ne 0) { throw "Defender scan failed or flagged $target" }
+          }
+          $detections = @(Get-MpThreatDetection | Where-Object { $_.InitialDetectionTime -ge $before })
+          if ($detections.Count -gt 0) { throw 'Defender reported a detection during scan' }
+          if ((Get-FileHash package/QWFG.exe).Hash -ne (Get-FileHash build/Release/QWFG.exe).Hash) { throw 'Candidate changed during scan' }
+          if ((Get-FileHash candidate-check/QWFG.exe).Hash -ne (Get-FileHash package/QWFG.exe).Hash) { throw 'Candidate extraction mismatch' }
+          Write-Host 'Defender custom scans finished; no new threat detections; executable hash unchanged.'
+      - name: Verify scanned bytes and create checksum
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = 'QWFG-1.1.0-Alpha3.1.1-win-x64.zip'
+          if ((Get-FileHash $zip).Hash -ne $env:QWFG_ZIP_SHA) { throw 'ZIP changed during scanning' }
+          if ((Get-FileHash package/QWFG.exe).Hash -ne $env:QWFG_EXE_SHA) { throw 'EXE changed during scanning' }
+          "$($env:QWFG_ZIP_SHA.ToLowerInvariant())  $zip" | Set-Content -Encoding ascii SHA256SUMS.txt
+      - name: Publish tested Alpha 3.1.1 build
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: QWFG-1.1.0-Alpha3.1.1-tested
+          path: |
+            QWFG-1.1.0-Alpha3.1.1-win-x64.zip
+            SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+      - name: Validation summary
+        run: echo "Candidate checks completed. Passing scans do not guarantee safety or physical game performance."
