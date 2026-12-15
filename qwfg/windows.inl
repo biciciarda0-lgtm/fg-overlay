@@ -46,7 +46,7 @@ struct Config {
     unsigned cap;
     LUID luid;
     std::wstring adapter;
-    bool reduced=false,paced=false,trace=false,stable=false,fastBudget=false,guardedCadence=false;
+    bool reduced=false,paced=false,trace=false,stable=false,fastBudget=false,guardedCadence=false,balancedCadence=false;
 };
 struct Average {
     uint64_t n=0;
