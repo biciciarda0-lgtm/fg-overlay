@@ -1,4 +1,4 @@
-# QWFG 1.1.0 Alpha 2.2 · experimental Windows x64 prototype
+# QWFG 1.1.0 Alpha 2.3 · experimental Windows x64 prototype
 
 Choose **System WGC**, **Auto**, **X2 / Game overlay / Native** and select one timing mode.
 
@@ -9,13 +9,17 @@ Choose **System WGC**, **Auto**, **X2 / Game overlay / Native** and select one t
 | X2 adaptive / Alpha 2 | Unchanged A2 control |
 | X2 cadence / Alpha 2.1 | A2 with a recent-arrival deadline guard |
 | X2 balanced / Alpha 2.2 | Mixed-cadence recognition and balanced midpoint scheduling |
+| X2 stutter / Alpha 2.3 | A2.2 timing + bounded worker-spike recovery |
 
-For the new patch choose **X2 balanced / Alpha 2.2**. Keep Alpha 2.1, Legacy and Alpha 2
-as controls. Test in-game 30 FPS then uncapped at the same location, using
+For the new patch choose **X2 stutter / Alpha 2.3**. Compare with **X2 balanced / Alpha 2.2**. All older selectors remain available. Test in-game 30 FPS then uncapped at the same location, using
 System WGC + trace and Native first. Stop between runs; send each session ZIP.
-The new mode recognizes repeated short/long source intervals and schedules
-optional generated frames toward the center of the real interval. Regular
-cadence uses the original A2 policy. It does not guarantee physical scanout.
+The new mode retains A2.2 timing. After a proven cheap worker history,
+one bounded recovery probe may resume optional work earlier after an
+isolated cost spike, without extending its deadline or bypassing credit,
+clock or sequence checks. Missing source frames cannot be reconstructed
+on time after a stall. The existing phase trace adds producer observations
+to help distinguish source delivery from producer processing. Physical
+scanout and game FPS remain unmeasured.
 No new capture API, engine, or log files were added.
 
 Stop between runs. F10 remains available. Half FG is a separate manual
