@@ -1,6 +1,22 @@
-# QWFG 1.0.3.2 · Windows x64 validation candidate
+# QWFG 1.0.3.3 · Windows x64 validation candidate
 
 External X2 interpolation for one selected SDR window. The goal is an ordered stream of real frames with a generated midpoint between adjacent frames. **Game testing is still required.** Successful overlay Presents can include identical images. Neither their count nor a compute benchmark measures game FPS or scanout.
+
+## Patch 1.0.3.3
+
+A conservative adaptive pacing guard handles a late successful real
+submission followed too quickly by an optional midpoint. Require half
+a display period of host-side spacing from the previous real completion
+(about 3.47 ms at 144 Hz). Shift only the optional midpoint within its
+original window; if it cannot fit, skip interpolation and keep the real
+due immediately, subject to source time and native credit. Never extend
+the midpoint cutoff or the original real target to accommodate the shift.
+
+The log adds skip_pacing, pacing_delayed_jobs and short_present_gap_to_mid
+and short_present_gap_to_real. These count host scheduling events, not
+physical scanout. The guard can reduce generated-frame coverage during
+compressed arrivals; actual smoothness and FPS must be evaluated in games.
+Shaders, capture, GPU copy protocol and DXGI latency remain unchanged.
 
 ## Patch 1.0.3.2
 

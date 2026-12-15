@@ -192,26 +192,36 @@ void adaptiveReplay(){
     VERIFY(autoCap(144)==72&&autoCap(143)==72&&autoCap(60)==30&&autoCap(120)==60);
     Source s(72,true);Plan p(72,144,true,true);
     Us raw=start;
-    unsigned generated=0;
+    unsigned generated=0,pacingSkipped=0;
+    Us priorEnd=0;
     for(unsigned i=0;i<150;++i){
         // 72 -> 48 -> 36 -> 60 -> 72, measured source and host intervals.
         constexpr Us intervals[]={13889,20833,27778,16667,13889};
         raw+=intervals[i/30];
         Us arrival=raw-4000;
         VERIFY(s.accept(raw,arrival)==Source::Take::frame);
-        auto a=p.take({s.serial,raw,arrival,s.trusted},arrival+300,true);
+        auto a=p.take({s.serial,raw,arrival,s.trusted},std::max(arrival+300,priorEnd),true);
         VERIFY(!s.jumped&&s.serial==i+1);
         if(i){
-            VERIFY(a==Admission::generate);
-            VERIFY(p.cutoff-p.midDue==intervals[i/30]/5);
-            VERIFY(p.action(p.midDue,s.serial)==Kind::mid);
-            p.result(Kind::mid,Draw::ok,p.midDue);
-            ++generated;
+            if(a==Admission::pressure&&p.skip==Skip::pacing){
+                // A faster source transition can squeeze the next mid
+                // against the preceding real. Preserve the real.
+                VERIFY(!p.mid&&i%30==0);
+                ++pacingSkipped;
+            }else{
+                VERIFY(a==Admission::generate);
+                VERIFY(p.cutoff-p.midDue<=intervals[i/30]/5);
+                VERIFY(p.midDue>=priorEnd+minPresentGap(144));
+                VERIFY(p.action(p.midDue,s.serial)==Kind::mid);
+                p.result(Kind::mid,Draw::ok,p.midDue);
+                ++generated;
+            }
         }else VERIFY(a==Admission::seed);
         VERIFY(p.realDue>=raw&&p.action(p.realDue,s.serial)==Kind::real);
-        p.result(Kind::real,Draw::ok,p.realDue);
+        priorEnd=p.realDue;
+        p.result(Kind::real,Draw::ok,priorEnd);
     }
-    VERIFY(generated==149);
+    VERIFY(generated+pacingSkipped==149&&pacingSkipped<=2);
     raw+=100000;
     VERIFY(s.accept(raw,raw-2000)==Source::Take::frame&&s.jumped);
     VERIFY(p.take({s.serial,raw,raw-2000},raw-1800,true)==Admission::cadence&&p.skip==Skip::sequence);
@@ -227,7 +237,7 @@ void adaptiveReplay(){
     p.grant();
     VERIFY(p.action(raw,s.serial)==Kind::real);
     p.result(Kind::real,Draw::ok,raw);
-    std::cout<<"Adaptive 72/48/36/60 Hz: 150 real, 149 midpoint; discontinuity and preflight credit passed\n";
+    std::cout<<"Adaptive 72/48/36/60 Hz: 150 real, "<<generated<<" midpoint, "<<pacingSkipped<<" pacing skips; discontinuity and preflight credit passed\n";
 }
 
 void overloadReplay(){
@@ -329,6 +339,48 @@ void retiredRetryRegression(){
     VERIFY(s.accept(start,start+maxAge(s.interval))==Source::Take::invalid&&s.reason==Source::Reject::old);
     std::cout<<"Expired retry retirement, stale skip preservation and exact age boundary passed\n";
 }
+void lateRealPacingRegression(){
+    // Same frames and cap as the old adaptive policy, but the successful
+    // real returns late. A 144 Hz display gets a half-period host guard.
+    for(unsigned hz:{120u,144u,165u,240u}){
+        Plan p(60,hz,true,true);
+        Us b=start+p.step;
+        Us originalDue=b+p.step/4,originalCutoff=originalDue+p.step/5;
+        Us originalReal=originalDue+p.step/2;
+        Us gap=minPresentGap(hz);
+        VERIFY(gap>0);
+        VERIFY(p.take({1,start,start},start,true)==Admission::seed);
+        // End the old real one quarter of a refresh before nominal mid.
+        Us oldEnd=originalDue-gap/2;
+        p.result(Kind::real,Draw::ok,oldEnd);
+        VERIFY(p.take({2,b,b},oldEnd+100,true)==Admission::generate);
+        VERIFY(p.midDelayed&&p.midDue==oldEnd+gap&&p.midDue>originalDue);
+        VERIFY(p.cutoff==originalCutoff&&p.realDue==originalReal);
+        VERIFY(p.action(p.midDue-1,2)==Kind::wait);
+        VERIFY(p.action(p.midDue,2)==Kind::mid);
+        p.result(Kind::mid,Draw::ok,p.midDue);
+        VERIFY(p.action(originalReal,0)==Kind::real);
+        p.result(Kind::real,Draw::ok,originalReal);
+        p.reset();
+        VERIFY(!p.lastRealPresent&&!p.midDelayed);
+        // Exact lockout boundary: no optional job, no extra delay to real.
+        VERIFY(p.take({3,start,start},start,true)==Admission::seed);
+        oldEnd=originalCutoff-gap;
+        p.result(Kind::real,Draw::ok,oldEnd);
+        Us now=std::max(b,oldEnd);
+        VERIFY(p.take({4,b,b},now,true)==Admission::pressure&&p.skip==Skip::pacing);
+        VERIFY(!p.mid&&!p.failures&&p.realDue==now&&p.action(now,0)==Kind::real);
+        p.result(Kind::real,Draw::ok,now);
+        // Real-only and focus reset never inherit a midpoint guard.
+        p.reset();p.enabled=false;
+        VERIFY(p.take({5,b,b},now,true)==Admission::seed);
+        p.result(Kind::real,Draw::ok,now);
+        VERIFY(p.take({6,b+p.step,b+p.step},b+p.step,true)==Admission::refresh);
+        VERIFY(p.action(b+p.step,0)==Kind::real);
+    }
+    VERIFY(minPresentGap(0)==0);
+    std::cout<<"Late real pacing: 120/144/165/240 Hz, unchanged cutoff/real deadline, exact boundary skip and reset passed\n";
+}
 void copyPolicyRegression(){
     InputCache cache;
     VERIFY(!cache.hit(0)&&!cache.hit(1)&&cache.front==0);
@@ -358,6 +410,7 @@ void copyPolicyRegression(){
              <<" copies in matching pair; stale ID, deadline and payload accounting passed\n";
 }
 int main(){
+    lateRealPacingRegression();
     copyPolicyRegression();
     rejectedWorkerRegression();
     retiredRetryRegression();

@@ -78,6 +78,7 @@ struct Metrics {
     uint64_t jobs=0,completed=0,real=0,mid=0,late=0,skipped=0,stale=0,abandoned=0,submittedCost=0;
     uint64_t noCredit=0,drawing=0,cached=0,paused=0;
     uint64_t workerPreSubmitAbort=0,workerNoResult=0,earlyMidReject=0;
+    uint64_t paceDelayed=0,shortToMid=0,shortToReal=0;
     uint64_t frameBytes=0,inputCopies=0,inputAvoided=0,inputAbortBeforeCopy=0;
     uint64_t cachedAfterCancel=0,cacheReuseAfterCancel=0,backAvoided=0;
     uint64_t noCreditMid=0,noCreditReal=0,creditProbe=0,creditCanceled=0,midLostCredit=0;
@@ -154,6 +155,8 @@ void summary(Session& s,Us start,const char* label){
         " skip_source_fast=",m.skip[size_t(Skip::sourceFast)]," skip_source_slow=",m.skip[size_t(Skip::sourceSlow)],
         " skip_host_fast=",m.skip[size_t(Skip::hostFast)]," skip_host_slow=",m.skip[size_t(Skip::hostSlow)],
         " skip_budget=",m.skip[size_t(Skip::budget)]," skip_clock=",m.skip[size_t(Skip::clock)],
+        " skip_pacing=",m.skip[size_t(Skip::pacing)]," pacing_delayed_jobs=",m.paceDelayed,
+        " short_present_gap_to_mid=",m.shortToMid," short_present_gap_to_real=",m.shortToReal,
         " [n/min/mean/max_ms] raw_age=",m.rawAge," raw_delta=",m.rawDelta," arrival_delta=",m.arrivalDelta,
         " [n/mean/peak_ms] drain=",m.drain," surface=",m.surface," context_enter=",m.waitContext,
         " pool_query=",m.queryCall," copy_end=",m.copyCall," frame_close=",m.close," WGC_age=",m.age," capture_copy_host=",m.copy," shared_flush=",m.flush,
@@ -168,6 +171,7 @@ struct Sample {
     double seconds=0,capture=0,accepted=0,real=0,mid=0,coverage=0;
     double gpu=-1,worker=-1,submitted=-1,copy=-1,present=-1,credit=-1,gap=-1;
     uint64_t jobs=0,late=0,replace=0,budget=0,noCredit=0,earlyReject=0,preSubmitAbort=0,noResult=0;
+    uint64_t paceSkip=0,paceDelayed=0,shortToMid=0,shortToReal=0;
     CopyCounts copies{};
     uint64_t avoided=0,reused=0;
     double logicalCopyMiBs=0;
@@ -186,6 +190,9 @@ struct Sample {
         noCredit=a.noCredit-b.noCredit;
         earlyReject=a.earlyMidReject-b.earlyMidReject;preSubmitAbort=a.workerPreSubmitAbort-b.workerPreSubmitAbort;
         noResult=a.workerNoResult-b.workerNoResult;
+        paceSkip=a.skip[size_t(Skip::pacing)]-b.skip[size_t(Skip::pacing)];
+        paceDelayed=a.paceDelayed-b.paceDelayed;
+        shortToMid=a.shortToMid-b.shortToMid;shortToReal=a.shortToReal-b.shortToReal;
         copies={a.copyCall.n-b.copyCall.n,a.inputCopies-b.inputCopies,
                 a.outputFlush.n-b.outputFlush.n,a.backcopy.n-b.backcopy.n};
         avoided=(a.inputAvoided-b.inputAvoided)+(a.backAvoided-b.backAvoided);
@@ -201,6 +208,8 @@ void intervalLog(const Sample& v,unsigned hud){
         " real_credit_ms=",v.credit," present_gap_ms=",v.gap," jobs=",v.jobs," late=",v.late,
         " replaced_real=",v.replace," budget_skip=",v.budget," no_credit=",v.noCredit,
         " early_mid_reject=",v.earlyReject," pre_submit_abort=",v.preSubmitAbort," worker_no_result=",v.noResult,
+        " skip_pacing=",v.paceSkip," pacing_delayed_jobs=",v.paceDelayed,
+        " short_present_gap_to_mid=",v.shortToMid," short_present_gap_to_real=",v.shortToReal,
         " capture_copies=",v.copies.capture," input_copies=",v.copies.input," result_copies=",v.copies.result," back_copies=",v.copies.back,
         " logical_copy_mib_s=",v.logicalCopyMiBs," stale_copies_avoided=",v.avoided," canceled_input_reused=",v.reused," hud=",hud);
 }

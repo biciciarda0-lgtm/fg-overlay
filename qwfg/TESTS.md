@@ -1,4 +1,19 @@
-# QWFG 1.0.3.2 validation
+# QWFG 1.0.3.3 validation
+
+## 1.0.3.3 late real regression
+
+The production adaptive policy test injects a late real completion at
+120/144/165/240 Hz. Check the spacing floor, unchanged original real
+target and cutoff, exact cutoff boundary fallback, and reset. At 144 Hz
+a deterministic two-frame trace against the 1.0.3.2 header and the new
+header changes the planned host gap from 1.736 ms to 3.472 ms, with
+unchanged real target (12.499 ms after B). At the exact cutoff boundary
+the new policy skips the midpoint before worker launch. This is simulated
+timing only. The adaptive replay now uses monotonic admission times
+even across source-rate transitions. It preserves all 150 real tickets
+and produces 148 midpoint tickets, skipping one compressed transition.
+The interval-delta test verifies both new short-gap counters and
+the pacing skip/delay counters. Real A/B tests still needed.
 
 ## 1.0.3.2 copy regression
 
@@ -30,7 +45,7 @@ measurements. The physical A/B procedure is unchanged. Compare 1.0.3.1 to
 
 ## 1.0.3 targeted regression
 
-The production adaptive flags are exercised in a 150-frame simulation
+The original 1.0.3 adaptive flags were exercised in a 150-frame simulation
 of 72/48/36/60/72 Hz on 144 Hz: 150 real, 149 generated tickets, with
 no invented sequence gaps or real frames before their source stamp.
 A separate 480-frame trace simulates 35 ms submitted work for the first

@@ -349,7 +349,7 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                     else if(sentMid)++m.replaceAfter;
                     else ++m.replaceOnly;
                 }
-                if(decision==Admission::generate)++m.jobs;
+                if(decision==Admission::generate){++m.jobs;m.paceDelayed+=p.midDelayed;}
                 else if(decision==Admission::seed)++m.seeds;
                 else if(p.skip!=Skip::none){++m.skipped;++m.skip[size_t(p.skip)];}
             });
@@ -381,7 +381,13 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                     s.count([&](Metrics& m){
                         if(mid){++m.mid;m.midAge.add((end-source)/1e3);}
                         else{++m.real;m.realAge.add((end-source)/1e3);}
-                        if(m.last)m.gap.add((end-m.last)/1e3);
+                        if(m.last){
+                            Us gap=end-m.last;
+                            m.gap.add(gap/1e3);
+                            if(gap<minPresentGap(m.hz)){
+                                if(mid)++m.shortToMid;else ++m.shortToReal;
+                            }
+                        }
                         m.last=end;
                     });
                     bool clockFallback=!current->frame.trusted||p.skip==Skip::clock;
@@ -389,6 +395,7 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                     s.state(p.enabled&&clockFallback?L"Real only  /  checking capture clock":
                         p.enabled&&p.skip==Skip::budget?L"Real priority  /  GPU budget":
                         p.enabled&&p.skip==Skip::credit?L"Real priority  /  output busy":
+                        p.enabled&&p.skip==Skip::pacing?L"Real priority  /  pacing guard":
                         p.enabled?L"Active  /  adaptive X2":
                         s.cfg.mode==Mode::real?L"Active  /  real only":L"Real only  /  refresh below X2 target");
                 }else if(result==Draw::late){
@@ -422,7 +429,7 @@ void runSession(Session& s){
     bool automatic=s.cfg.cap==0;
     if(automatic)s.cfg.cap=autoCap(hz?hz:120);
     s.count([&](Metrics& m){m.hz=hz;m.frameBytes=uint64_t(g.w)*g.h*4;});
-    report("QWFG 1.0.3.2 start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
+    report("QWFG 1.0.3.3 start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
         " adapter=",winrt::to_string(s.cfg.adapter)," dimensions=",g.w,"x",g.h,
         " frame_payload_bytes=",uint64_t(g.w)*g.h*4," cap=",s.cfg.cap," automatic=",automatic," hz=",hz," mode=",s.cfg.mode==Mode::x2?"X2":s.cfg.mode==Mode::preview?"preview":
         s.cfg.mode==Mode::real?"real_only":"capture_only"," qpc_hz=",qpcFrequency()," wgc_tick_ns=100");
@@ -458,11 +465,13 @@ void warpTest(){
     a.frameBytes=1048576;
     a.copyCall.add(1);a.inputCopies+=2;a.outputFlush.add(1);a.backcopy.add(1);
     ++a.inputAvoided;++a.backAvoided;++a.cacheReuseAfterCancel;
+    ++a.skip[size_t(Skip::pacing)];a.paceDelayed+=2;++a.shortToMid;a.shortToReal+=3;
     Sample interval(a,b,1000000);
     require(interval.real==60&&interval.mid==30&&interval.capture==68&&interval.accepted==65&&
             interval.coverage==50&&interval.gpu==2&&interval.worker==-1&&interval.submitted==3&&
             interval.earlyReject==1&&interval.preSubmitAbort==1&&
-            interval.copies.total()==5&&interval.logicalCopyMiBs==5&&interval.avoided==2&&interval.reused==1,
+            interval.copies.total()==5&&interval.logicalCopyMiBs==5&&interval.avoided==2&&interval.reused==1&&
+            interval.paceSkip==1&&interval.paceDelayed==2&&interval.shortToMid==1&&interval.shortToReal==3,
             "Interval delta failed");
     Graphics g;g.w=128;g.h=96;
     hr(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,

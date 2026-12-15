@@ -13,7 +13,7 @@ struct Frame { Id id{}; Us source{}, arrival{}; bool trusted=true; };
 enum class Kind {wait, real, mid, expired};
 enum class Admission {seed, pressure, cadence, refresh, budget, generate, stale};
 enum class Skip {none,replace,worker,credit,retry,cooldown,sequence,sourceFast,sourceSlow,
-                 hostFast,hostSlow,budget,clock,count};
+                 hostFast,hostSlow,budget,clock,pacing,count};
 enum class Draw {ok, credit, drawing, late};
 constexpr Us period(unsigned hz){return (1000000+hz/2)/hz;}
 inline bool doubleRate(unsigned cap,unsigned refresh){
@@ -44,6 +44,9 @@ inline Us qpcUs(Us ticks,Us freq){
     return ticks/freq*1000000+(ticks%freq)*1000000/freq;
 }
 inline Us wgcUs(Us ticks){return ticks/10;}
+// A conservative host-side midpoint spacing guard, not a scanout clock.
+// Half a display period leaves normal X2 cadence unchanged.
+constexpr Us minPresentGap(unsigned hz){return hz?period(hz)/2:0;}
 inline Us maxAge(Us step){return std::max<Us>(50000,2*step);}
 constexpr Us adaptiveMaxSpan=50000; // no interpolation across stalls below 20 Hz
 constexpr Us adaptiveRetry=1000000; // at most one overload probe per second
@@ -98,18 +101,19 @@ struct Source {
 // A worker completion cannot itself advance the presentation cursor.
 struct Plan {
     Us step,midDue=0,cutoff=0,realDue=0,expiry=0,retry=0;
-    Us cost=0,costAt=0,cool=0;
+    Us cost=0,costAt=0,cool=0,lastRealPresent=0;
     unsigned failures=0,backoff=0;
     Frame last{}, pending{};
     Skip skip=Skip::none;
     bool mid=false,creditMissing=false,enabled,stopped=false,afterMid=false;
-    bool adaptive; Us refreshSpan;
+    bool adaptive; Us refreshSpan,minMidGap;
+    bool midDelayed=false;
     explicit Plan(unsigned cap,unsigned hz,bool x2,bool dynamic=false):
         step(period(cap)),enabled(x2&&doubleRate(cap,hz)),adaptive(dynamic),
-        refreshSpan(hz?period(hz)*2:step){}
+        refreshSpan(hz?period(hz)*2:step),minMidGap(minPresentGap(hz)){}
     void reset(){
         last={};pending={};mid=creditMissing=afterMid=false;
-        retry=cost=cool=costAt=0; failures=backoff=0;
+        retry=cost=cool=costAt=lastRealPresent=0; failures=backoff=0;midDelayed=false;
     }
     void stop(){reset();stopped=true;}
     void sample(Us duration,Us now){
@@ -128,7 +132,7 @@ struct Plan {
            now-f.source>=maxAge(step)||
            f.id<=std::max(last.id,pending.id)||f.source<=std::max(last.source,pending.source))
             return Admission::stale;
-        skip=Skip::none;
+        skip=Skip::none;midDelayed=false;
         bool replacing=pending.id!=0;
         // A drawing retry belongs to a ticket, not the next real after
         // expiry. Native credit ownership is independent and stays latched.
@@ -166,9 +170,18 @@ struct Plan {
         Us anchor=std::min(f.arrival,f.source+step/2);
         midDue=anchor+span/4;
         cutoff=midDue+span/5;
+        const Us targetReal=std::max(f.source,midDue+span/2);
+        // A late real may finish just before the next midpoint's original
+        // due time. Shift only optional work within its original window.
+        // Never extend the cutoff or push out the next real to fit a mid.
+        if(adaptive&&lastRealPresent&&minMidGap){
+            Us earliest=lastRealPresent+minMidGap;
+            if(earliest>=cutoff){skip=Skip::pacing;return Admission::pressure;}
+            if(earliest>midDue){midDue=earliest;midDelayed=true;}
+        }
         Us estimate=now-costAt<(adaptive?adaptiveRetry:350000) ? cost : 0;
         if(now+std::max<Us>(800,estimate+350)>=cutoff){skip=Skip::budget;return Admission::budget;}
-        realDue=std::max(f.source,midDue+span/2);
+        realDue=targetReal;
         mid=true;
         return Admission::generate;
     }
@@ -226,7 +239,7 @@ struct Plan {
             // A new grant is still required for the real.
         }else{
             if(afterMid){failures=0;cool=0;}
-            last=pending; pending={};afterMid=false;
+            last=pending; lastRealPresent=now;pending={};afterMid=false;
         }
     }
 };

@@ -1,4 +1,17 @@
-# QWFG 1.0.3.2 engineering review
+# QWFG 1.0.3.3 engineering review
+
+## 1.0.3.3 midpoint spacing guard
+
+Use the last successful real host completion timestamp, reset with the
+focus epoch. Adaptive admission may advance the midpoint due time to
+the last real completion plus half a display period, but may not move
+the cutoff or the real target. If the earliest permitted midpoint meets
+or exceeds the original cutoff, select real-only without launching a
+worker or charging a midpoint failure. This is a conservative policy
+choice, not a measured compositor schedule; real frames are never delayed
+to satisfy this guard. It does not prevent a short interval to an urgent
+real following a slow Present. Log short host intervals to both kinds
+separately. Preserve the native waitable credit, no additional queue.
 
 ## 1.0.3.2 copy budget
 
