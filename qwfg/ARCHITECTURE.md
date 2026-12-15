@@ -387,3 +387,32 @@ Only the new cadence timing selector enables this policy. It uses the A2 budget 
 ## Alpha 2.2 (experimental): balanced mixed cadence
 
 The new selector retains A2 budget recovery but only guards real deadlines when a ring of up to eight adjacent trusted source/arrival spans establishes a repeated short/long cadence. It requires at least four samples, two short intervals, a robust long/short ratio and a slower mean cadence. After short gaps in history only the classification can remain; the normal sequence and clock gates still block invalid interpolation. Stale classification expires. The actual previous real completion anchors the desired generated midpoint, bounded by admission time, minimum gap, original cutoff and current real deadline minus draw headroom. No extra ticket or forced Present. If no feasible window remains, skip optional work. Nonmixed cadence uses the unchanged A2 policy. Trace adds balanced_mid_shift_us and mixed_cadence_mean_us; report adds a22_deadline_clamps and a22_balanced_adjustments without extra files. Retained controls are unchanged.
+
+## Alpha 2.3 (experimental): isolated worker recovery
+
+The new selector includes A2.2 mixed-cadence scheduling. A separate
+four-sample history of completed cheap requests recognizes an isolated
+2x-plus-1 ms cost excursion (up to 30 ms). A candidate expires after
+180 ms. After two on-time real completions and at least 35 ms for an
+overrun, or one timely real and 15 ms for a successful long-window
+outlier, an extra probe may use the recent cost bound plus conservative
+headroom. It still requires a window of at least 4.5 ms, sufficiently
+small Present cost, stable source/arrival timing, free worker, valid
+sequence/clock, and actual presentation credit. No extension of real
+deadline/cutoff. Consume the evidence on a probe and leave a 250 ms
+minimum interval between extra probes. Sustained pressure, an invalid
+sequence, stale history, missed real, cancellation before submission,
+or presentation error invalidates the candidate; keep the usual A2
+cost/backoff history. A2 early probe remains available under its
+original criteria. Trace budget_reason=spike_probe and session
+a23_spike_probes identify extra accepted probes.
+
+The capture thread attaches observations to its immutable frame lease:
+raw and host spans relative to the previous evaluated sample, latest
+event wait (not a physical capture clock), prior nonempty producer
+iteration duration and final Close duration, current drain cost and
+batch count, source timestamp jump and previous interruption. These are
+attribution aids rather than causal proof; discarded samples are still
+counted in existing summary fields and do not get phase rows. No new
+CSV, worker, queue, lock or GPU dispatch is introduced. The interpolation
+engine and sampler keep their existing behavior.
