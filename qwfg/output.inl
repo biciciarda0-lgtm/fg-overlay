@@ -470,7 +470,7 @@ void runSession(Session& s){
     bool automatic=s.cfg.cap==0;
     if(automatic)s.cfg.cap=autoCap(hz?hz:120);
     s.count([&](Metrics& m){m.hz=hz;m.frameBytes=uint64_t(g.w)*g.h*4;});
-    report("QWFG 1.1.0 Alpha 3.1.1 start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
+    report("QWFG 1.1.0 Alpha 3.1.1 start privacy_log=1",
         " adapter=",winrt::to_string(s.cfg.adapter)," dimensions=",g.w,"x",g.h,
         " frame_payload_bytes=",uint64_t(g.w)*g.h*4," cap=",s.cfg.cap," automatic=",automatic," hz=",hz," mode=",s.cfg.mode==Mode::x2?"X2":s.cfg.mode==Mode::preview?"preview":
         s.cfg.mode==Mode::real?"real_only":"capture_only"," qpc_hz=",qpcFrequency()," wgc_tick_ns=100");
@@ -651,6 +651,7 @@ void warpTest(unsigned width,unsigned height){
     beginSessionLog(root);
     auto first=sessionFolder;first+=".zip";
     report("warp_session_one");
+    reportFailure(FailureStage::session,-1);
     endSessionLog(true,trace.save());
     beginSessionLog(root);
     auto second=sessionFolder;second+=".zip";
@@ -659,7 +660,8 @@ void warpTest(unsigned width,unsigned height){
     auto full=archive::read(first,archive::maxPayload);
     auto plain=archive::read(second,archive::maxPayload);
     require(first!=second&&full.find("warp_session_one")!=std::string::npos&&
-            full.find("distinct_sample")!=std::string::npos&&
+            full.find("stop_error=session_failed hresult=-1")!=std::string::npos&&
+            full.find("unix_s=")==std::string::npos&&full.find("distinct_sample")!=std::string::npos&&
             full.find("budget_reason")!=std::string::npos&&full.find("present_hr")!=std::string::npos&&
             plain.find("warp_session_two")!=std::string::npos&&plain.find("warp_session_one")==std::string::npos&&
             plain.find(".csv")==std::string::npos,"WARP session ZIP contents");

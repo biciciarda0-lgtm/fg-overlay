@@ -9,6 +9,8 @@
   byte-identical to Alpha 2.3. No 1.2.x timing, shader or executable
   reused. Carry forward only the reviewed local session archive safety
   patch (no-follow reads, exclusive temporary creation and safe cleanup).
+  Remove wall-clock timestamps and OS PID from saved diagnostics; retain
+  numeric error codes and relative/QPC timing for analysis.
 - The experimental slot lookup prefers free unused slots and checks up
   to six released slots under one context access, using non-flushing
   completion queries. It refuses expired work before queries and copy.

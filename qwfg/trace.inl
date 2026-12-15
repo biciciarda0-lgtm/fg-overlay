@@ -66,7 +66,8 @@ struct Trace {
         out<<"pid,chain_token,qpc_hz,begin_qpc,end_qpc,b_id,kind,token,present_hr,success,id_hr,present_id,"
               "stats_hr,os_present_id,os_refresh,os_sync_qpc,matched_token\n";
         for(auto& r:rows){
-            out<<GetCurrentProcessId()<<','<<chainToken<<','<<qpcFrequency()<<','<<r.begin<<','<<r.end<<','
+            // Preserve the legacy CSV shape; the OS PID is not stored.
+            out<<0<<','<<chainToken<<','<<qpcFrequency()<<','<<r.begin<<','<<r.end<<','
                <<(r.token+1)/2<<','<<((r.token&1)?"FG":"capture")<<','<<r.token<<','<<r.result<<','<<(r.result==S_OK)<<',';
             if(r.result==S_OK)out<<r.idResult;
             out<<',';
