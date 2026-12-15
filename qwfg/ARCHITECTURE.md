@@ -378,3 +378,8 @@ window. Its delay is 100 ms; repeated misses return to conservative
 capture interval expires after 250 ms in that tighter window. Availability,
 output credit, clock validation, hard deadlines, and the real target
 remain mandatory. No fence/key ownership or texture transfer changes.
+
+
+## Alpha 2.1 (experimental): bounded input cadence guard
+
+Only the new cadence timing selector enables this policy. It uses the A2 budget estimator and observes a ring of eight valid adjacent input intervals, independent of the last displayed real. The lower envelope is cleared on sequence, clock, focus or long-gap discontinuity. A proposed Legacy/A2 real deadline may move earlier than the original deadline (never before the source or admission time), leaving 2–6 ms of estimated Present/dispatch headroom before the earliest recent callback. If shortened, its FG cutoff is also bounded by the real deadline minus the existing half-refresh gap; unavailable interpolation is skipped. No new backlog, worker lifetime, GPU synchronization or forced Present is introduced. The guard is an estimate, not a guarantee of next arrival. Credit, overload and focus guards retain priority. Trace rows append cadence_floor_us and deadline_advance_us; the session reports a21_deadline_clamps.
