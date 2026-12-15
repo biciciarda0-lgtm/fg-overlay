@@ -91,7 +91,9 @@ struct App {
         modes=control(4,32,288,396,40);
         rates=control(5,442,288,226,40);
         toggle=control(6,32,601,636,51,true);
-        for(auto name:{L"X2   /   Game overlay",L"X2   /   Corner preview",L"Real only   /   Game overlay",L"Capture only   /   No output"})add(modes,name);
+        for(auto name:{L"X2   /   Game overlay   /   Native",L"X2   /   Corner preview   /   Native",
+                       L"Real only   /   Game overlay",L"Capture only   /   No output",
+                       L"X2   /   Game overlay   /   Half FG",L"X2   /   Corner preview   /   Half FG"})add(modes,name);
         for(auto name:{L"Auto   /   Dynamic X2",L"30 FPS max",L"60 FPS max",L"72 FPS max"})add(rates,name);
         SendMessageW(modes,CB_SETCURSEL,0,0);SendMessageW(rates,CB_SETCURSEL,0,0);
         SetWindowTextW(toggle,L"Start capture");SetWindowTextW(reload,L"Refresh");
@@ -107,14 +109,17 @@ struct App {
     void stop(){
         if(session){session->stop.set();EnableWindow(toggle,FALSE);}
     }
+    static Mode outputMode(int index){
+        return index==4?Mode::x2:index==5?Mode::preview:Mode(index);
+    }
     void start(){
         if(session||disabled)return;
         int src=selected(targets)-1,dev=selected(devices),mode=selected(modes),rate=selected(rates);
         require(src>=0&&size_t(src)<choices.size()&&exists(choices[src]),"Select a visible game window. Refresh if it changed.");
-        require(dev>=0&&size_t(dev)<adapters.size()&&mode>=0&&mode<4&&rate>=0&&rate<4,"Select an adapter, mode and cap");
+        require(dev>=0&&size_t(dev)<adapters.size()&&mode>=0&&mode<6&&rate>=0&&rate<4,"Select an adapter, mode and cap");
         static constexpr unsigned caps[]={0,30,60,72};
         auto selectedDevice=adapters[dev];
-        auto run=std::make_shared<Session>(Config{choices[src],Mode(mode),caps[rate],selectedDevice.luid,selectedDevice.name});
+        auto run=std::make_shared<Session>(Config{choices[src],outputMode(mode),caps[rate],selectedDevice.luid,selectedDevice.name,mode>=4});
         require(RegisterHotKey(window,11,MOD_CONTROL|MOD_SHIFT|MOD_NOREPEAT,VK_F11)!=0,
                 "Ctrl + Shift + F11 is already in use. Capture did not start.");
         hudKey=RegisterHotKey(window,10,MOD_CONTROL|MOD_SHIFT|MOD_NOREPEAT,VK_F10)!=0;
@@ -179,14 +184,14 @@ struct App {
         fill(dc,r,bg);
         for(int i=0;i<3;i++)fill(dc,box(32+i*10,29+i*4,6,30-i*4),i==1?blue:mint);
         text(dc,box(75,16,160,54),L"QWFG",large,ink);
-        text(dc,box(234,25,220,36),L"1.0.3.3   /   VALIDATION",bold,muted);
+        text(dc,box(234,25,220,36),L"1.0.3.4   /   VALIDATION",bold,muted);
         text(dc,box(449,25,219,36),session?L"●   SESSION ON":L"○   IDLE",bold,session?mint:muted,DT_RIGHT);
         fill(dc,box(32,80,636,1),edge);
         text(dc,box(32,97,636,23),L"Source window",bold,muted);
         text(dc,box(32,178,636,23),L"Graphics adapter   /   same-device capture and compute",bold,muted);
         text(dc,box(32,258,388,23),L"Output mode",bold,muted);
         text(dc,box(442,258,226,23),L"Source maximum   /   FPS",bold,muted);
-        text(dc,box(32,341,636,28),L"SDR   ·   ReallyZero / Compat   ·   Interpolation adds delay",normal,muted);
+        text(dc,box(32,341,636,28),L"SDR   ·   Half FG softens generated frames   ·   Interpolation adds delay",normal,muted);
         fill(dc,box(32,385,636,142),panel);
         auto cell=[&](int col,int y,const wchar_t* name,std::wstring value,COLORREF c){
             text(dc,box(51+col*208,y,192,22),name,normal,muted);
@@ -265,13 +270,15 @@ int gui(bool test=false){
         RECT r=app.box(0,0,700,708);
         DWORD style=WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX;
         AdjustWindowRectExForDpi(&r,style,FALSE,0,app.dpi);
-        auto h=CreateWindowExW(0,wc.lpszClassName,L"QWFG 1.0.3.3   /   External frame generation",
+        auto h=CreateWindowExW(0,wc.lpszClassName,L"QWFG 1.0.3.4   /   External frame generation",
             style,CW_USEDEFAULT,CW_USEDEFAULT,r.right-r.left,r.bottom-r.top,nullptr,nullptr,wc.hInstance,&app);
         require(h!=nullptr,"Cannot open control panel");
         app.init();
         if(test){
             bool defaults=App::selected(app.targets)==0&&App::selected(app.modes)==0&&
-                App::selected(app.rates)==0&&SendMessageW(app.modes,CB_GETCOUNT,0,0)==4&&!app.session;
+                App::selected(app.rates)==0&&SendMessageW(app.modes,CB_GETCOUNT,0,0)==6&&!app.session&&
+                App::outputMode(0)==Mode::x2&&App::outputMode(4)==Mode::x2&&
+                App::outputMode(1)==Mode::preview&&App::outputMode(5)==Mode::preview;
             DestroyWindow(h);
             report("Hidden UI startup test, source unselected, no capture");
             return defaults?0:1;

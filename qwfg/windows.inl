@@ -43,6 +43,7 @@ struct Config {
     unsigned cap;
     LUID luid;
     std::wstring adapter;
+    bool reduced=false;
 };
 struct Average {
     uint64_t n=0;
@@ -85,6 +86,10 @@ struct Metrics {
     uint64_t pendingSeen=0,pendingKept=0,replaceExpired=0,replaceMissing=0;
     uint64_t replaceMid=0,replaceAfter=0,replaceOnly=0;
     unsigned latency=0;
+    WorkSize work{};
+    bool reduced=false;
+    uint64_t downscales=0,upscales=0;
+    Average down,engine,up;
     Average creditMid,creditReal,inputContext,backContext;
     Average age,copy,flush,outputFlush,captureFlush,worker,workerSubmitted,flow,submit,backcopy,present,gap,realAge,midAge;
     Us last=0;
@@ -128,6 +133,8 @@ void summary(Session& s,Us start,const char* label){
     CopyCounts copies{m.copyCall.n,m.inputCopies,m.outputFlush.n,m.backcopy.n};
     double seconds=(nowUs()-start)/1e6;
     report(std::fixed,std::setprecision(3),label," seconds=",seconds,
+        " fg_path=",m.work.w?(m.reduced?"half":"native"):"off"," work=",m.work.w,"x",m.work.h,
+        " downscales=",m.downscales," upscales=",m.upscales,
         " hz=",m.hz," WGC=",m.captured," accepted=",m.accepted," limited=",m.limited,
         " invalid_stamp=",m.invalid," pool_busy=",m.busy," mailbox_replaced=",m.replaced,
         " drained_extra=",m.drained," evaluated=",m.evaluated," focus_discard=",m.unfocused,
@@ -160,6 +167,7 @@ void summary(Session& s,Us start,const char* label){
         " [n/min/mean/max_ms] raw_age=",m.rawAge," raw_delta=",m.rawDelta," arrival_delta=",m.arrivalDelta,
         " [n/mean/peak_ms] drain=",m.drain," surface=",m.surface," context_enter=",m.waitContext,
         " pool_query=",m.queryCall," copy_end=",m.copyCall," frame_close=",m.close," WGC_age=",m.age," capture_copy_host=",m.copy," shared_flush=",m.flush,
+        " downscale_gpu=",m.down," engine_gpu=",m.engine," upscale_gpu=",m.up,
         " output_flush=",m.outputFlush," capture_flush=",m.captureFlush," worker=",m.worker," worker_submitted=",m.workerSubmitted," interpolate_gpu=",m.flow," submit_fence_host=",m.submit,
         " input_context_enter=",m.inputContext," back_context_enter=",m.backContext," back_copy_host=",m.backcopy," Present_host=",m.present," gap=",m.gap,
         " credit_wait_mid=",m.creditMid," credit_wait_real=",m.creditReal,
@@ -168,6 +176,9 @@ void summary(Session& s,Us start,const char* label){
 // Interval deltas, not session averages. The HUD and interval log share the
 // same definitions. These are capture/present rates, never game-engine FPS.
 struct Sample {
+    WorkSize work{};
+    bool reduced=false;
+    double down=-1,engine=-1,up=-1;
     double seconds=0,capture=0,accepted=0,real=0,mid=0,coverage=0;
     double gpu=-1,worker=-1,submitted=-1,copy=-1,present=-1,credit=-1,gap=-1;
     uint64_t jobs=0,late=0,replace=0,budget=0,noCredit=0,earlyReject=0,preSubmitAbort=0,noResult=0;
@@ -183,6 +194,8 @@ struct Sample {
         capture=(a.captured-b.captured)/seconds;accepted=(a.accepted-b.accepted)/seconds;
         real=(a.real-b.real)/seconds;mid=(a.mid-b.mid)/seconds;
         coverage=real>0?100*mid/real:0;
+        work=a.work;reduced=a.reduced;
+        down=mean(a.down,b.down);engine=mean(a.engine,b.engine);up=mean(a.up,b.up);
         gpu=mean(a.flow,b.flow);worker=mean(a.worker,b.worker);submitted=mean(a.workerSubmitted,b.workerSubmitted);copy=mean(a.copy,b.copy);
         present=mean(a.present,b.present);credit=mean(a.creditReal,b.creditReal);gap=mean(a.gap,b.gap);
         jobs=a.jobs-b.jobs;late=a.late-b.late;replace=a.abandoned-b.abandoned;
@@ -204,6 +217,8 @@ void intervalLog(const Sample& v,unsigned hud){
     report(std::fixed,std::setprecision(2),"interval seconds=",v.seconds,
         " capture_fps=",v.capture," accepted_fps=",v.accepted," real_present_fps=",v.real,
         " generated_present_fps=",v.mid," total_present_fps=",v.real+v.mid," generated_per_real_pct=",v.coverage,
+        " fg_path=",v.work.w?(v.reduced?"half":"native"):"off"," work=",v.work.w,"x",v.work.h,
+        " down_ms=",v.down," engine_ms=",v.engine," up_ms=",v.up,
         " gpu_ms=",v.gpu," worker_ms=",v.worker," worker_submitted_ms=",v.submitted," capture_copy_ms=",v.copy," present_ms=",v.present,
         " real_credit_ms=",v.credit," present_gap_ms=",v.gap," jobs=",v.jobs," late=",v.late,
         " replaced_real=",v.replace," budget_skip=",v.budget," no_credit=",v.noCredit,

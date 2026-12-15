@@ -1,4 +1,19 @@
-# QWFG 1.0.3.3 engineering review
+# QWFG 1.0.3.4 engineering review
+
+## 1.0.3.4 · Bounded interpolation workload
+
+Session counters pointed to budget skips much more often than spacing skips. Shader changes in the game were not instrumented. That observation motivates an opt-in workload change. Admission, spacing, deadline, credit, cancellation and focus policies remain as in 1.0.3.3.
+
+**Source audit.** The [pinned ZeroFG API](https://github.com/hy300leosquizz-ctrl/ZeroFG/blob/1e4b887c535d68d94051a9603026d04f60994e0b/include/zerofg/zerofg.h) describes ReallyZero as the economy engine. ZeroLight is for the other engine. [Integration guidance](https://github.com/hy300leosquizz-ctrl/ZeroFG/blob/1e4b887c535d68d94051a9603026d04f60994e0b/INTEGRATION.md) describes optional device features and direct packed output. There is no lower ReallyZero quality preset in CreateInfo. No new feature set, engine, shader or lab switch is enabled.
+
+The actual [DfContext::PlanLevels](https://github.com/hy300leosquizz-ctrl/ZeroFG/blob/1e4b887c535d68d94051a9603026d04f60994e0b/src/df/df_context.cc) selects a finest flow level between 1 and 3 with a width threshold of 400 and available pyramid levels. At 1920×1080 it uses level 3, roughly 240×135. A 75% width can increase flow density by selecting level 2 at 1440. A trial with a width floor to avoid that transition failed the unchanged HD pan comparison. Exact halving produces level 2 at 960×540 with roughly the same 240×135 flow grid. This primarily reduces full-picture work, including synthesis and cleanup. It does not quarter every pass.
+
+**Half FG transaction.** Shared keyed BGRA textures, private real leases and presentation surfaces keep the original extent. The presenter and capture device perform the same D3D11 operations. Only the Vulkan worker changes its image usage and work between acquisition and release.
+
+1. Verify the additional BGRA blit source and packed linear filtering features plus the actual external usage at import. Acquire the shared inputs in TRANSFER_SRC_OPTIMAL and the output in TRANSFER_DST_OPTIMAL. The external layout remains GENERAL with the same first-output discard and keyed mutex protocol.
+2. Linear-blit the inputs into two persistent device-local sampled BGRA images. Use ceil(width/2) × ceil(height/2). Transition the written images to shader-read layout. The cached previous B is eligible only by matching nonzero sequence after a completed submission. A D3D copy canceled before submission cannot populate this separate cache.
+3. Call the same ReallyZero/Compat Interpolate at 0.5. Direct storage output goes into a private A2B10G10R10 image. A single linear blit converts and enlarges it into the full-size BGRA output. Native retains its original engine fallback blit. Return all shared images to external ownership, wait on the same worker fence and perform the unchanged D3D11 handoff. No new live pixel mapping, submit, queue, fence wait or per-pair texture allocation.
+4. Total GPU timestamps include both resampling steps. The optional intermediate timestamp intervals are approximate GPU boundaries on that queue and may reflect concurrent GPU work. `down_ms`, `engine_ms`, `up_ms` are interval means. Session `downscales` and `upscales` count completed operations. Native has no separate resampling markers. A missing timing is -1. The scheduler still uses submitted worker cost. Logical copy counters cover D3D copies only and exclude Vulkan resampling and internal memory traffic.
 
 ## 1.0.3.3 midpoint spacing guard
 

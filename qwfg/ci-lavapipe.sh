@@ -23,10 +23,24 @@ export MESA_SHADER_CACHE_DIR="$tmp/cache"
 "$exe" --list-adapters | grep 'type=Cpu'
 if "$exe" --benchmark --smoke; then echo "Silent CPU fallback"; exit 1; fi
 for size in "" --720p --1080p; do
-    "$exe" --benchmark --adapter 0 --software --smoke $size 2>&1 | tee smoke.txt
-    grep -q 'llvmpipe.*SOFTWARE SMOKE ONLY' smoke.txt
-    test "$(grep -c '^validation=' smoke.txt)" = 4
-    grep -q '^vulkan_timestamp valid=4/4 median_ms=' smoke.txt
-    grep -q '^host_submit_and_fence_wait valid=4/4 median_ms=' smoke.txt
-    if grep -Ei 'validation error|VUID-|SYNC-HAZARD|ERROR' smoke.txt; then exit 1; fi
+    for path in native half; do
+        args=()
+        if [[ "$path" == half ]]; then args+=(--reduced); fi
+        "$exe" --benchmark --adapter 0 --software --smoke $size "${args[@]}" 2>&1 | tee "$path.txt"
+        grep -q 'llvmpipe.*SOFTWARE SMOKE ONLY' "$path.txt"
+        grep -q "^fg_path=$path " "$path.txt"
+        test "$(grep -c '^validation=' "$path.txt")" = 4
+        grep -q '^vulkan_timestamp valid=4/4 median_ms=' "$path.txt"
+        grep -q '^host_submit_and_fence_wait valid=4/4 median_ms=' "$path.txt"
+        if grep -Ei 'validation error|VUID-|SYNC-HAZARD|ERROR' "$path.txt"; then exit 1; fi
+    done
+    for stage in downscale engine upscale; do
+        grep -q "^${stage}_gpu valid=4/4 median_ms=" half.txt
+    done
+    grep -q '^static_resampled_rgb8_mae=' half.txt
+    # Compare identical full-size scenes. Software time is diagnostic only.
+    diff <(grep '^mode=' native.txt) <(grep '^mode=' half.txt)
+    diff <(cut -d' ' -f1-2 native.txt | grep '^validation=') <(cut -d' ' -f1-2 half.txt | grep '^validation=')
+    echo "Lavapipe only: ${size:-tiny}"
+    grep -H '^vulkan_timestamp' native.txt half.txt
 done

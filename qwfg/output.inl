@@ -429,7 +429,7 @@ void runSession(Session& s){
     bool automatic=s.cfg.cap==0;
     if(automatic)s.cfg.cap=autoCap(hz?hz:120);
     s.count([&](Metrics& m){m.hz=hz;m.frameBytes=uint64_t(g.w)*g.h*4;});
-    report("QWFG 1.0.3.3 start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
+    report("QWFG 1.0.3.4 start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
         " adapter=",winrt::to_string(s.cfg.adapter)," dimensions=",g.w,"x",g.h,
         " frame_payload_bytes=",uint64_t(g.w)*g.h*4," cap=",s.cfg.cap," automatic=",automatic," hz=",hz," mode=",s.cfg.mode==Mode::x2?"X2":s.cfg.mode==Mode::preview?"preview":
         s.cfg.mode==Mode::real?"real_only":"capture_only"," qpc_hz=",qpcFrequency()," wgc_tick_ns=100");
@@ -437,6 +437,7 @@ void runSession(Session& s){
     if((s.cfg.mode==Mode::x2||s.cfg.mode==Mode::preview)&&doubleRate(s.cfg.cap,hz)){
         worker.gpu=std::make_unique<Interop>();
         worker.gpu->open(g,s.cfg);
+        s.count([&](Metrics& m){m.work=worker.gpu->vk.work;m.reduced=worker.gpu->vk.reduced;});
     }
     if(!s.running())return;
     Output display(s,g);
@@ -457,7 +458,7 @@ void runSession(Session& s){
     finish();
 }
 
-void warpTest(){
+void warpTest(unsigned width,unsigned height){
     Metrics a,b;
     b.real=8;b.mid=4;b.captured=12;b.accepted=10;b.flow.add(4);
     a=b;a.real+=60;a.mid+=30;a.captured+=68;a.accepted+=65;a.flow.add(2);
@@ -466,14 +467,18 @@ void warpTest(){
     a.copyCall.add(1);a.inputCopies+=2;a.outputFlush.add(1);a.backcopy.add(1);
     ++a.inputAvoided;++a.backAvoided;++a.cacheReuseAfterCancel;
     ++a.skip[size_t(Skip::pacing)];a.paceDelayed+=2;++a.shortToMid;a.shortToReal+=3;
+    a.reduced=true;a.work=reducedSize(1920,1080);
+    a.down.add(0.25);a.engine.add(1.5);a.up.add(0.25);
     Sample interval(a,b,1000000);
+    require(interval.reduced&&interval.work.w==960&&interval.work.h==540&&
+            interval.down==0.25&&interval.engine==1.5&&interval.up==0.25,"Reduced timing delta failed");
     require(interval.real==60&&interval.mid==30&&interval.capture==68&&interval.accepted==65&&
             interval.coverage==50&&interval.gpu==2&&interval.worker==-1&&interval.submitted==3&&
             interval.earlyReject==1&&interval.preSubmitAbort==1&&
             interval.copies.total()==5&&interval.logicalCopyMiBs==5&&interval.avoided==2&&interval.reused==1&&
             interval.paceSkip==1&&interval.paceDelayed==2&&interval.shortToMid==1&&interval.shortToReal==3,
             "Interval delta failed");
-    Graphics g;g.w=128;g.h=96;
+    Graphics g;g.w=width;g.h=height;
     hr(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,
         nullptr,0,D3D11_SDK_VERSION,g.dev.put(),nullptr,g.ctx.put()),"WARP device");
     g.ctx.as<ID3D11Multithread>()->SetMultithreadProtected(TRUE);

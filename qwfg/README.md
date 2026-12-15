@@ -1,4 +1,15 @@
-# QWFG 1.0.3.3 · Windows x64 validation candidate
+# QWFG 1.0.3.4 · Windows x64 validation candidate
+
+## 1.0.3.4 · Compare Native and Half FG
+
+**Native** remains the default. **Half FG** interpolates at half width and half height, then enlarges only the generated image on the GPU. Real images and output stay at the original dimensions. At 1920×1080 the working size is 960×540. The engine processes one quarter as many synthesis pixels, but its optical flow already runs at a lower resolution. The overall speedup can be much smaller or zero. **Thin text, HUD edges and fine texture can alternate between sharp and soft.** Return to Native if this is distracting.
+
+1. Extract the ZIP to a writable folder, open QWFG.exe and choose the game window and adapter. Start with **X2 / Game overlay / Native**. Use Ctrl+Shift+F11 to stop.
+2. Under **Output mode** select **X2 / Game overlay / Half FG** and repeat with the same source maximum, display and scene. Both choices also exist for corner preview. Compare like with like. Check the system capture border, keep game focus and stop before changing settings.
+3. In **qwfg.log**, confirm `fg_path` and `work`. Compare 5-second intervals of `budget_skip`, `gpu_ms`, `worker_submitted_ms`, generated and real Presents, and credit waits. Time the game process separately. The app cannot see which game shader pack is active.
+4. For a controlled test, repeat both paths with game shaders enabled and disabled separately. Keep the same world, camera route, HUD, resolution, power state and game limiter. Compare at least three alternating runs. Check small lettering, foliage, camera turns and camera stops.
+
+Half FG requires a working size of at least 64×64, linear Vulkan blits and support for the full-size shared input as a transfer source. Unsupported configurations fail explicitly. Choose Native in that case. Capture only and Real only skip interpolation. See [TESTS.md](TESTS.md) for the isolated benchmark.
 
 External X2 interpolation for one selected SDR window. The goal is an ordered stream of real frames with a generated midpoint between adjacent frames. **Game testing is still required.** Successful overlay Presents can include identical images. Neither their count nor a compute benchmark measures game FPS or scanout.
 

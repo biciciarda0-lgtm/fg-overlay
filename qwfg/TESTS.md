@@ -1,4 +1,22 @@
-# QWFG 1.0.3.3 validation
+# QWFG 1.0.3.4 validation
+
+## 1.0.3.4 · Matched offline comparison
+
+In PowerShell from the extracted folder, list adapters first. Substitute the correct Vulkan device index. Use the same hardware, driver, power, resolution and workload for both paths.
+
+```powershell
+(Start-Process .\QWFG.exe -ArgumentList '--list-adapters' -Wait -PassThru).ExitCode
+Get-Content .\qwfg-benchmark.log -Tail 12
+(Start-Process .\QWFG.exe -ArgumentList '--benchmark --adapter 0 --1080p' -Wait -PassThru).ExitCode
+(Start-Process .\QWFG.exe -ArgumentList '--benchmark --adapter 0 --1080p --reduced' -Wait -PassThru).ExitCode
+Get-Content .\qwfg-benchmark.log -Tail 36
+```
+
+Repeat with `--720p`. Compare `vulkan_timestamp` median and p95, valid counts and host wait. Total timestamps include resampling in Half FG. The normally timed loop uses eight warm-ups and 64 measured consecutive pairs per run. Compare the full-size output errors as well as time.
+
+CI runs both paths on identical 320×192, 720p and 1080p inputs with Vulkan synchronization validation, two warm-ups and four measured pairs per size. This checks execution and counts, without requiring a timing win on shared CPUs. The same motion gates apply to translation, partial occlusion and camera pan with a stationary reticle. The native static error limit remains 1 RGB8 level. For Half FG, report loss against the original (limit 5) and require error at most 1 versus a separate CPU reference of a 2×2 average and bilinear enlargement for the even-sized offline fixtures. No reference pixels or readback enter timing or live operation. Verify two downscales on a cold pair or sequence gap and one on consecutive pairs. WARP verifies full-size D3D copies and keyed handoff at two sizes plus timing deltas. WARP does not run the Vulkan blits.
+
+Physical game testing remains required. Use the A/B procedure in README and the checklist below. A shorter isolated compute interval can coexist with unchanged credit waits, capture stalls or lower game FPS.
 
 ## 1.0.3.3 late real regression
 

@@ -74,8 +74,9 @@ struct SharedImage {
     void barrier(bool acquire,bool output){
         VkImageMemoryBarrier mb{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
         mb.image=image;mb.subresourceRange=color;
-        auto local=output?VK_IMAGE_LAYOUT_GENERAL:VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        auto access=output?VK_ACCESS_TRANSFER_WRITE_BIT:VK_ACCESS_SHADER_READ_BIT;
+        auto local=output?b.outputLayout():b.inputLayout();
+        auto access=output?VK_ACCESS_TRANSFER_WRITE_BIT:
+            (b.reduced?VK_ACCESS_TRANSFER_READ_BIT:VK_ACCESS_SHADER_READ_BIT);
         desc.layout=local;
         // D3D11 implies GENERAL externally, including the first real. Only
         // the first output is allowed to discard undefined contents.
@@ -129,9 +130,10 @@ struct Interop {
             }
         }
         require(found,"Vulkan and D3D11 device LUID mismatch");
-        vk.w=g.w;vk.h=g.h;vk.prepareDevice(true);
+        vk.configure(g.w,g.h,cfg.reduced);vk.prepareDevice(true);
         require(vk.api.vkGetMemoryWin32HandlePropertiesKHR!=nullptr,"Win32 import entry point missing");
-        for(auto& i:input)i.create(g.dev.get(),VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        for(auto& i:input)i.create(g.dev.get(),VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT|
+            (vk.reduced?VK_IMAGE_USAGE_TRANSFER_SRC_BIT:0));
         output.create(g.dev.get(),VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
         result=g.texture();
         mt=g.ctx.as<ID3D11Multithread>();
@@ -225,6 +227,11 @@ struct Interop {
             if(outputUs>=0)m.outputFlush.add(outputUs/1000.);
             m.submit.add(duration.host_ms);
             if(duration.gpu_ms>0)m.flow.add(duration.gpu_ms);
+            m.downscales+=duration.shrinks;
+            m.upscales+=vk.reduced;
+            if(vk.reduced&&duration.gpu_ms>0){
+                m.down.add(duration.down);m.engine.add(duration.core);m.up.add(duration.up);
+            }
         });
         return timely&&fresh(0);
     }
