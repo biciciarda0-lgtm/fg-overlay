@@ -101,6 +101,37 @@ struct Source {
     }
 };
 
+// A1 uses WGC's QPC domain. Only admission may set the phase of a
+// ticket. Keep the largest recent capture lead, relaxing by 125 us per
+// input. A rising lead needs immediate headroom before the next callback.
+struct RealPhase {
+    static constexpr Us limit=12000;
+    Us lead=0,offset=0;
+    bool missed=false;
+    const char* event="off";
+    Us plan(Frame f,Frame last,Us step,Us now,Us lastEnd,Us gap,
+            bool replacement,bool overload){
+        bool seed=!last.id;
+        Us skew=(f.source-f.arrival)-(last.source-last.arrival);
+        bool swing=(f.source>f.arrival||last.source>last.arrival)&&
+                   (skew>maxLead(step)||skew < -maxLead(step));
+        bool broken=!f.trusted||(!seed&&(!last.trusted||f.id!=last.id+1||
+                    swing||f.source-last.source>adaptiveMaxSpan||f.arrival<=last.arrival));
+        bool recover=missed||replacement||broken;
+        event=replacement?"replace":broken?"discontinuity":missed?"miss":
+              seed?"seed":overload?"overload":"track";
+        missed=false;
+        lead=std::max({Us(0),f.source-f.arrival,recover||seed?Us(0):lead-125});
+        Us target=std::max<Us>(0,std::min(limit,step*3/4)-lead);
+        // Reset after genuine real-output loss. Slew back over at most
+        // 12 healthy tickets. No attempt to catch up missed slots.
+        if(recover)offset=0;
+        else if(overload)offset=std::max<Us>(0,offset-1000);
+        else offset=seed?target:std::min(target,offset+1000);
+        return std::max({now,f.source+offset,lastEnd+gap});
+    }
+};
+
 // Exactly one ordered output ticket. The worker's result is identified by B.
 // A worker completion cannot itself advance the presentation cursor.
 struct Plan {
@@ -115,11 +146,13 @@ struct Plan {
     bool mid=false,creditMissing=false,enabled,stopped=false,afterMid=false;
     bool adaptive; Us refreshSpan,minMidGap;
     bool midDelayed=false,overBudget=false,recoveryProbe=false;
-    explicit Plan(unsigned cap,unsigned hz,bool x2,bool dynamic=false):
+    RealPhase phase{};
+    bool stable;
+    explicit Plan(unsigned cap,unsigned hz,bool x2,bool dynamic=false,bool a1=false):
         step(period(cap)),enabled(x2&&doubleRate(cap,hz)),adaptive(dynamic),
-        refreshSpan(hz?period(hz)*2:step),minMidGap(minPresentGap(hz)){}
+        refreshSpan(hz?period(hz)*2:step),minMidGap(minPresentGap(hz)),stable(a1&&enabled&&dynamic){}
     void reset(){
-        last={};pending={};mid=creditMissing=afterMid=false;
+        phase={};last={};pending={};mid=creditMissing=afterMid=false;
         retry=cost=cool=costAt=lastRealPresent=presentCost=presentAt=0;
         probeDelay=transientRetry;overBudget=recoveryProbe=false;
         healthyCost=sampleBudget=0;healthyRun=0;
@@ -181,6 +214,13 @@ struct Plan {
         pending=f;mid=afterMid=false;
         expiry=f.source+maxAge(step);
         realDue=std::max(now,f.source);
+        midDue=cutoff=0;
+        if(stable){
+            // Observe prolonged backoff only. Never change the estimator
+            // or its retry window. Ramp up before the next probe.
+            bool overload=overBudget&&probeDelay>=500000&&now-costAt<probeDelay-150000;
+            realDue=phase.plan(f,last,step,now,lastRealPresent,minMidGap,replacing,overload);
+        }
         if(!last.id)return Admission::seed;
         if(!enabled)return Admission::refresh;
         if(replacing)skip=Skip::replace;
@@ -208,7 +248,16 @@ struct Plan {
         Us anchor=std::min(f.arrival,f.source+step/2);
         midDue=anchor+span/4;
         cutoff=midDue+span/5;
-        const Us targetReal=std::max(f.source,midDue+span/2);
+        const Us targetReal=stable?realDue:std::max(f.source,midDue+span/2);
+        if(stable){
+            // Aim between real slots, never later than the old mid target.
+            // Completion and spacing still gate actual submission.
+            Us center=lastRealPresent+(realDue-lastRealPresent)/2;
+            midDue=std::min(midDue,std::max(f.arrival,center));
+            // Leave a half refresh for the real. Only shorten optional work.
+            cutoff=std::min(cutoff,realDue-minMidGap);
+            if(midDue>=cutoff){skip=Skip::pacing;return Admission::pressure;}
+        }
         // A late real may finish just before the next midpoint's original
         // due time. Shift only optional work within its original window.
         // Never extend the cutoff or push out the next real to fit a mid.
@@ -245,19 +294,20 @@ struct Plan {
     // A missing credit is not an interpolation failure.
     void deferForCredit(Us now){
         mid=false;afterMid=false;retry=backoff=0;
-        realDue=std::max(now,pending.source);
+        if(!stable)realDue=std::max(now,pending.source);
         creditMissing=true;skip=Skip::credit;
     }
     void dropMid(Us now){
-        if(mid){pressure(now);mid=false;retry=backoff=0;realDue=std::max(now,pending.source);}
+        if(!mid)return;
+        pressure(now);mid=false;retry=backoff=0;
+        if(!stable)realDue=std::max(now,pending.source);
     }
     void grant(){creditMissing=false;}
     Kind action(Us now,Id completed,Id rejected=0){
         if(stopped||!pending.id)return Kind::wait;
-        if(now>=expiry){pending={};mid=false;afterMid=false;retry=backoff=0;return Kind::expired;}
+        if(now>=expiry){phase.missed=true;pending={};mid=false;afterMid=false;retry=backoff=0;return Kind::expired;}
         // Once the worker has definitively rejected the active result,
-        // the real can proceed now (or at its source stamp). Do not wait
-        // until cutoff for an ID which can never become ready.
+        // stop waiting for that ID. A1 keeps its original real slot.
         if(mid&&(now>=cutoff||rejected==pending.id))dropMid(now);
         if(creditMissing||now<retry)return Kind::wait;
         if(mid)return now>=midDue && completed==pending.id?Kind::mid:Kind::wait;
@@ -286,7 +336,7 @@ struct Plan {
         retry=backoff=0;
         if(r==Draw::late){
             if(k==Kind::mid)dropMid(now);
-            else {pending={};afterMid=false;}
+            else {phase.missed=true;pending={};afterMid=false;}
             return;
         }
         if(k==Kind::mid){
@@ -295,6 +345,7 @@ struct Plan {
             // A new grant is still required for the real.
         }else{
             if(afterMid){failures=0;cool=0;}
+            phase.missed=now-realDue>=step/2;
             last=pending; lastRealPresent=now;pending={};afterMid=false;
         }
     }

@@ -147,7 +147,7 @@ struct Output {
         hr(root->SetRoot(visual.get()),"Visual root");
         place();
     }
-    Draw draw(ID3D11Texture2D* src,Id token,Us deadline){
+    Draw draw(ID3D11Texture2D* src,Id token,Us deadline,Us& submit){
         auto fresh=[&]{return s.running()&&focused(s.cfg.target)&&!s.newer()&&copyBudget(nowUs(),deadline);};
         auto abandonBeforeCopy=[&]{
             if(prepared!=token)s.count([](Metrics& m){++m.backAvoided;});
@@ -186,6 +186,7 @@ struct Output {
         auto t=ticksNow();
         HRESULT rc=chain->Present(1,DXGI_PRESENT_DO_NOT_WAIT);
         auto end=ticksNow();
+        if(trace)submit=qpcUs(t,qpcFrequency());
         if(trace)trace->record(chain.get(),token,t,end,rc);
         s.count([&](Metrics& m){m.present.add(qpcUs(end-t,qpcFrequency())/1e3);});
         if(rc==DXGI_ERROR_WAS_STILL_DRAWING){
@@ -262,7 +263,10 @@ struct Hud {
 };
 void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
     bool show=s.cfg.mode!=Mode::captureOnly;
-    Plan p(s.cfg.cap,hz,worker.gpu!=nullptr,true);
+    Plan p(s.cfg.cap,hz,worker.gpu!=nullptr,true,s.cfg.stable);
+    auto* slots=display.trace?&display.trace->phase:nullptr;
+    report("x2_timing=",p.stable?"stable_alpha1":p.enabled?"legacy":"off",
+           " phase_limit_us=",p.stable?RealPhase::limit:0," physical_scanout=unknown");
     Real previous,current;
     winrt::handle timer(CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS));
     Us start=nowUs(),lastReport=start,lastSuccess=0,nextCheck=0,lastHud=start;
@@ -272,6 +276,7 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
     bool active=false;
     Us validFrom=0;
     auto resetFocus=[&](){
+        if(slots)slots->focus();
         display.grant.cancelWait(s);
         worker.cancel();validFrom=nowUs();display.hide();hud.hide();p.reset();previous.reset();current.reset();s.take();
         lastSuccess=0;
@@ -345,6 +350,7 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                 decision=Admission::pressure;
             }
             if(decision!=Admission::stale){
+                if(slots)slots->begin(p,admission,decision);
                 if(replacing)worker.cancel();
                 current=next;
                 if(decision==Admission::generate)
@@ -372,6 +378,7 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
             bool earlyReject=wasMid&&completion.rejected==p.pending.id&&actionTime<p.cutoff;
             auto kind=p.action(actionTime,ready,completion.rejected);
             if(wasMid&&!p.mid){
+                if(slots)slots->drop(earlyReject?"rejected":p.creditMissing?"credit_timeout":"cutoff");
                 worker.cancel();
                 s.count([&](Metrics& m){
                     if(earlyReject)++m.earlyMidReject;
@@ -380,14 +387,17 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                 });
             }
             if(kind==Kind::expired){
+                if(slots)slots->finish("expired");
                 s.count([](Metrics& m){++m.stale;++m.expiredReal;});current.reset();
             }else if(kind==Kind::mid||kind==Kind::real){
                 bool mid=kind==Kind::mid;
                 auto* texture=mid?worker.gpu->result.get():current->tex.get();
+                Us submit=0;
                 auto drawStart=nowUs();
-                auto result=display.draw(texture,current->frame.id*2-(mid?1:0),mid?p.cutoff:p.expiry);
+                auto result=display.draw(texture,current->frame.id*2-(mid?1:0),mid?p.cutoff:p.expiry,submit);
                 auto end=nowUs();
                 if(result==Draw::ok||result==Draw::drawing)p.samplePresent(end-drawStart,end);
+                if(slots)slots->draw(mid,result,submit,end,p.afterMid);
                 p.result(kind,result,end);
                 if(result==Draw::ok){
                     lastSuccess=end;
@@ -423,7 +433,10 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                 }
             }
         }
+        const bool credit=p.creditMissing;
+        const Us waitBegin=slots?nowUs():0;
         display.grant.wait(s,p,display.latency.get(),timer.get(),ready);
+        if(slots)slots->waited(p,waitBegin,nowUs(),credit);
     }
     display.grant.cancelWait(s);worker.cancel();p.stop();display.hide();hud.hide();
     auto end=nowUs();
@@ -447,7 +460,7 @@ void runSession(Session& s){
     bool automatic=s.cfg.cap==0;
     if(automatic)s.cfg.cap=autoCap(hz?hz:120);
     s.count([&](Metrics& m){m.hz=hz;m.frameBytes=uint64_t(g.w)*g.h*4;});
-    report("QWFG 1.0.3.7 start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
+    report("QWFG 1.1.0 Alpha 1 start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
         " adapter=",winrt::to_string(s.cfg.adapter)," dimensions=",g.w,"x",g.h,
         " frame_payload_bytes=",uint64_t(g.w)*g.h*4," cap=",s.cfg.cap," automatic=",automatic," hz=",hz," mode=",s.cfg.mode==Mode::x2?"X2":s.cfg.mode==Mode::preview?"preview":
         s.cfg.mode==Mode::real?"real_only":"capture_only"," qpc_hz=",qpcFrequency()," wgc_tick_ns=100");
@@ -471,6 +484,7 @@ void runSession(Session& s){
         summary(s,start,"session");
         if(display.trace){
             display.trace->content.poll(g,nowUs(),true); // never wait for a final sample
+            display.trace->phase.finish("stop");
             display.trace->save();
         }
     };

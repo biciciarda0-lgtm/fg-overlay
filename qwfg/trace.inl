@@ -29,6 +29,7 @@ struct Trace {
     };
     static constexpr size_t limit=8192;
     std::vector<Row> rows;
+    PhaseTrace phase;
     Marker marker;
     ContentProbe content;
     PresentHistory history;
@@ -82,6 +83,10 @@ struct Trace {
         report("trace_saved=",out.good()," chain_token=",chainToken," attempts=",rows.size(),
             " omitted=",overflow," os_stats_probes=",probes," disjoint=",disjoint," stats_errors=",errors,
             " sampled_id_matches=",matches," physical_scanout=unknown");
+        std::ofstream slots(logPath("qwfg-phase.csv"),std::ios::trunc);
+        phase.csv(slots,chainToken);slots.close();
+        report("phase_saved=",slots.good()," chain_token=",chainToken," tickets=",phase.rows.size(),
+               " omitted=",phase.omitted," focus_resets=",phase.focusResets," physical_scanout=unknown");
         content.save();
     }
 };

@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+#include "pacing.h"
+#include <ostream>
+#include <vector>
+
+namespace qw {
+// Presenter only. One record per admitted real, including abandoned tickets.
+// Leave the existing per-Present attempt CSV and OS probes intact.
+struct PhaseTrace {
+    struct Row {
+        Frame frame;
+        Us admitted,due,midDue,cutoff;
+        const char *phase,*fg,*real="pending";
+        bool previousFG;
+        Us realSubmit=0,midSubmit=0,realEnd=0;
+        unsigned credits=0,retries=0;
+        Us held=0,creditWait=0,otherWait=0;
+    };
+    static constexpr size_t limit=8192;
+    std::vector<Row> rows;
+    uint64_t omitted=0,focusResets=0;
+    bool active=false,previousFG=false;
+    PhaseTrace(){rows.reserve(limit);}
+    static const char* reason(Skip why){
+        static constexpr const char* names[]={"none","replace","worker","credit","retry",
+            "cooldown","sequence","source_fast","source_slow","host_fast","host_slow",
+            "budget","clock","pacing","present_pressure"};
+        static_assert(sizeof(names)/sizeof(*names)==size_t(Skip::count));
+        return names[size_t(why)];
+    }
+    void finish(const char* status){
+        if(active)rows.back().real=status;
+        active=false;
+    }
+    void focus(){
+        finish("focus");previousFG=false;++focusResets;
+    }
+    void begin(const Plan& p,Us now,Admission a){
+        finish("replaced");
+        if(rows.size()==limit){++omitted;return;}
+        const char* fg=a==Admission::seed?"seed":a==Admission::refresh?"disabled":
+                       p.mid?"requested":reason(p.skip);
+        rows.push_back({p.pending,now,p.realDue,p.midDue,p.cutoff,p.phase.event,fg,"pending",previousFG});
+        active=true;
+    }
+    void drop(const char* why){
+        if(active)rows.back().fg=why;
+    }
+    void waited(const Plan& p,Us begin,Us end,bool credit){
+        if(!active||end<=begin)return;
+        auto& r=rows.back();
+        if(credit){r.creditWait+=end-begin;return;}
+        // Only count the real-only part of a wait as deliberate hold.
+        Us deliberate=p.mid?0:std::max<Us>(0,std::min(end,p.realDue)-
+                                           std::max({begin,p.pending.source,p.retry}));
+        r.held+=deliberate;
+        r.otherWait+=end-begin-deliberate;
+    }
+    void draw(bool mid,Draw result,Us submit,Us end,bool sentMid){
+        if(!active)return;
+        auto& r=rows.back();
+        if(submit)(mid?r.midSubmit:r.realSubmit)=submit;
+        if(result==Draw::credit)++r.credits;
+        if(result==Draw::drawing)++r.retries;
+        if(result==Draw::late){
+            if(mid)drop("late");
+            else finish("late");
+        }
+        if(result!=Draw::ok)return;
+        if(mid)r.fg="ok";
+        else {previousFG=sentMid;r.realEnd=end;finish("ok");}
+    }
+    void csv(std::ostream& out,Us chain)const{
+        out<<"chain_token,b_id,source_us,arrival_us,admit_us,real_plan_us,mid_plan_us,cutoff_us,"
+             "hold_plan_us,source_wait_us,phase,prev_fg,fg,real,mid_submit_us,mid_error_us,"
+             "real_submit_us,real_error_us,real_end_us,credit_misses,retries,held_us,credit_wait_us,other_wait_us\n";
+        for(auto& r:rows){
+            Us source=r.frame.source;
+            out<<chain<<','<<r.frame.id<<','<<source<<','<<r.frame.arrival<<','<<r.admitted<<','
+               <<r.due<<','<<r.midDue<<','<<r.cutoff<<','
+               <<std::max<Us>(0,r.due-std::max(source,r.admitted))<<','
+               <<std::max<Us>(0,source-r.admitted)<<','<<r.phase<<','<<r.previousFG<<','
+               <<r.fg<<','<<r.real<<',';
+            if(r.midSubmit)out<<r.midSubmit<<','<<r.midSubmit-r.midDue;
+            else out<<',';
+            out<<',';
+            if(r.realSubmit)out<<r.realSubmit<<','<<r.realSubmit-r.due;
+            else out<<',';
+            out<<','<<r.realEnd<<','<<r.credits<<','<<r.retries
+               <<','<<r.held<<','<<r.creditWait<<','<<r.otherWait<<'\n';
+        }
+    }
+};
+}

@@ -1,4 +1,76 @@
-# QWFG 1.0.3.6 validation
+# QWFG 1.1.0 Alpha 1 · controlled A/B
+
+## Deterministic policy comparison
+
+Run from the repository root in Linux. The first executable sees only
+the exact published header. The second runs both paths. Compare the
+legacy lines as well as running CTest. No workflow or release is needed.
+
+```bash
+set -eu
+d=$(mktemp -d)
+git show 2a097e4d0a0b27e0fa20f9ec39721967d5bad76b:qwfg/pacing.h > "$d/pacing.h"
+g++ -std=c++20 -O2 -DPINNED_1037 -I"$d" qwfg/phase_replay.cpp -o "$d/old"
+g++ -std=c++20 -O2 -Iqwfg qwfg/phase_replay.cpp -o "$d/new"
+"$d/old" > "$d/old.txt"
+"$d/new" > "$d/new.txt"
+grep '^legacy' "$d/new.txt" | diff -u "$d/old.txt" -
+cat "$d/new.txt"
+```
+
+360 synthetic inputs per row at 144 Hz, Auto, deterministic arrival
+jitter, 3.5–3.9 ms lead, worker availability changes, credit misses,
+rejections, late and immediate completions, 150 us virtual Present.
+Switch uses 120 inputs each at 48, 72 and 36 Hz. Quantized alternates
+two to four refresh periods and deliberately stresses replacement.
+No inference of unlogged capture or GPU events from the game CSVs.
+
+| Input / plan | Real / FG | FG without real | Transition error p95 ms | All gaps p95 / p99 ms | Mean real age ms |
+|---|---:|---:|---:|---:|---:|
+| 48 legacy | 360 / 253 | 0 | 12.101 | 22.321 / 22.507 | 8.454 |
+| 48 stable | 360 / 253 | 0 | 0.125 | 20.943 / 20.958 | 6.677 |
+| Switch legacy | 360 / 253 | 0 | 17.280 | 27.778 / 31.080 | 8.469 |
+| Switch stable | 360 / 253 | 0 | 0.125 | 27.695 / 27.903 | 6.677 |
+| Quantized legacy | 264 / 180 | 96 | 12.074 | 27.776 / 31.032 | 2.864 |
+| Quantized stable | 360 / 253 | 0 | 0.125 | 20.942 / 27.886 | 6.677 |
+
+Transition error is the absolute difference between consecutive real
+submit spacing and corresponding source spacing when paired FG state
+changes. All gaps include every successful virtual submission. Age is
+real submit start minus source, conditional on survival. The quantized
+comparison has different surviving populations. Its higher mean age
+and the missed gap targets require live review.
+
+Additional checks cover Source filtering at 48/60/72 on 60/120/144/165
+Hz, slow real recovery, clock trust and skew, stale replacement,
+cancellation, reset/stop, real-only fallback, bounded CSV and credit
+retry. Sustained 35 ms virtual jobs give 360 real, 6 jobs, 219 zero-hold
+tickets. Portable tests model focus loss and stop. Only Windows can
+exercise actual minimize, grant waits, driver stalls and teardown.
+
+## Hardware decision gate
+
+1. On AC power, fix the same 144 Hz display, GPU mode, driver, game
+   settings, ENB/shaders, resolution, scene, motion, VRR and VSync.
+   Warm up and alternate 1.0.3.6, 1.0.3.7, Alpha Legacy and Alpha Stable
+   for at least three focused 120 s runs each. Include game-only and Real
+   only controls. Use System WGC, Auto, Native first. Repeat Half separately.
+2. Keep HUD and diagnostics off for throughput. Collect game-process
+   FPS and 1% low independently. For separate short diagnostic runs,
+   enable trace and marker, preserve the four files and verify chain,
+   timing and overflow. Record focus loss, minimize/restart, long stalls
+   and cancellation separately. Do not silently remove long gaps.
+3. Compare active p95/p99 Present starts (aim 16.7/25 ms), transition
+   error, paired and total FG/real, source losses, real age distribution,
+   credit wait, deliberate hold and replacement after mid. Require p95
+   improvement, no FG/real regression, game FPS loss <=3% and 1% low loss
+   <=5%. Reject stale/duplicate output, hangs, unacceptable latency or
+   higher loss. Measure input latency independently before promotion.
+4. Use ETW/PresentMon plus independent high-speed filming for visible
+   cadence. Sparse content probes cannot certify quality. A visible +50
+   in X2 requires at least 50 unique source frames/s and verified display.
+
+## Historical validation
 
 ## 1.0.3.6 · Transient pressure and sparse content
 

@@ -1,4 +1,65 @@
-# QWFG 1.0.3.6 engineering review
+# QWFG 1.1.0 Alpha 1 · real deadlines
+
+## A1 policy and bounds
+
+Only the dynamic, X2-enabled presenter opts into RealPhase. Source IDs,
+WGC arrival and source QPC microseconds, the single pending real, one
+worker publication and the chain-owned credit retain their 1.0.3.7 roles.
+No queue or polling loop was added. Grant still waits on stop, wake,
+credit, timer and messages. Minimize retains the existing stop/restart
+contract. A focus reset cancels publication and clears phase state.
+
+At admission, desired offset is max(0, min(12 ms, 3/4 configured cap
+period) minus estimated positive source lead). The lead estimate follows
+increases immediately and decays by at most 125 us per input. The real
+deadline is the latest of admission, source plus offset, and previous real
+completion plus half a refresh. That last floor protects against bursts
+after a stall. Offset bounds do not bound driver or OS delays. Stale
+tickets still expire at the existing source age limit. A newer lease can
+replace a ticket even after a successful FG. Measure these losses.
+
+Reset the offset on replacement, broken sequence, clock discontinuity,
+expired/abandoned real or previous real completion at least half a cap
+period late. Restore at most 1 ms per accepted input after reset. During
+repeated overload (existing worker backoff at least 500 ms), shed 1 ms
+per ticket until the last 150 ms before a probe, then restore gradually.
+No change to Plan::sample, estimate history, retry thresholds or probe
+selection. A shorter optional window can still affect measured budgets.
+
+Aim for the earlier of the old midpoint target and the center between
+last real completion and this real deadline, clamped for arrival and
+existing spacing. The cutoff never exceeds the original cutoff or the
+real deadline minus half a refresh. Reject optional work if the window
+collapses. Dropped, refused, rejected, late, successful or uncredited FG
+cannot move the admitted stable real deadline. Backoff, missing grants
+and blocking driver calls may delay actual submission. Legacy keeps its
+immediate fallback. The existing adaptive recovery and Vulkan paths are
+unchanged.
+
+## Phase trace
+
+An optional presenter-owned vector reserves 8192 tickets and counts
+overflow. It writes once on shutdown. Join qwfg-phase.csv to the original
+attempt trace by chain_token and b_id. Times use integer QPC microseconds.
+Source, arrival, admission, original plans and cutoff describe the ticket
+before draw attempts. Zero mid plan/cutoff means no candidate was timed.
+Submit is the last attempted Present start for each kind, blank if absent.
+Error is signed start minus admission plan, including legacy fallback.
+Use successful rows for cadence. Real end includes host bookkeeping.
+prev_fg refers to the previous successful real's paired FG. Compare it
+with fg=ok on real=ok rows. Inspect replaced, expired, late, focus and
+stop separately. A requested FG on a cancelled ticket can remain pending.
+
+hold_plan_us excludes source_wait_us (positive source lead remaining at
+admission). held_us measures only waits after the source time with no
+outstanding FG, credit or retry before the real target. credit_wait_us
+counts waits entered without credit. other_wait_us includes worker,
+timer, source, retry and oversleep time outside those two categories.
+These measure presenter wait calls, excluding CPU work and Present.
+Check phase events, focus_resets and omitted counts. OS history remains
+sampled. Physical scanout stays unknown.
+
+## Earlier engineering notes
 
 ## 1.0.3.6 · Transient GPU pressure and sampled content
 

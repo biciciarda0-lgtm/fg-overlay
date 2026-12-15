@@ -1,4 +1,40 @@
-# QWFG 1.0.3.7 · Windows x64 validation candidate
+# QWFG 1.1.0 Alpha 1 · experimental Windows x64 prototype
+
+## A1 · X2 timing
+
+Choose **System WGC** (default), **Auto**, and **X2 / Game overlay / Native**.
+The selector below the cap defaults to **X2 timing / Legacy** for a 1.0.3.7
+control. Stop capture and select **X2 stable / Experimental** for A1. The
+same timing choice applies to Half FG and preview. Capture only, Real only
+and refresh fallback ignore it. F10 and the trace/marker choices still work.
+
+Stable timing reserves the real slot before deciding about optional FG.
+A skipped midpoint can cost up to 12 ms of planned hold after the source
+stamp, compared with immediate real submission. At 144 Hz Auto the nominal
+cap is 10.416 ms before capture lead compensation. Driver stalls and credit
+loss can add more. Legacy stays the default until live latency and cadence
+are measured. No game limiter, shader, engine, interop or capture changes.
+
+For a diagnostic run use **System WGC + trace and marker**. Save
+`qwfg.log`, `qwfg-trace.csv`, `qwfg-phase.csv` and `qwfg-content.csv`
+before the next run. See TESTS for the comparison and ARCHITECTURE for
+the field definitions. A successful Present does not prove unique scanout.
+No measured game FPS gain is claimed.
+
+### Build locally on Windows
+
+From the repository root with VS 2022 x64 C++ tools, Windows SDK, CMake
+and Python available, run the following in PowerShell. CMake fetches the
+pinned dependencies. Keep the existing LICENSE, NOTICE and licenses.
+
+```powershell
+cmake -S qwfg -B build-a1 -G "Visual Studio 17 2022" -A x64
+cmake --build build-a1 --config Release
+ctest --test-dir build-a1 -C Release --output-on-failure
+.\build-a1\Release\QWFG.exe
+```
+
+The sections below document the earlier versions.
 
 ## 1.0.3.7 · Cadence-aware FG recovery
 

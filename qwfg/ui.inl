@@ -6,7 +6,7 @@ constexpr COLORREF ink=RGB(233,244,247),muted=RGB(160,184,196),mint=RGB(99,232,1
 constexpr COLORREF amber=RGB(255,183,114),blue=RGB(126,192,255);
 }
 struct App {
-    HWND window{},targets{},devices{},modes{},rates{},options{},toggle{},reload{};
+    HWND window{},targets{},devices{},modes{},rates{},options{},timing{},toggle{},reload{};
     int dpi=96;
     HFONT normal{},bold{},large{},numbers{};
     HBRUSH brush=CreateSolidBrush(skin::panel);
@@ -15,7 +15,7 @@ struct App {
     std::vector<Device> adapters;
     std::shared_ptr<Session> session;
     std::thread thread;
-    std::wstring status=L"Choose a window, start, then return to the game.";
+    std::wstring status=L"Choose an SDR window, start, then return to the game. FG adds delay.";
     Metrics last;
     bool closing=false,disabled=false,bad=false,hudKey=false,hudLegacy=false;
     ~App(){
@@ -81,7 +81,7 @@ struct App {
         }
         SendMessageW(devices,CB_SETCURSEL,best,0);
         bad=adapters.empty();
-        status=bad?L"No hardware DXGI device found.":L"Choose a window, start, then return to the game.";
+        status=bad?L"No hardware DXGI device found.":L"Choose an SDR window, start, then return to the game. FG adds delay.";
     }
     void init(){
         normal=font(15,400);bold=font(15,600);large=font(31,700);numbers=font(26,600);
@@ -94,6 +94,10 @@ struct App {
         for(auto name:{L"System WGC",L"Paced WGC   /   experimental",
                        L"System WGC + trace and marker",L"Paced WGC + trace and marker"})add(options,name);
         SendMessageW(options,CB_SETCURSEL,0,0);
+        timing=control(8,442,337,226,39);
+        add(timing,L"X2 timing / Legacy");
+        add(timing,L"X2 stable / Experimental");
+        SendMessageW(timing,CB_SETCURSEL,0,0);
         toggle=control(6,32,601,636,51,true);
         for(auto name:{L"X2   /   Game overlay   /   Native",L"X2   /   Corner preview   /   Native",
                        L"Real only   /   Game overlay",L"Capture only   /   No output",
@@ -105,7 +109,7 @@ struct App {
         require(SetTimer(window,1,350,nullptr)!=0,"UI timer");
     }
     void controls(bool enable){
-        for(auto w:{targets,devices,modes,rates,options,reload})EnableWindow(w,enable);
+        for(auto w:{targets,devices,modes,rates,options,timing,reload})EnableWindow(w,enable);
         SetWindowTextW(toggle,enable?L"Start capture":L"Stop capture   ·   Ctrl + Shift + F11");
         EnableWindow(toggle,!disabled);
         InvalidateRect(window,nullptr,FALSE);
@@ -125,7 +129,7 @@ struct App {
         require(option>=0&&option<4,"Choose a WGC mode");
         static constexpr unsigned caps[]={0,30,60,72};
         auto selectedDevice=adapters[dev];
-        auto run=std::make_shared<Session>(Config{choices[src],outputMode(mode),caps[rate],selectedDevice.luid,selectedDevice.name,mode>=4,bool(option&1),option>=2});
+        auto run=std::make_shared<Session>(Config{choices[src],outputMode(mode),caps[rate],selectedDevice.luid,selectedDevice.name,mode>=4,bool(option&1),option>=2,selected(timing)==1});
         require(RegisterHotKey(window,11,MOD_CONTROL|MOD_SHIFT|MOD_NOREPEAT,VK_F11)!=0,
                 "Ctrl + Shift + F11 is already in use. Capture did not start.");
         run->hudPlain=RegisterHotKey(window,10,MOD_NOREPEAT,VK_F10)!=0;
@@ -200,14 +204,14 @@ struct App {
         fill(dc,r,bg);
         for(int i=0;i<3;i++)fill(dc,box(32+i*10,29+i*4,6,30-i*4),i==1?blue:mint);
         text(dc,box(75,16,160,54),L"QWFG",large,ink);
-        text(dc,box(234,25,220,36),L"1.0.3.7   /   VALIDATION",bold,muted);
+        text(dc,box(234,25,220,36),L"1.1.0 Alpha 1",bold,muted);
         text(dc,box(449,25,219,36),session?L"●   SESSION ON":L"○   IDLE",bold,session?mint:muted,DT_RIGHT);
         fill(dc,box(32,80,636,1),edge);
         text(dc,box(32,97,636,23),L"Source window",bold,muted);
         text(dc,box(32,178,636,23),L"Graphics adapter   /   same-device capture and compute",bold,muted);
         text(dc,box(32,258,388,23),L"Output mode",bold,muted);
         text(dc,box(442,258,226,23),L"Source maximum   /   FPS",bold,muted);
-        text(dc,box(442,341,226,28),L"SDR  ·  FG adds delay",normal,muted);
+
         fill(dc,box(32,385,636,142),panel);
         auto cell=[&](int col,int y,const wchar_t* name,std::wstring value,COLORREF c){
             text(dc,box(51+col*208,y,192,22),name,normal,muted);
@@ -289,12 +293,13 @@ int gui(bool test=false){
         RECT r=app.box(0,0,700,708);
         DWORD style=WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX;
         AdjustWindowRectExForDpi(&r,style,FALSE,0,app.dpi);
-        auto h=CreateWindowExW(0,wc.lpszClassName,L"QWFG 1.0.3.7   /   External frame generation",
+        auto h=CreateWindowExW(0,wc.lpszClassName,L"QWFG 1.1.0 Alpha 1   /   External frame generation",
             style,CW_USEDEFAULT,CW_USEDEFAULT,r.right-r.left,r.bottom-r.top,nullptr,nullptr,wc.hInstance,&app);
         require(h!=nullptr,"Cannot open control panel");
         app.init();
         if(test){
             bool defaults=App::selected(app.targets)==0&&App::selected(app.modes)==0&&
+                App::selected(app.timing)==0&&SendMessageW(app.timing,CB_GETCOUNT,0,0)==2&&
                 App::selected(app.options)==0&&SendMessageW(app.options,CB_GETCOUNT,0,0)==4&&
                 App::selected(app.rates)==0&&SendMessageW(app.modes,CB_GETCOUNT,0,0)==6&&!app.session&&
                 App::outputMode(0)==Mode::x2&&App::outputMode(4)==Mode::x2&&
