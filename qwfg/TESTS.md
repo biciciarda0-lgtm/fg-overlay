@@ -1,3 +1,12 @@
+# Alpha 2.5 opt-in recovery
+The cadence_guard fixture tests two cheap samples, an isolated miss,
+80 ms minimum, Present pressure, one-shot consumption and retry timing.
+Replay with fixed 500 us draws and unknown service imputed at 3/9/12 ms
+is a sensitivity test only. Real hardware timing and contention are unknown.
+Compare both modes with identical scenes and tracing. Reject regressions in
+real submissions, game FPS or p99 presentation gaps. Count bounded_probe
+separately from spike_probe. No raw traces are shipped.
+
 # QWFG 1.1.0 Alpha 2.4 · validation
 
 ## Deterministic checks

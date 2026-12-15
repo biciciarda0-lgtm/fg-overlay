@@ -32,8 +32,8 @@ struct Stats {
 // before admitting the next source. Model independent worker completion,
 // deadline/arrival race and finite host drawing; no physical scanout claims.
 Stats replay(const std::vector<Input>& inputs,bool guarded,bool spikes=false,
-             Us draw=500,unsigned hz=144,bool balanced=false,bool stutter=false,int pattern=0){
-    Plan p(autoCap(hz),hz,true,true,false,true,guarded,balanced,stutter);
+             Us draw=500,unsigned hz=144,bool balanced=false,bool stutter=false,int pattern=0,bool bounded=false){
+    Plan p(autoCap(hz),hz,true,true,false,true,guarded,balanced,stutter,bounded);
     Stats s;
     Us now=0,workerEnd=0,workerCost=0,workerBudget=0;
     Id workerId=0,ready=0,lastToken=0;
@@ -170,7 +170,35 @@ int main(int argc,char** argv){
         auto patch=replay(data,false,false,500,144,true);
         patch.print("a22/recorded-cadence");
         auto stutter=replay(data,false,false,500,144,true,true,0);
-        stutter.print("a23/recorded-cadence");return 0;
+        stutter.print("a23/recorded-cadence");
+        replay(data,false,false,500,144,true,true,0,true).print("a25/recorded-cadence");return 0;
+    }
+    {
+        SpikeRecovery probe{};
+        probe.observe(2200,9000,100000,true,true);
+        probe.observe(2500,9000,121000,true,true);
+        probe.observe(9600,9000,142000,false,true);
+        CHECK(probe.shortRun);
+        probe.real(true);probe.real(true);
+        CHECK(!probe.qualifies(221999,9000,500,20833,20833));
+        CHECK(!probe.qualifies(222000,9000,2000,20833,20833));
+        CHECK(!probe.qualifies(222000,9000,500,33333,33333));
+        CHECK(probe.qualifies(222000,9000,500,20833,20833));
+        probe.consume(222000);
+        CHECK(!probe.qualifies(244000,9000,500,20833,20833));
+        Plan trial(72,144,true,true,false,false,false,false,true,true);
+        trial.sample(9800,1000000,9000,false);
+        trial.boundedUntil=trial.costAt+trial.probeDelay;
+        trial.sample(11000,1100000,9000,false);
+        CHECK(trial.probeDelay==150000&&!trial.boundedUntil&&trial.cost==11000);
+        trial.sample(11000,1260000,9000,false);
+        CHECK(trial.probeDelay>=transientRetry);
+        trial.reset();CHECK(!trial.boundedUntil);
+        auto work=inputs({20833});
+        work[3].service=10500;
+        auto ref=replay(work,false,false,500,144,true,true);
+        auto test=replay(work,false,false,500,144,true,true,0,true);
+        CHECK(ref.real==test.real&&test.fg>ref.fg&&test.budget<ref.budget);
     }
     pair("144hz_30_quantized",inputs({41667,41667,20833,41667,20833}),true);
     pair("144hz_48_uniform",inputs({20833}));

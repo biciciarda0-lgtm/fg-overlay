@@ -1,4 +1,4 @@
-# QWFG 1.1.0 Alpha 2.4 · experimental Windows x64 prototype
+# QWFG 1.1.0 Alpha 2.5 · experimental Windows x64 prototype
 
 Choose **System WGC**, **Auto**, **X2 / Game overlay / Native** and select one timing mode.
 
@@ -10,6 +10,12 @@ Choose **System WGC**, **Auto**, **X2 / Game overlay / Native** and select one t
 | X2 cadence / Alpha 2.1 | A2 with a recent-arrival deadline guard |
 | X2 balanced / Alpha 2.2 | Mixed-cadence recognition and balanced midpoint scheduling |
 | X2 stutter / Alpha 2.3 | A2.2 timing + bounded worker-spike recovery |
+| X2 recovery / Alpha 2.5 | Experimental single retry after a moderate overrun |
+
+Select X2 recovery / Alpha 2.5 manually (startup remains Legacy). Compare
+with X2 stutter / Alpha 2.3 using identical settings. The worker phases
+trace records bounded_probe. The log counts admitted trials in a25_bounded_probes.
+No shader or capture changes. Continued GPU pressure may cause extra misses.
 
 Alpha 2.4 adds an optional way to find where a slow worker request spent
 its time. Keep **X2 stutter / Alpha 2.3** selected to reproduce that policy.

@@ -204,9 +204,10 @@ struct SpikeRecovery {
     static constexpr unsigned history=4;
     Us samples[history]{},peak=0,at=0,last=0,probeAt=0;
     unsigned count=0,cursor=0,goodReals=0;
-    bool fitOutlier=false;
-    void clear(){count=cursor=goodReals=0;peak=at=last=0;fitOutlier=false;}
-    void observe(Us duration,Us budget,Us end,bool published){
+    bool fitOutlier=false,shortRun=false;
+    void clear(){count=cursor=goodReals=0;peak=at=last=0;fitOutlier=shortRun=false;}
+    void observe(Us duration,Us budget,Us end,bool published,bool bounded=false){
+        shortRun=false;
         if(!last||end<=last||end-last>180000)clear();
         last=end;
         Us recentPeak=0;
@@ -217,6 +218,12 @@ struct SpikeRecovery {
            duration>=recentPeak*2+1000&&(published||duration+350>=budget)&&
            (!probeAt||end-probeAt>=150000)){
             peak=recentPeak;at=end;count=cursor=goodReals=0;fitOutlier=published&&duration+350<budget;
+        }else if(bounded&&count>=2&&recentPeak>0&&budget>=6000&&duration+350>=budget&&
+                 duration<=15000&&duration<=budget*3/2&&duration>=recentPeak*2&&
+                 (!probeAt||end-probeAt>=250000)){
+            // One retry after a moderate overrun. Repeated overload cannot
+            // re-arm this path without two new cheap published samples.
+            peak=recentPeak;at=end;count=cursor=goodReals=0;fitOutlier=false;shortRun=true;
         }else if(published&&budget>0&&duration+700<=budget*2/3){
             peak=at=0;goodReals=0;fitOutlier=false;
             samples[cursor]=duration;cursor=(cursor+1)%history;
@@ -228,6 +235,9 @@ struct SpikeRecovery {
         else if(peak)goodReals=std::min(2u,goodReals+1);
     }
     bool qualifies(Us now,Us available,Us present,Us span,Us host)const{
+
+        if(shortRun&&(now-at<80000||available<7000||present>1800||peak+700>available/2||
+                      span<15500||span>24500))return false;
         return peak&&goodReals>=(fitOutlier?1u:2u)&&now-at>=(fitOutlier?15000:35000)&&now-at<180000&&
                (!probeAt||now-probeAt>=250000)&&
                available>=4500&&(peak+1000)*3<=available*2&&
@@ -320,7 +330,7 @@ struct MixedCadence {
 struct Plan {
     Us step,midDue=0,cutoff=0,realDue=0,expiry=0,retry=0;
     Us cost=0,costAt=0,cool=0,lastRealPresent=0;
-    Us sampleEnd=0;
+    Us sampleEnd=0,boundedUntil=0;
     Us probeDelay=transientRetry,presentCost=0,presentAt=0;
     Us healthyCost=0,sampleBudget=0;
     unsigned healthyRun=0;
@@ -333,17 +343,17 @@ struct Plan {
     RealPhase phase{};
     BudgetRecovery recovery{};
     BudgetDecision decision{};
-    bool stable,a2,a21,a22,a23;
+    bool stable,a2,a21,a22,a23,a25;
     CadenceGuard cadenceGuard{};
     MixedCadence mixedCadence{};
     SpikeRecovery spikeRecovery{};
     Us guardFloor=0,guardAdvance=0,balancedShift=0;
-    explicit Plan(unsigned cap,unsigned hz,bool x2,bool dynamic=false,bool a1=false,bool fast=false,bool guarded=false,bool balanced=false,bool stutter=false):
+    explicit Plan(unsigned cap,unsigned hz,bool x2,bool dynamic=false,bool a1=false,bool fast=false,bool guarded=false,bool balanced=false,bool stutter=false,bool bounded=false):
         step(period(cap)),enabled(x2&&doubleRate(cap,hz)),adaptive(dynamic),
-        refreshSpan(hz?period(hz)*2:step),minMidGap(minPresentGap(hz)),stable(a1&&enabled&&dynamic),a2((fast||guarded||balanced||stutter)&&!stable&&enabled&&dynamic),a21(guarded&&a2),a22((balanced||stutter)&&a2),a23(stutter&&a2){}
+        refreshSpan(hz?period(hz)*2:step),minMidGap(minPresentGap(hz)),stable(a1&&enabled&&dynamic),a2((fast||guarded||balanced||stutter)&&!stable&&enabled&&dynamic),a21(guarded&&a2),a22((balanced||stutter)&&a2),a23(stutter&&a2),a25(bounded&&a23){}
     void reset(){
         phase={};recovery={};decision={};cadenceGuard={};mixedCadence={};spikeRecovery={};guardFloor=guardAdvance=balancedShift=0;last={};pending={};mid=creditMissing=afterMid=false;
-        retry=cost=cool=sampleEnd=costAt=lastRealPresent=presentCost=presentAt=0;
+        boundedUntil=retry=cost=cool=sampleEnd=costAt=lastRealPresent=presentCost=presentAt=0;
         probeDelay=transientRetry;overBudget=recoveryProbe=false;
         healthyCost=sampleBudget=0;healthyRun=0;
         failures=backoff=0;midDelayed=false;
@@ -357,18 +367,24 @@ struct Plan {
         if(adaptive){
             Us budget=available>0?available:step*9/20;
             bool expensive=duration+350>=budget;
+            const Us originalRetry=boundedUntil;
+            boundedUntil=0;
             bool fresh=costAt && now-costAt<transientRetry;
             const Us end=finished?finished:now;
             if(a2)recovery.observe(duration,available,end,fresh&&sampleEnd&&end>=sampleEnd&&
                                    end-sampleEnd<transientRetry,expensive,published);
-            if(a23)spikeRecovery.observe(duration,available,end,published);
+            if(a23)spikeRecovery.observe(duration,available,end,published,a25&&!overBudget);
             sampleEnd=end;
             bool cheap=available>0 && duration+350<=budget*2/3;
             Us oldWindow=overBudget?probeDelay:adaptiveRetry;
             cost=now-costAt>=oldWindow||(!expensive&&overBudget)
                 ?duration:std::max(duration,cost*3/4);
             if(expensive){
-                if(overBudget)probeDelay=std::min(adaptiveRetry,std::max(transientRetry,probeDelay*2));
+                // A moderate miss on the extra probe keeps the prior retry horizon.
+                // Severe stalls and subsequent misses retain normal backoff.
+                if(a25&&overBudget&&originalRetry>now&&duration<=15000&&duration<=budget*3/2)
+                    probeDelay=std::max<Us>(stableRetry,originalRetry-now);
+                else if(overBudget)probeDelay=std::min(adaptiveRetry,std::max(transientRetry,probeDelay*2));
                 else probeDelay=fresh&&healthyRun>=stableSamples?stableRetry:transientRetry;
                 healthyRun=0;
                 if(probeDelay!=stableRetry)healthyCost=0;
@@ -543,8 +559,9 @@ struct Plan {
             skip=Skip::presentPressure;return Admission::pressure;
         }
         recoveryProbe=spikeProbe||early||(adaptive&&(overBudget||tighter)&&cost&&now-costAt>=window);
-        decision.reason=spikeProbe?"spike_probe":early?"early_probe":recoveryProbe?"retry_probe":!estimate?"cold":"fit";
+        decision.reason=spikeProbe?(spikeRecovery.shortRun?"bounded_probe":"spike_probe"):early?"early_probe":recoveryProbe?"retry_probe":!estimate?"cold":"fit";
         if(a2&&recoveryProbe)recovery={};
+        boundedUntil=spikeProbe&&spikeRecovery.shortRun?costAt+window:0;
         if(a23&&(spikeProbe||early))spikeRecovery.consume(now);
         realDue=targetReal;
         mid=true;
@@ -553,6 +570,7 @@ struct Plan {
     // Output must own an actual credit before launching optional GPU work.
     // A missing credit is not an interpolation failure.
     void deferForCredit(Us now){
+        boundedUntil=0;
         if(a2)recovery={};
         if(a23)spikeRecovery.clear();
         mid=false;afterMid=false;retry=backoff=0;

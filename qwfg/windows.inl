@@ -47,7 +47,7 @@ struct Config {
     LUID luid;
     std::wstring adapter;
     bool reduced=false,paced=false,trace=false,stable=false,fastBudget=false,guardedCadence=false,balancedCadence=false,stutterRecovery=false;
-    bool workerPhases=false;
+    bool workerPhases=false,boundedRecovery=false;
 };
 struct Average {
     uint64_t n=0;
