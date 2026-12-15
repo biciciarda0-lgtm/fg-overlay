@@ -1,4 +1,80 @@
-# QWFG 1.1.0 Alpha 1.1 · cadence-confirmed real phase
+# QWFG 1.1.0 Alpha 2 · budget and logging
+
+## What A2 changes
+
+A2 uses Legacy's source and arrival checks, optional midpoint deadline,
+cutoff and immediate real fallback. Stable remains independent. No new
+queue, wait loop, clock, automatic resolution switch or GPU command.
+A2 still charges every submitted job, including a cancelled one, from
+enqueue to worker completion. This includes dispatch, D3D handoff,
+Vulkan and fence wait, and output handling. The existing fence and
+shader counters overlap portions of this host cost. Do not add them.
+The separate Present estimate covers host draw cost including copy.
+
+BudgetRecovery remembers the last six consecutive published requests
+with duration plus 350 us at most two thirds of their individual windows.
+A pre-submit abort clears the evidence. A skipped job gives no service
+sample. An expensive submitted job can arm one early attempt if recent
+history qualifies for the existing 100 ms retry and its duration is
+at most three original windows. No early attempt follows a long stall.
+Legacy backoff uses presenter observation time as before. The extra A2
+gate uses actual worker completion time. This distinction avoids
+accelerating sustained probes due to polling delays.
+
+Only consider that attempt when the ordinary estimate still blocks
+admission. Require all of the following.
+
+* 40 to under 100 ms since completion, two successful real submissions
+  without a half-step miss, no intervening replacement, clock break,
+  drawing failure, lost credit or reset.
+* Source and host spans within 12.5% of each other, available window at
+  least 7/8 of the original request budget, and recent nonzero draw cost
+  at most one third of the current window.
+* The maximum of the six durations plus 700 us fits within two thirds
+  of the new window. The usual 800 us floor, latest Present guard,
+  worker availability, cooldown, spacing, actual swap-chain credit,
+  freshness, cutoff, publication ID and real-priority checks remain.
+
+The attempt consumes its evidence. It leaves the high cost estimate
+intact until a submitted sample updates it. An immediate repeat overrun
+returns to normal backoff. There is no unconditional retry on every
+skipped input. Tighter windows without qualifying history keep the
+original retry policy. Missing observations cannot prove recovery.
+
+## Diagnostics
+
+`x2_timing=adaptive_alpha2` and `a2_early_probes` identify the arm and
+launched early jobs. Original CSV fields remain in place. Phase rows
+append the following microsecond fields grouped by real B ID.
+
+| Fields | Definition |
+|---|---|
+| estimate_age_us, estimate_us | Age since worker completion, effective estimate for this decision. Age -1 if unavailable. A stale estimate may expire to zero. |
+| admit_slack_us, present_cost_us | Cutoff minus admission minus guarded estimate with floor, and separate recent draw estimate |
+| budget_reason | not_evaluated, cold, fit, window_floor, tighter, estimate, overrun_backoff, present_pressure, retry_probe or early_probe. Read fg and real for final outcomes including denial of credit. |
+| worker_state | published, drained after submission, censored before submission or unobserved (including no job) |
+| request_us, request_budget_us, worker_slack_us, worker_end_us | Actual enqueue-to-end duration, cutoff minus enqueue, signed remaining budget and completion time. Negative slack means overrun. A censored duration covers only partial work. |
+
+Ignore numeric defaults on not_evaluated rows. Source/arrival/admission
+timestamps isolate capture delay. Submitted observations are associated
+by ID even if the ticket was replaced. The bounded trace can omit later
+tickets. No per-frame disk writes were added to the active path.
+
+## Session persistence
+
+The GUI creates a fresh directory for each start and closes its log
+under the log lock. Trace output follows worker and capture joins.
+After stop the app builds a ZIP32 STORE image from fixed flat names,
+with a 32 MiB payload cap and per-file CRC32. It checks the reopened
+temporary file byte-for-byte and checks payload CRCs before a same-volume
+no-replace move on Windows. Only verified inputs are removed. A failure
+before publication leaves original files in place. An error cleaning up
+after publication can leave a verified ZIP and extra raw files. No shell,
+external archiver or extraction code runs in the application.
+
+## Earlier versions
+
+## QWFG 1.1.0 Alpha 1.1 · cadence-confirmed real phase
 
 Alpha 1.1 extends only RealPhase's target selection in stable timing.
 Eight mutually comparable source/arrival intervals confirm a conservative

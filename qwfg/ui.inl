@@ -139,7 +139,7 @@ struct App {
         try{
             thread=std::thread([run,key=hudKey]{
                 run->protect([&]{
-                    beginSessionLog();
+                    beginSessionLog(logPath("logs"));
                     report("QWFG 1.1.0 Alpha 2 hud_hotkey=",run->hudPlain?"F10":key?"Ctrl+Shift+F10":"unavailable");
                     runSession(*run);
                 });

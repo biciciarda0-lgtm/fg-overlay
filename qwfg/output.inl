@@ -578,7 +578,7 @@ void warpTest(unsigned width,unsigned height){
     require(data.find(",16,FG,31,")!=std::string::npos&&data.find(",0,,,,,,,\n")!=std::string::npos&&
             data.find(",1,0,7,0,7,0,0,31")!=std::string::npos,"Trace attempt or ID fields");
     report("WARP trace capture/FG marker and CSV passed");
-    ContentProbe probe;
+    auto& probe=trace.content;
     probe.open(g);
     require(probe.enabled,"WARP content probe resources");
     auto imageA=g.texture(), imageB=g.texture(), imageG=g.texture();
@@ -608,6 +608,27 @@ void warpTest(unsigned width,unsigned height){
     require(endpoint.ag==0&&endpoint.mean(endpoint.bg)==200&&
             std::string_view(endpoint.category())=="near_endpoint_sample","WARP endpoint classification");
     report("WARP sparse content sample, exact token and endpoint passed");
+    // Exercise the GUI log lifecycle twice in a private test directory.
+    // The independent ZIP test covers decoding. Here check the actual
+    // WARP payloads and isolation across two starts in the same process.
+    auto root=archive::reserve(std::filesystem::temp_directory_path(),GetCurrentProcessId());
+    beginSessionLog(root);
+    auto first=sessionFolder;first+=".zip";
+    report("warp_session_one");
+    endSessionLog(true,trace.save());
+    beginSessionLog(root);
+    auto second=sessionFolder;second+=".zip";
+    report("warp_session_two");
+    endSessionLog(false,true);
+    auto full=archive::read(first,archive::maxPayload);
+    auto plain=archive::read(second,archive::maxPayload);
+    require(first!=second&&full.find("warp_session_one")!=std::string::npos&&
+            full.find("distinct_sample")!=std::string::npos&&
+            full.find("budget_reason")!=std::string::npos&&full.find("present_hr")!=std::string::npos&&
+            plain.find("warp_session_two")!=std::string::npos&&plain.find("warp_session_one")==std::string::npos&&
+            plain.find(".csv")==std::string::npos,"WARP session ZIP contents");
+    std::filesystem::remove(first);std::filesystem::remove(second);std::filesystem::remove(root);
+    report("WARP trace, phase, content and session log isolation passed");
     held[0].reset();
     require(bool(pool.publish(src.get(),{},cost,INT64_MAX)),"Completed slot was not recycled");
     // Two independent WARP devices exercise the actual NT-handle and

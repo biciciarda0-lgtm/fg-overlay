@@ -1,32 +1,44 @@
-# QWFG 1.1.0 Alpha 1.1 · experimental Windows x64 prototype
+# QWFG 1.1.0 Alpha 2 · experimental Windows x64 prototype
 
-## Alpha 1.1 · cadence-confirmed stable timing
+Choose **System WGC**, **Auto**, **X2 / Game overlay / Native** and select one timing mode.
 
-Choose **System WGC** (default), **Auto**, and **X2 / Game overlay / Native**.
-Legacy remains the default and retains the 1.0.3.7 timing algorithm. Select
-**X2 stable / Alpha 1.1** for the experimental arm. Capture only, Real only
-and refresh fallback ignore it.
+| Selector | Behavior |
+|---|---|
+| X2 timing / Legacy | Default A1.1 control |
+| X2 stable / Alpha 1.1 | Unchanged cadence-confirmed real phase |
+| X2 adaptive / Alpha 2 | Legacy deadlines plus a guarded early recovery attempt |
 
-Alpha 1 hardware logs showed 23.4% FG/real in a short Stable session versus
-89.6% in a later Legacy session. The typical worker budget was 6.27 versus
-9.20 ms; the shader itself was below 1 ms on average. The reference cap
-(72 Hz on 144 Hz Auto) was shorter than the actual ~48 Hz source cadence.
-Alpha 1.1 confirms eight comparable source/arrival spans before allowing
-a wider optional-work window. A compressed, changed or broken interval
-withdraws the evidence; the source-relative offset still cannot exceed 12 ms.
-The target also leaves 1.25 ms before the next nominal cap-rate arrival.
-This cannot guarantee that a surprising early arrival never replaces a
-pending real. Legacy, worker cost estimation, shader, capture and interop
-are unchanged. Stable may add deliberate real-frame hold; verify latency.
+Stop between runs. F10 remains available. Half FG is a separate manual
+choice. Capture only, Real only and refresh fallback ignore X2 timing.
+The Alpha 2 change concerns the worker budget. It keeps capture, shader,
+keyed mutex, fence and engine behavior intact.
 
-For separate diagnostics choose **System WGC + trace and marker**.
-Each stopped session saves three uniquely suffixed CSVs
-(Unix time, PID and chain token), and updates the convenient latest copies
-`qwfg-trace.csv`, `qwfg-phase.csv`, `qwfg-content.csv`. Match the suffix
-and chain token; `qwfg.log` is still a rotating append log. The phase CSV
-appends confirmed/candidate cadence, confirmation count, admission window,
-recent worker cost and probe delay. A successful Present does not prove
-unique scanout. Real game FPS and latency are not yet validated.
+In short, unmatched shader-on Minecraft sessions with trace, A1.1 Stable
+had 33.9% FG/real and 53.3% budget skips, versus 70.9% and 22.2% for
+Legacy. These rates motivated a Legacy control. The missing detailed
+System Stable trace prevents attributing losses to a specific stage.
+Neither the Half nor the trace-off comparison isolated a causal effect.
+
+### Collect one session
+
+Start capture from a writable directory. On stop, look beside the EXE
+under **logs/** for `QWFG-<Unix microseconds>-<PID>-<counter>.zip`.
+The app reserves a unique folder first. A session without output trace
+contains only `qwfg.log`. Choose **System WGC + trace and marker** with
+output for `qwfg-phase.csv`, `qwfg-trace.csv` and `qwfg-content.csv`
+in the same ZIP. The new fields and gates are in ARCHITECTURE.md.
+Old GUI logs and CSVs remain untouched. The offline benchmark retains
+its own separate log.
+
+Wait for shutdown to finish. Raw session files stay together if ZIP
+creation fails or the total payload exceeds 32 MiB. Inspect the folder
+and the UI error for disk or permission failures. If the disk cannot
+accept the original writes, some data may be missing. An interrupted
+process can leave an unfinished folder. There is no automatic upload.
+
+Use matched game-process measurements before drawing conclusions.
+Successful Presents and sparse image samples cannot establish unique
+physical scanout. See TESTS.md for the decision criteria and replays.
 
 ### Build locally on Windows
 
@@ -35,10 +47,10 @@ and Python available, run the following in PowerShell. CMake fetches the
 pinned dependencies. Keep the existing LICENSE, NOTICE and licenses.
 
 ```powershell
-cmake -S qwfg -B build-a1 -G "Visual Studio 17 2022" -A x64
-cmake --build build-a1 --config Release
-ctest --test-dir build-a1 -C Release --output-on-failure
-.\build-a1\Release\QWFG.exe
+cmake -S qwfg -B build-a2 -G "Visual Studio 17 2022" -A x64
+cmake --build build-a2 --config Release
+ctest --test-dir build-a2 -C Release --output-on-failure
+.\build-a2\Release\QWFG.exe
 ```
 
 The sections below document the earlier versions.
@@ -131,7 +143,7 @@ The older sections below describe the behavior introduced in earlier releases.
 
 1. Select **System WGC + trace and marker** or **Paced WGC + trace and marker** with X2 overlay. Keep the HUD off. Record a short steady pan using an external high-speed camera aimed at the bottom center and nearby moving detail. At 144 Hz prefer 480 fps or faster, with short exposure (e.g. 1/1000 s) and fixed focus. A screen recorder can miss the excluded overlay.
 2. Step through the video. The 56×12 gray patch has a lighter **left** block for capture or **right** block for FG. Three middle bars encode the low three bits of the newer source ID, least significant on the left. Look for capture A, FG B, capture B. Compare moving edges outside the patch to both endpoints. A visible FG marker establishes that image reached the filmed region. It cannot establish distinct interpolation, full-panel scanout or latency. Camera aliasing, rolling shutter and repeated exposures can hide or split a refresh. Check a **Real only** control with the marker.
-3. Stop normally. Output sessions with trace update **qwfg-trace.csv** beside the EXE; Alpha 1.1 also saves session-specific archives. The first 8,192 attempts are retained, with omissions counted at stop. Rows contain QWFG PID, session-local chain token, QPC frequency and call bounds, B ID, kind, token, signed HRESULTs and available DXGI IDs. Retries share a token. Blank fields mean unavailable or unsampled. A sampled OS ID can match an **earlier** row via `matched_token`. Missing matches do not establish drops. Trace adds work and changes a tiny part of the image. Capture only has no output trace.
+3. Stop normally. Find **qwfg-trace.csv** in the session ZIP for an output session with trace. The first 8,192 attempts are retained, with omissions counted at stop. Rows contain QWFG PID, session-local chain token, QPC frequency and call bounds, B ID, kind, token, signed HRESULTs and available DXGI IDs. Retries share a token. Blank fields mean unavailable or unsampled. A sampled OS ID can match an **earlier** row via `matched_token`. Missing matches do not establish drops. Trace adds work and changes a tiny part of the image. Capture only has no output trace.
 4. Optional external [PresentMon](https://github.com/GameTechDev/PresentMon/blob/main/README-ConsoleApplication.md) comparison with an already available console tool and existing permissions, for example `PresentMon.exe --process_name QWFG.exe --process_name javaw.exe --qpc_time --timed 20 --terminate_after_timed --output_file compare.csv`. Substitute the actual game executable. Separate PIDs and SwapChainAddress values. QWFG has one composition swap chain. The HUD is a separate layered GDI window. Compare matched time windows. The CSV chain token is local, not an address. CPUStartQPC can precede Present. For exact joins use ETW Present-start QPC inside a single call's begin/end on the same process and chain, rejecting ambiguous matches. OS events are still indirect evidence. No ETW tool is required or launched by QWFG.
 
 ## 1.0.3.4 · Compare Native and Half FG
@@ -242,7 +254,7 @@ QWFG reads the configured Windows display frequency, allowing 1 Hz for fractiona
 
 ## Read the results
 
-The panel shows cumulative capture and successful Present counts with session mean durations. A dash means no sample. The local **qwfg.log** records five-second interval rates, timing means and skip counts, plus cumulative session totals on orderly stop. HUD uses the same definitions over 250 ms windows; short windows can fluctuate. Idle and paused time count in log windows. Missing interval means are -1. Do not sum cumulative totals. Timing triples are count / mean / peak in milliseconds. A missing duration is -1. Signed clock ranges are count / minimum / mean / maximum, with a dash for empty ranges. Logs restart at about 2 MB. No window titles, pixels or telemetry are recorded.
+The panel shows cumulative capture and successful Present counts with session mean durations. A dash means no sample. The local **qwfg.log** records five-second interval rates, timing means and skip counts, plus cumulative session totals on orderly stop. HUD uses the same definitions over 250 ms windows; short windows can fluctuate. Idle and paused time count in log windows. Missing interval means are -1. Do not sum cumulative totals. Timing triples are count / mean / peak in milliseconds. A missing duration is -1. Signed clock ranges are count / minimum / mean / maximum, with a dash for empty ranges. Alpha 2 saves session telemetry locally without window titles or raw pixel images.
 
 - WGC counts dequeued frames. Accepted counts follow timestamp, focus, source cap and pool checks. Mailbox replacements and abandoned real tickets are separate.
 - Jobs, completed GPU calls and successful generated Presents are different counts. A generated slot may show an endpoint on static content, cuts or motion failures. Late, skipped and expired work never increments successful Presents.

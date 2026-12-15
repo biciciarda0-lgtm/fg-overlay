@@ -315,7 +315,10 @@ struct Plan {
         // to agree within the existing skew budget. Large swings reseed.
         else if((f.source>f.arrival || last.source>last.arrival) &&
                 (delta-host>maxLead(step) || host-delta>maxLead(step)))skip=Skip::clock;
-        if(skip!=Skip::none)return Admission::cadence;
+        if(skip!=Skip::none){
+            if(a2)recovery={};
+            return Admission::cadence;
+        }
         // Base pacing on the source interval. Bound host lag and compressed
         // callbacks. Leave room for real even on a late or jittery tick.
         Us span=adaptive?std::min(delta,host):std::min({step,delta,host});

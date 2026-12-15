@@ -740,9 +740,9 @@ void openLog(const char* name){
 }
 #ifdef _WIN32
 // GUI sessions are serialized by App. report() also runs on the UI thread.
-void beginSessionLog(){
+void beginSessionLog(const std::filesystem::path& root){
     std::lock_guard guard(logMutex);
-    sessionFolder=qw::archive::reserve(logPath("logs"),GetCurrentProcessId());
+    sessionFolder=qw::archive::reserve(root,GetCurrentProcessId());
     file.clear();
     file.open(sessionFolder/"qwfg.log",std::ios::binary);
     require(file.good(),"Cannot create session log under logs");

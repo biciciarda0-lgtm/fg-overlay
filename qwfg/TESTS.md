@@ -1,4 +1,83 @@
-# QWFG 1.1.0 Alpha 1.1 · cadence-window regression
+# QWFG 1.1.0 Alpha 2 · validation
+
+## Synthetic policy results
+
+Each workload has 600 source inputs at 144 Hz Auto with 4 ms source
+lead, 200–379 us admission delay, ordinary worker service 2.55–3.50 ms
+and 200 us host draws unless specified. The spike is 12.5 ms every 50
+inputs. First retry measures the delay from completion of the first
+overrun. No session CSV was reconstructed. Each pair below is
+A1.1 Legacy → A2. Compiling against unmodified 1037 also gave the same
+Legacy summaries. All numbers describe virtual submissions.
+
+| Case | Real | FG | Budget skips | Real age mean ms | Gap p95 ms | Gap p99 ms |
+|---|---:|---:|---:|---:|---:|---:|
+| 48 clean | 600 | 599 | 0 | 11.604 | 10.417 | 10.417 |
+| 47 spikes | 600 | 527 → 563 | 60 → 24 | 10.613 → 11.331 | 21.277 → 10.639 | 22.596 |
+| 48 spikes | 600 | 527 → 563 | 60 → 24 | 10.317 → 11.014 | 20.833 → 10.417 | 22.041 |
+| 48→72→36 with spikes | 599 | 518 → 543 | 68 → 43 | 10.288 → 10.799 | 13.889 | 27.778 → 22.041 |
+| 48 sustained 35 ms | 600 | 0 | 525 | 0.116 | 20.833 | 26.207 |
+| 48 spikes with 4.4 ms real draw | 600 | 527 | 60 | 10.317 | 20.833 | 22.041 |
+| 48 stalls and 42 ms jobs | 600 | 507 | 56 | 9.911 | 20.833 | 22.041 |
+
+The faster arrival at the cadence switch replaces one pending real
+in both arms. At 48 with spikes the first retry moves from 112.384 to
+49.852 ms. Both have 12 late jobs. The 35 ms workload has 13 attempts
+in each arm. A repeating overload after a qualified excursion permits
+one early attempt. Slow draws and long stalls permit none. Additional
+assertions cover 47/48/60/72 FPS at 60/120/144/165 Hz with Source
+filtering. This scheduler model omits actual Windows thread contention,
+physical display, game pressure and real driver queues.
+
+## Reproduce from the repository root with full history
+
+```bash
+set -eu
+d=$(mktemp -d)
+g++ -std=c++20 -O2 -Iqwfg qwfg/a2_replay.cpp -o "$d/new"
+"$d/new" > "$d/results"
+grep '^legacy/' "$d/results" > "$d/control"
+for rev in e871ccb2b011f0411ef314f8c97eee84f0b6db09 2a097e4d0a0b27e0fa20f9ec39721967d5bad76b
+do
+  git show "$rev:qwfg/pacing.h" > "$d/pacing.h"
+  g++ -std=c++20 -O2 -DBASELINE -I"$d" qwfg/a2_replay.cpp -o "$d/old"
+  "$d/old" > "$d/reference"
+  diff -u "$d/reference" "$d/control"
+done
+cat "$d/results"
+```
+
+Run the README build and CTest procedure. The Windows test-only workflow
+is scoped to qwfg-alpha2. It requires Python for an independent ZIP
+reader. Tests verify CRC, bounded payload, missing inputs, no overwrite
+and preservation on failure. The Python reader extracts both single-log
+and four-file archives and compares every byte. WARP also runs two
+session log lifecycles with and without trace in one process, checking
+actual CSV serialization, content and log isolation. On live Windows, stop
+two sessions in the same second, open both archives in Explorer, check
+chain IDs and compare prior root files with pre-test hashes.
+
+## Hardware gate
+
+On the same powered RTX 5060 Laptop, use 144 Hz, System WGC, Auto and
+manual Native, fixed shader settings and identical camera path. Warm
+up and alternate Legacy, Stable and A2 for at least three 120 s runs
+each. Include game-only and Real only. Measure game-process FPS and
+1% low independently with trace and HUD off. Run separate matched
+short diagnostic passes with trace on, keeping below 8192 attempts.
+Repeat Half manually, then repeat the protocol in Skyrim ENB. Preserve
+all ZIPs and account for unfocused windows, stalls and omissions.
+
+Require game FPS loss ≤3%, 1% low loss ≤5%, better FG/real than Legacy,
+no increase in real loss and acceptable input latency. Aim for about
+90% FG/real and ≤10% budget skips in healthy conditions. Compare p95
+and p99 submission gaps, real age, negative worker slack, discarded
+frames and recovery failures. Check ETW and high-speed camera evidence
+before inferring visible cadence. No hardware pass is implied.
+
+## Earlier versions
+
+## QWFG 1.1.0 Alpha 1.1 · cadence-window regression
 
 `phase_window_replay.cpp` generates 600 frames at 144 Hz / 3 refreshes
 per source frame, ~4.1–4.75 ms timestamp lead, ~0.2–0.38 ms admission
