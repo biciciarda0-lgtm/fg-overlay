@@ -1,4 +1,19 @@
-# QWFG 1.1.0 Alpha 2.1 · validation
+# QWFG 1.1.0 Alpha 2.2 · validation
+
+## Alpha 2.2 balanced cadence
+
+Same 600-input event model as A2.1 below; counts are virtual submissions, not physical frames.
+
+| Workload | Real A2.1 → A2.2 | FG A2.1 → A2.2 | Gaps under 8 ms | Gap p95 (ms) |
+|---|---:|---:|---:|---:|
+| Mixed 30 | 599 → 598 | 598 → 597 | 239 → 0 | 36.538 → 28.243 |
+| Mixed 30 with spikes | 599 → 598 | 586 → 585 | 227 → 0 | 36.741 → 28.279 |
+| Mixed 30, 4.4 ms draw | 599 → 598 | 598 → 597 | 358 → 0 | 37.250 → 29.251 |
+| Uniform 48 with spikes | 600 → 600 | 563 → 563 | 0 → 0 | 10.699 → 10.699 |
+| Jittery 48 with spikes | 557 → 503 | 470 → 443 | 255 → 28 | 31.043 → 31.071 |
+
+A2.2 deliberately falls back to A2 when mixed cadence is not established. This reduces short gaps but can lose real/FG submissions compared to A2.1 on irregular higher-rate inputs. Local replay of 740 normalized 30 FPS input timestamps with modeled costs yields 709 → 702 real, 651 → 683 FG and 280 → 26 short gaps. The 1648 uncapped inputs reproduce A2 exactly; no clamps. No private trace is shipped. Hardware validation is pending: compare A2.1 and A2.2 at 30 FPS and uncapped, with the same scene, capture mode and trace. Check real loss, FG/real, gap distribution and visual quality; no physical latency claim.
+
 
 ## Alpha 2.1 irregular-cadence deadline guard
 
