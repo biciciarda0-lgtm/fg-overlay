@@ -1,4 +1,50 @@
-# QWFG 1.1.0 Alpha 2.2 · validation
+# QWFG 1.1.0 Alpha 2.3 · validation
+
+## Alpha 2.3 bounded worker recovery
+
+The latest hardware log had 309 budget skips, including 271 overrun_backoff
+and 32 tighter. In the clean 30 FPS session, all of the largest eleven
+submission gaps followed nonadjacent source IDs; no scheduling change
+can retrospectively fill an already elapsed source stall. The patch
+keeps A2.2 timing and all gate/lease semantics; do not claim to fix WGC
+or game stalls. Append raw/host span, latest wait, previous close and work,
+drain and batch, and jump/interruption evidence to the existing phase CSV.
+
+The deterministic 600-input event replay models worker cost and a finite
+0.5 ms presenter. Worker spikes are fixed to input IDs, not observed FPS.
+This can phase-lock backoff with subsequent spikes and amplify differences;
+it is a stress test rather than a performance forecast.
+
+| Case | Real A2.2 → A2.3 | FG A2.2 → A2.3 | Budget skips | Late |
+|---|---:|---:|---:|---:|
+| Clean 48 | 600 → 600 | 599 → 599 | 0 → 0 | 0 → 0 |
+| 12-input 12 ms spike | 600 → 600 | 442 → 449 | 108 → 100 | 49 → 50 |
+| 13-input 11 ms spike | 600 → 600 | 19 → 461 | 474 → 92 | 31 → 46 |
+| 17-input 14 ms spike | 600 → 600 | 144 → 494 | 420 → 70 | 35 → 35 |
+| Sustained 35 ms region | 600 → 600 | 252 → 252 | 297 → 297 | 9 → 9 |
+| 48, 4.4 ms draws + spikes | 600 → 600 | 298 → 298 | 252 → 252 | 49 → 49 |
+| Mixed 30, 12 ms spikes | 598 → 598 | 537 → 537 | 40 → 40 | 20 → 20 |
+
+Extended tests assert credit/clock/sequence guards, probe spacing,
+long-stall rejection, no cold probe, no fast probe on slow Presents,
+finite retries under sustained overload, reset and CSV alignment.
+Real age may increase as a recovering mode resumes real/FG pairs.
+The legacy/Stable/A2/A2.1/A2.2 controls preserve prior scheduling.
+
+Local replay of 19 selected 5-second windows from the latest logs used
+3320 valid normalized source/admission records, observed worker request
+cost when present, the window median for unobserved requests, and a
+modeled fixed 0.5 ms draw. Independent windows reset policy state; they
+are not matched measured frame rates. Result: 3256 real in both modes,
+2849 → 2885 FG, 263 → 227 budget skips, 31 late in both, 153 → 154
+gaps under 8 ms, three extra probes. No private source logs or timestamps
+are committed. Tail gaps caused by source hiatus remain. Actual GPU
+contention, missing worker timings, physical presentation and game load
+are not reconstructed. Test on hardware under identical conditions before
+making A2.3 the default. Use System WGC + trace, Native, Auto, HUD off
+and separately test 30 FPS and uncapped for at least 30 seconds each.
+
+
 
 ## Alpha 2.2 balanced cadence
 
