@@ -34,8 +34,8 @@ physical display, game pressure and real driver queues.
 ```bash
 set -eu
 d=$(mktemp -d)
-g++ -std=c++20 -O2 -Iqwfg qwfg/a2_replay.cpp -o "$d/new"
-"$d/new" > "$d/results"
+g++ -std=c++20 -O2 -Iqwfg qwfg/a2_replay.cpp -o "$d/a2-replay"
+"$d/a2-replay" > "$d/results"
 grep '^legacy/' "$d/results" > "$d/control"
 for rev in e871ccb2b011f0411ef314f8c97eee84f0b6db09 2a097e4d0a0b27e0fa20f9ec39721967d5bad76b
 do
