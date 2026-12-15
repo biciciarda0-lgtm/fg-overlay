@@ -109,7 +109,7 @@ struct Output {
     }
     void open(HMONITOR mon){
         if(s.cfg.trace){
-            trace=std::make_unique<Trace>();
+            trace=std::make_unique<Trace>(s.cfg.workerPhases);
             trace->content.open(g);
         }
         monitor=mon;
@@ -355,11 +355,11 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                 if(p.balancedShift!=0)++balancedShifts;
                 if(decision==Admission::generate&&std::string_view(p.decision.reason)=="spike_probe")++spikeProbes;
                 if(decision==Admission::generate&&std::string_view(p.decision.reason)=="early_probe")++earlyProbes;
-                if(slots)slots->begin(p,admission,decision);
+                auto* phases=slots?slots->begin(p,admission,decision):nullptr;
                 if(replacing)worker.cancel();
                 current=next;
                 if(decision==Admission::generate)
-                    worker.start({previous,current,p.cutoff});
+                    worker.start({previous,current,p.cutoff,phases});
             }
             s.count([&](Metrics& m){
                 m.pendingSeen+=replacing;
@@ -469,12 +469,13 @@ void runSession(Session& s){
     bool automatic=s.cfg.cap==0;
     if(automatic)s.cfg.cap=autoCap(hz?hz:120);
     s.count([&](Metrics& m){m.hz=hz;m.frameBytes=uint64_t(g.w)*g.h*4;});
-    report("QWFG 1.1.0 Alpha 2.3 start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
+    report("QWFG 1.1.0 Alpha 2.4 start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
         " adapter=",winrt::to_string(s.cfg.adapter)," dimensions=",g.w,"x",g.h,
         " frame_payload_bytes=",uint64_t(g.w)*g.h*4," cap=",s.cfg.cap," automatic=",automatic," hz=",hz," mode=",s.cfg.mode==Mode::x2?"X2":s.cfg.mode==Mode::preview?"preview":
         s.cfg.mode==Mode::real?"real_only":"capture_only"," qpc_hz=",qpcFrequency()," wgc_tick_ns=100");
     logRefresh(mon);
-    report("trace_requested=",s.cfg.trace," game_fps=unknown scanout=unknown");
+    report("trace_requested=",s.cfg.trace," worker_phases_requested=",s.cfg.workerPhases,
+           " game_fps=unknown scanout=unknown");
     Worker worker(s,g);
     if((s.cfg.mode==Mode::x2||s.cfg.mode==Mode::preview)&&doubleRate(s.cfg.cap,hz)){
         worker.gpu=std::make_unique<Interop>();
@@ -581,7 +582,8 @@ void warpTest(unsigned width,unsigned height){
     trace.rows.back().stats.PresentCount=7;trace.rows.back().match=31;
     std::ostringstream csv;trace.csv(csv);
     auto data=csv.str();
-    require(data.find(",16,FG,31,")!=std::string::npos&&data.find(",0,,,,,,,\n")!=std::string::npos&&
+    require(data.rfind("chain_token,qpc_hz,",0)==0&&data.find(",16,FG,31,")!=std::string::npos&&
+            data.find(",0,,,,,,,\n")!=std::string::npos&&
             data.find(",1,0,7,0,7,0,0,31")!=std::string::npos,"Trace attempt or ID fields");
     report("WARP trace capture/FG marker and CSV passed");
     auto& probe=trace.content;
@@ -617,7 +619,7 @@ void warpTest(unsigned width,unsigned height){
     // Exercise the GUI log lifecycle twice in a private test directory.
     // The independent ZIP test covers decoding. Here check the actual
     // WARP payloads and isolation across two starts in the same process.
-    auto root=archive::reserve(std::filesystem::temp_directory_path(),GetCurrentProcessId());
+    auto root=archive::reserve(std::filesystem::temp_directory_path());
     beginSessionLog(root);
     auto first=sessionFolder;first+=".zip";
     report("warp_session_one");
@@ -663,8 +665,10 @@ void warpTest(unsigned width,unsigned height){
         g.ctx->CopyResource(shared.get(),src.get());g.ctx->Flush();
         hr(writer->ReleaseSync(1),"WARP release 1");
         require(reader->AcquireSync(1,1000)==S_OK,"WARP key 1");
-        auto copied=consumeOutput(other.get(),pass?nullptr:destination.get(),remote.get(),reader.get());
-        require((copied>=0)==(pass==0),"Cancelled output copied");
+        WorkerPhases phases;
+        auto copied=consumeOutput(other.get(),pass?nullptr:destination.get(),remote.get(),reader.get(),&phases);
+        require((copied>=0)==(pass==0)&&phases.outputFlush==copied&&
+                (phases.outputCopy>=0)==(pass==0)&&phases.outputRelease>=0,"Keyed output copy/drain phases");
         // Replacing the shared bytes must not change the private result.
         if(!pass){
             std::vector<uint32_t> blank(pattern.size());

@@ -1,4 +1,74 @@
-# QWFG 1.1.0 Alpha 2 · budget and logging
+# QWFG 1.1.0 Alpha 2.4 · worker timing
+
+## Why measure the handoff
+
+**Evidence.** In unmatched uncapped sessions, Alpha 2.3 reached 46.31 real
+and 43.65 generated submissions/s with 4.24% budget exclusions. A later
+capture experiment reached 46.40 and 28.79 with 32.05% exclusions. Worker
+means were about 2.98 and 3.7 ms, Present means 0.754 and 1.02 ms. Only
+the latter session supplied the 2.71 ms mean fence wait, 0.92 ms GPU
+interval and roughly 48.4 ms worker peak. Pool pressure and context entry
+showed little evidence of contention. These averages cannot identify the
+slow phase on the same job or establish why the sessions differed.
+
+**Hypothesis.** Start with the elapsed host wait for the Vulkan fence.
+The single submission depends on keyed input ownership and can sit behind
+other GPU work. Its fence also covers work outside the interpolation
+timestamps. Host descheduling can extend the observed wait. A long request
+can miss its cutoff and suppress later jobs through the existing cost
+estimate. Slow Present calls can independently block the presenter or
+trigger its draw-cost guard. Subtracting a GPU mean from a fence mean
+cannot isolate queueing, mutex contention or CPU wake delay.
+
+The patch therefore measures each job. No evidence supports changing
+the two required D3D Flush sites, key transitions, queue, barriers, fence
+wait or private result publication. Alpha 2.3 still drains submitted work
+on cancellation, checks freshness again after handoff and quarantines
+uncertain completion. The capture loop, `pacing.h` and Vulkan command
+recording and submission paths are unchanged. Edge blur needs a separate
+image-quality investigation.
+
+## Optional worker columns
+
+The extra System WGC trace choice allocates 8,192 fixed slots before
+thread startup (about 1.13 MiB). Only a launched job with a retained
+phase row gets a pointer. The worker writes that slot until it publishes
+its completion under the existing lock. The presenter matches the B ID
+under that lock or after join. Replacement and focus changes never
+recycle slots. Both threads join before serialization and storage release.
+Overflow uses the existing omission counter. Other choices allocate no
+slots, add no clock reads and keep the original phase CSV columns.
+
+Times are integer microseconds. A missing stage is `-1`. A short call
+can round to zero. Unobserved jobs have no usable phase data.
+
+| Appended fields | Measurement |
+|---|---|
+| dispatch_us | Enqueue to pickup. Subtract from request_us to recover worker service time. |
+| input_key_us, input_context_us | D3D input AcquireSync calls together, then protected context entry. |
+| input_copies, input_copy_us | Count of shared input copies and time from context entry through checks, copy and leave. Zero copies means an untouched abort after key acquisition. |
+| input_flush_us, input_release_us | Input Flush and the subsequent key releases. An untouched abort can release without flushing. |
+| vk_host_us | End of input releases to start of output acquisition. Includes recording, submit, fence, optional query read and cache update. |
+| queue_submit_us, fence_wait_us | Existing host intervals inside vk_host_us, rounded separately. Vulkan keyed waits cannot be isolated within these timings. |
+| interpolate_gpu_us | Existing overlapping timestamp interval, including resampling in Half. Missing, invalid or implausibly long samples are unavailable. |
+| output_key_us, result_host_us | AcquireSync(1), then freshness check through ReleaseSync(0). |
+| output_copy_us, output_flush_us, output_release_us | Subsets of result_host_us. A late drain can return key 0 without a copy or Flush. A copy can also be rejected by the final freshness check. |
+| finish_lag_us, collect_lag_us | Worker end to recording the publication decision under lock, then to presenter collection. Both are outside request_us. Post-join collection leaves collect_lag_us unavailable. |
+
+Use the top-level times independently. Checks, accounting and scheduling
+can leave a residual. Collection lag includes presenter activity and wake
+delay. No new measurement feeds the estimator or authorizes texture reuse.
+Use `worker_state` for lifecycle and `fg` for outcome. A published result
+can still miss presentation. No extra GPU queries, waits, files or live
+per-frame writes are required.
+
+GUI logs omit titles, process IDs and filesystem error paths. Reservation
+uses the timestamp, counter and exclusive directory creation. The existing
+fixed-name, bounded STORE writer, CRC verification and no-replace publication
+remain in place. Use a trusted writable directory. Verification does not
+protect against another writer racing changes to local session files.
+
+## QWFG 1.1.0 Alpha 2 · budget and logging
 
 ## What A2 changes
 

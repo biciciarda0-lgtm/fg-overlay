@@ -47,6 +47,7 @@ struct Config {
     LUID luid;
     std::wstring adapter;
     bool reduced=false,paced=false,trace=false,stable=false,fastBudget=false,guardedCadence=false,balancedCadence=false,stutterRecovery=false;
+    bool workerPhases=false;
 };
 struct Average {
     uint64_t n=0;
@@ -133,6 +134,7 @@ struct Session {
     template<class F> void protect(F fn){
         try{Apartment apt;fn();}
         catch(const winrt::hresult_error& e){fail("Windows capture error "+std::to_string(int32_t(e.code())));}
+        catch(const std::filesystem::filesystem_error& e){fail("Session file error "+std::to_string(e.code().value()));}
         catch(const std::exception& e){fail(e.what());}
         catch(...){fail("Unexpected session failure");}
     }

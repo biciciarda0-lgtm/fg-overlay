@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(qwfg VERSION 1.1.0 LANGUAGES CXX) # Alpha 2.3
+project(qwfg VERSION 1.1.0 LANGUAGES CXX) # Alpha 2.4
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "64-bit build required")
 endif()
@@ -51,6 +51,10 @@ if(MSVC)
   target_compile_options(QWFG PRIVATE /bigobj /utf-8)
 endif()
 enable_testing()
+add_executable(worker_phase_replay worker_phase_replay.cpp)
+target_compile_features(worker_phase_replay PRIVATE cxx_std_20)
+add_test(NAME worker_phases COMMAND worker_phase_replay)
+set_tests_properties(worker_phases PROPERTIES TIMEOUT 15)
 add_executable(cadence_guard_replay cadence_guard_replay.cpp)
 target_compile_features(cadence_guard_replay PRIVATE cxx_std_20)
 add_test(NAME cadence_guard COMMAND cadence_guard_replay)

@@ -1,4 +1,4 @@
-# QWFG 1.1.0 Alpha 2.3 · experimental Windows x64 prototype
+# QWFG 1.1.0 Alpha 2.4 · experimental Windows x64 prototype
 
 Choose **System WGC**, **Auto**, **X2 / Game overlay / Native** and select one timing mode.
 
@@ -11,16 +11,17 @@ Choose **System WGC**, **Auto**, **X2 / Game overlay / Native** and select one t
 | X2 balanced / Alpha 2.2 | Mixed-cadence recognition and balanced midpoint scheduling |
 | X2 stutter / Alpha 2.3 | A2.2 timing + bounded worker-spike recovery |
 
-For the new patch choose **X2 stutter / Alpha 2.3**. Compare with **X2 balanced / Alpha 2.2**. All older selectors remain available. Test in-game 30 FPS then uncapped at the same location, using
-System WGC + trace and Native first. Stop between runs; send each session ZIP.
-The new mode retains A2.2 timing. After a proven cheap worker history,
-one bounded recovery probe may resume optional work earlier after an
-isolated cost spike, without extending its deadline or bypassing credit,
-clock or sequence checks. Missing source frames cannot be reconstructed
-on time after a stall. The existing phase trace adds producer observations
-to help distinguish source delivery from producer processing. Physical
-scanout and game FPS remain unmeasured.
-No new capture API, engine, or log files were added.
+Alpha 2.4 adds an optional way to find where a slow worker request spent
+its time. Keep **X2 stutter / Alpha 2.3** selected to reproduce that policy.
+Startup still selects Legacy. Plain **System WGC** keeps tracing off.
+
+For a matched diagnostic comparison, switch only the WGC menu between
+**System WGC + trace and marker** and **System WGC + trace, marker and worker phases**.
+The latter appends per-job timings to `qwfg-phase.csv`. Look for
+`worker_phases_requested=1` in the local log. Stop between sessions.
+Both trace modes add work and mark the output. No timing policy, capture
+interval, synchronization, resolution or shader changed. No speedup has
+been measured. See [TESTS.md](TESTS.md) for the comparison procedure.
 
 Stop between runs. F10 remains available. Half FG is a separate manual
 choice. Capture only, Real only and refresh fallback ignore X2 timing.
@@ -36,7 +37,7 @@ Neither the Half nor the trace-off comparison isolated a causal effect.
 ### Collect one session
 
 Start capture from a writable directory. On stop, look beside the EXE
-under **logs/** for `QWFG-<Unix microseconds>-<PID>-<counter>.zip`.
+under **logs/** for `QWFG-<Unix microseconds>-<counter>.zip`.
 The app reserves a unique folder first. A session without output trace
 contains only `qwfg.log`. Choose **System WGC + trace and marker** with
 output for `qwfg-phase.csv`, `qwfg-trace.csv` and `qwfg-content.csv`
@@ -49,6 +50,9 @@ creation fails or the total payload exceeds 32 MiB. Inspect the folder
 and the UI error for disk or permission failures. If the disk cannot
 accept the original writes, some data may be missing. An interrupted
 process can leave an unfinished folder. There is no automatic upload.
+Keep sessions private. Times, adapter and driver details remain local.
+Alpha 2.4 removes the application PID from names and the attempt CSV.
+Read columns by name and join within a session on `chain_token` and `b_id`.
 
 Use matched game-process measurements before drawing conclusions.
 Successful Presents and sparse image samples cannot establish unique
@@ -157,7 +161,7 @@ The older sections below describe the behavior introduced in earlier releases.
 
 1. Select **System WGC + trace and marker** or **Paced WGC + trace and marker** with X2 overlay. Keep the HUD off. Record a short steady pan using an external high-speed camera aimed at the bottom center and nearby moving detail. At 144 Hz prefer 480 fps or faster, with short exposure (e.g. 1/1000 s) and fixed focus. A screen recorder can miss the excluded overlay.
 2. Step through the video. The 56×12 gray patch has a lighter **left** block for capture or **right** block for FG. Three middle bars encode the low three bits of the newer source ID, least significant on the left. Look for capture A, FG B, capture B. Compare moving edges outside the patch to both endpoints. A visible FG marker establishes that image reached the filmed region. It cannot establish distinct interpolation, full-panel scanout or latency. Camera aliasing, rolling shutter and repeated exposures can hide or split a refresh. Check a **Real only** control with the marker.
-3. Stop normally. Find **qwfg-trace.csv** in the session ZIP for an output session with trace. The first 8,192 attempts are retained, with omissions counted at stop. Rows contain QWFG PID, session-local chain token, QPC frequency and call bounds, B ID, kind, token, signed HRESULTs and available DXGI IDs. Retries share a token. Blank fields mean unavailable or unsampled. A sampled OS ID can match an **earlier** row via `matched_token`. Missing matches do not establish drops. Trace adds work and changes a tiny part of the image. Capture only has no output trace.
+3. Stop normally. Find **qwfg-trace.csv** in the session ZIP for an output session with trace. The first 8,192 attempts are retained, with omissions counted at stop. Rows contain session-local chain token, QPC frequency and call bounds, B ID, kind, token, signed HRESULTs and available DXGI IDs. Retries share a token. Blank fields mean unavailable or unsampled. A sampled OS ID can match an **earlier** row via `matched_token`. Missing matches do not establish drops. Trace adds work and changes a tiny part of the image. Capture only has no output trace.
 4. Optional external [PresentMon](https://github.com/GameTechDev/PresentMon/blob/main/README-ConsoleApplication.md) comparison with an already available console tool and existing permissions, for example `PresentMon.exe --process_name QWFG.exe --process_name javaw.exe --qpc_time --timed 20 --terminate_after_timed --output_file compare.csv`. Substitute the actual game executable. Separate PIDs and SwapChainAddress values. QWFG has one composition swap chain. The HUD is a separate layered GDI window. Compare matched time windows. The CSV chain token is local, not an address. CPUStartQPC can precede Present. For exact joins use ETW Present-start QPC inside a single call's begin/end on the same process and chain, rejecting ambiguous matches. OS events are still indirect evidence. No ETW tool is required or launched by QWFG.
 
 ## 1.0.3.4 · Compare Native and Half FG

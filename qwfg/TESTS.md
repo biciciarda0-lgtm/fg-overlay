@@ -1,4 +1,68 @@
-# QWFG 1.1.0 Alpha 2.3 · validation
+# QWFG 1.1.0 Alpha 2.4 · validation
+
+## Deterministic checks
+
+The reference is `f75a0e321ebf3a2bf6c6ae59a55015dd14fbdca1`.
+Run the portable fixture from the repository root, or use CTest
+`worker_phases` in an existing build.
+
+```sh
+g++ -std=c++20 -Iqwfg qwfg/worker_phase_replay.cpp -o /tmp/qwfg-worker-phases
+/tmp/qwfg-worker-phases
+```
+
+At 144 Hz, the new fixture compares all original phase fields with detail
+off and on for 96 inputs each at 30, 48 and 60 FPS. Repeat with a late
+16 ms request, slow 8 ms draw, source hiatus and credit denial. Also
+exercise replacement, stale IDs, a 48.4 ms drain across reset, unavailable
+GPU timing, pre-submit abort, stop, post-join collection and trace overflow.
+The intervals are synthetic. Windows WARP separately checks private copy
+versus no-copy drain timing, key return and the attempt CSV header.
+
+Compare stdout of `cadence_guard_replay`, `a2_replay` and `phase_replay`
+against the exact reference using the same compiler and options. Require
+byte-for-byte equality. The original table below remains the expected
+Alpha 2.3 policy result. No replay simulates a driver or display.
+
+## Controlled hardware comparison
+
+1. Fix AC power, GPU, driver, 144 Hz, VRR/VSync, resolution, shaders and
+   camera route. Warm up first. Use Native X2, Auto, System WGC, HUD off
+   and **X2 stutter / Alpha 2.3** throughout. Test uncapped and game-capped
+   30 FPS separately in shader Minecraft, then repeat in a demanding game.
+2. For throughput, alternate trusted builds of the pinned source and
+   Alpha 2.4 with trace off. Run at least three focused 120 s pairs,
+   reversing order each pair. Record real and FG submits/s, FG/real,
+   budget exclusions, replacements and independent game FPS and 1% lows.
+   The old 46.31 + 43.65 uncapped and 28.17 + 25.12 capped rates provide
+   context only. Compare matched runs.
+3. For attribution, alternate **System WGC + trace and marker** (A) and
+   **System WGC + trace, marker and worker phases** (B) in the same 2.4
+   build for three 30 s pairs. Both use the same marker and sparse probe.
+   This measures diagnostic overhead. For a cross-version tail comparison
+   use ordinary trace in both builds. Check omissions and focus resets,
+   repeat incomplete runs and keep all stalls in the focused window.
+4. Join within a session by chain and B ID. Use `success=1` Present start
+   gaps in QPC order, and `(end_qpc-begin_qpc)/qpc_hz` for host seconds.
+   Report failed attempts separately. Include both published and drained
+   jobs for request tails. Split out censored attempts, negative slack,
+   credit waits, and gaps crossing nonadjacent source IDs. Inspect the
+   preceding job before a budget skip. Compare its fence wait, GPU,
+   Flush, release and collection timings to successful requests with
+   similar windows. A gap after a source hiatus cannot be repaired later.
+
+**Decision rule.** Compare medians of paired per-run results for each
+workload. Require no loss of real submits/s, game FPS or 1% lows, no drop
+in uncapped FG/real (historically about 94.3%) and no rise in budget
+exclusion rate. Reject stale or duplicate output, hangs, incorrect drains,
+or broken focus, minimize, stop and restart. Treat inconsistent pairs or
+material trace perturbation as inconclusive. For a future speedup claim,
+require at least 5% lower p99 request and Present host durations and
+submission gaps with no worse p95, plus at least 5% lower capped 30 FPS
+p95 and p99 gaps without sacrificing coverage. Confirm improved visible
+cadence independently. These are proposed gates. This diagnostic patch
+has no measured hardware gain. Submissions cannot establish unique
+scanout, input latency or shader quality.
 
 ## Alpha 2.3 bounded worker recovery
 

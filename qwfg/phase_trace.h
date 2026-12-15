@@ -5,12 +5,42 @@
 #include <vector>
 
 namespace qw {
-// Presenter only. One record per admitted real, including abandoned tickets.
-// Leave the existing per-Present attempt CSV and OS probes intact.
+// The worker passes each completion to the presenter under its existing lock.
 struct WorkerSample {
     Id id=0;
     Us duration=0,budget=0,finished=0;
     bool submitted=false,published=false;
+};
+// Optional diagnostics only. A skipped stage stays -1, even on a partially
+// completed request. The GPU interval overlaps the host measurements.
+struct WorkerPhases {
+    Us dispatch=-1,inputKey=-1,inputContext=-1,inputCopy=-1,inputFlush=-1,inputRelease=-1;
+    Us vkHost=-1,queueSubmit=-1,fenceWait=-1,gpu=-1;
+    Us outputKey=-1,resultHost=-1,outputCopy=-1,outputFlush=-1,outputRelease=-1;
+    Us finishLag=-1,collectLag=-1;
+    int inputCopies=-1;
+
+    void vulkan(Us host,double queueMs,double fenceMs,double gpuMs){
+        vkHost=host;
+        queueSubmit=Us(queueMs*1000+0.5);
+        fenceWait=Us(fenceMs*1000+0.5);
+        // Allow one microsecond for the enclosing QPC interval's rounding.
+        // This is a trace sanity check only, never a completion signal.
+        const double us=gpuMs*1000;
+        gpu=(us>0 && us<=host+1.0) ? Us(us+0.5) : -1;
+    }
+    static void header(std::ostream& out){
+        out<<",dispatch_us,input_key_us,input_context_us,input_copies,input_copy_us,input_flush_us,input_release_us"
+             ",vk_host_us,queue_submit_us,fence_wait_us,interpolate_gpu_us"
+             ",output_key_us,result_host_us,output_copy_us,output_flush_us,output_release_us"
+             ",finish_lag_us,collect_lag_us";
+    }
+    void csv(std::ostream& out)const{
+        out<<','<<dispatch<<','<<inputKey<<','<<inputContext<<','<<inputCopies<<','<<inputCopy
+           <<','<<inputFlush<<','<<inputRelease<<','<<vkHost<<','<<queueSubmit<<','<<fenceWait
+           <<','<<gpu<<','<<outputKey<<','<<resultHost<<','<<outputCopy<<','<<outputFlush
+           <<','<<outputRelease<<','<<finishLag<<','<<collectLag;
+    }
 };
 struct PhaseTrace {
     struct Row {
@@ -31,7 +61,15 @@ struct PhaseTrace {
     std::vector<Row> rows;
     uint64_t omitted=0,focusResets=0;
     bool active=false,previousFG=false;
-    PhaseTrace(){rows.reserve(limit);}
+private:
+    // Size once before the worker starts. Each traced job gets a unique
+    // slot, independent of the current ticket and valid through both joins.
+    std::vector<WorkerPhases> phases;
+public:
+    explicit PhaseTrace(bool detailed=false):phases(detailed?limit:0){rows.reserve(limit);}
+    bool tracks(Id id)const{
+        return !phases.empty()&&!rows.empty()&&id<=rows.back().frame.id;
+    }
     static const char* reason(Skip why){
         static constexpr const char* names[]={"none","replace","worker","credit","retry",
             "cooldown","sequence","source_fast","source_slow","host_fast","host_slow",
@@ -46,9 +84,9 @@ struct PhaseTrace {
     void focus(){
         finish("focus");previousFG=false;++focusResets;
     }
-    void begin(const Plan& p,Us now,Admission a){
+    WorkerPhases* begin(const Plan& p,Us now,Admission a){
         finish("replaced");
-        if(rows.size()==limit){++omitted;return;}
+        if(rows.size()==limit){++omitted;return nullptr;}
         const char* fg=a==Admission::seed?"seed":a==Admission::refresh?"disabled":
                        p.mid?"requested":reason(p.skip);
         rows.push_back({p.pending,now,p.realDue,p.midDue,p.cutoff,p.phase.event,fg,"pending",previousFG});
@@ -60,12 +98,21 @@ struct PhaseTrace {
         row.balancedShift=p.balancedShift;row.mixedMean=p.a22?p.mixedCadence.average:0;
         row.cost=p.cost;row.probeDelay=p.probeDelay;
         active=true;
+        return a==Admission::generate&&!phases.empty()?&phases[rows.size()-1]:nullptr;
     }
     // A cancelled job may finish after its ticket has been replaced.
-    void completed(WorkerSample sample){
+    void completed(WorkerSample sample,Us collected=0){
         auto it=std::lower_bound(rows.begin(),rows.end(),sample.id,
             [](const Row& r,Id id){return r.frame.id<id;});
-        if(it!=rows.end()&&it->frame.id==sample.id)it->job=sample;
+        if(it==rows.end()||it->frame.id!=sample.id)return;
+        it->job=sample;
+        // Under the worker lock. A final collection after join isn't a
+        // presenter wake and must not appear in the lag distribution.
+        if(collected&&!phases.empty()){
+            auto& d=phases[size_t(it-rows.begin())];
+            if(d.finishLag>=0&&collected>=sample.finished+d.finishLag)
+                d.collectLag=collected-sample.finished-d.finishLag;
+        }
     }
     void drop(const char* why){
         if(active)rows.back().fg=why;
@@ -99,8 +146,11 @@ struct PhaseTrace {
              "hold_plan_us,source_wait_us,phase,prev_fg,fg,real,mid_submit_us,mid_error_us,"
              "real_submit_us,real_error_us,real_end_us,credit_misses,retries,held_us,credit_wait_us,other_wait_us,confirmed_span_us,candidate_span_us,cadence_run,admit_window_us,last_cost_us,probe_delay_us,"
              "estimate_age_us,estimate_us,admit_slack_us,present_cost_us,budget_reason,"
-             "worker_state,request_us,request_budget_us,worker_slack_us,worker_end_us,cadence_floor_us,deadline_advance_us,balanced_mid_shift_us,mixed_cadence_mean_us,raw_span_us,host_span_us,capture_wait_us,previous_close_us,previous_capture_work_us,capture_drain_us,capture_batch,source_jump,source_interrupted\n";
-        for(auto& r:rows){
+             "worker_state,request_us,request_budget_us,worker_slack_us,worker_end_us,cadence_floor_us,deadline_advance_us,balanced_mid_shift_us,mixed_cadence_mean_us,raw_span_us,host_span_us,capture_wait_us,previous_close_us,previous_capture_work_us,capture_drain_us,capture_batch,source_jump,source_interrupted";
+        if(!phases.empty())WorkerPhases::header(out);
+        out<<'\n';
+        for(size_t i=0;i<rows.size();++i){
+            const auto& r=rows[i];
             Us source=r.frame.source;
             out<<chain<<','<<r.frame.id<<','<<source<<','<<r.frame.arrival<<','<<r.admitted<<','
                <<r.due<<','<<r.midDue<<','<<r.cutoff<<','
@@ -124,7 +174,12 @@ struct PhaseTrace {
             out<<','<<r.guardFloor<<','<<r.guardAdvance<<','<<r.balancedShift<<','<<r.mixedMean;
             const auto& c=r.frame.capture;
             out<<','<<c.rawSpan<<','<<c.hostSpan<<','<<c.wait<<','<<c.priorClose<<','<<c.priorWork
-               <<','<<c.drain<<','<<c.batch<<','<<c.jumped<<','<<c.interrupted<<'\n';
+               <<','<<c.drain<<','<<c.batch<<','<<c.jumped<<','<<c.interrupted;
+            if(!phases.empty()){
+                if(w.id)phases[i].csv(out);
+                else WorkerPhases{}.csv(out);
+            }
+            out<<'\n';
         }
     }
 };

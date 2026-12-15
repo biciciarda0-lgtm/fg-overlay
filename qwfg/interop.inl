@@ -98,16 +98,21 @@ struct SharedImage {
 // All accesses to a shared texture are bracketed by the keyed mutex.
 // Flush submits the read on the D3D queue. The keyed handoff, not Flush,
 // orders the next writer. Only the worker may execute this transaction.
-Us consumeOutput(ID3D11DeviceContext* ctx,ID3D11Texture2D* dst,ID3D11Texture2D* shared,IDXGIKeyedMutex* mutex){
+Us consumeOutput(ID3D11DeviceContext* ctx,ID3D11Texture2D* dst,ID3D11Texture2D* shared,IDXGIKeyedMutex* mutex,
+                 WorkerPhases* phases=nullptr){
     Us cost=-1;
     if(dst){
+        Us start=phases?nowUs():0;
         ctx->CopyResource(dst,shared);
         Us t=nowUs();ctx->Flush();cost=nowUs()-t;
+        if(phases){phases->outputCopy=t-start;phases->outputFlush=cost;}
     }
+    Us releaseStart=phases?nowUs():0;
     hr(mutex->ReleaseSync(0),"Output key release");
+    if(phases)phases->outputRelease=nowUs()-releaseStart;
     return cost;
 }
-struct Job {Real a,b;Us deadline;Us enqueued=0;};
+struct Job {Real a,b;Us deadline;WorkerPhases* phases=nullptr;Us enqueued=0;};
 struct Interop {
     Bench vk;
     SharedImage input[2]{{vk},{vk}};
@@ -148,6 +153,7 @@ struct Interop {
         self.output.barrier(false,true);
     }
     bool generate(Session& s,Graphics& g,const Job& job,const Publication& pub,bool& submitted){
+        auto* phases=job.phases;
         auto fresh=[&](Us margin){
             return pub.accepts(job.b->frame.id)&&s.running()&&focused(s.cfg.target)&&
                    !s.newer()&&copyBudget(nowUs(),job.deadline,margin);
@@ -162,16 +168,20 @@ struct Interop {
         if(!cached)a.lock(0);
         try{b.lock(0);}catch(...){if(!cached)a.unlock(0);throw;}
         Us lockCost=nowUs()-lockStart;
+        if(phases)phases->inputKey=lockCost;
         // The keyed waits can consume the remaining budget. Never submit
         // a pixel copy or flush if the ticket is already obsolete.
         auto abandonUntouched=[&]{
+            Us start=phases?nowUs():0;
             if(!cached)a.unlock(0);
             b.unlock(0);
+            if(phases){phases->inputRelease=nowUs()-start;phases->inputCopies=0;}
             s.count([&](Metrics& m){m.keyIn.add(lockCost/1e3);m.inputAvoided+=cached?1:2;++m.inputAbortBeforeCopy;});
         };
         if(!fresh(500)){abandonUntouched();return false;}
         CopyTiming copyTiming;
         bool copied=false;
+        Us copyStart=0;
         {
             ContextGuard guard(mt.get(),copyTiming);
             // The context lock itself can stall behind capture or Present.
@@ -180,16 +190,24 @@ struct Interop {
             if(copyBudget(guard.entered,job.deadline,500)&&pub.accepts(job.b->frame.id)&&s.running()){
                 if(!cached)g.ctx->CopyResource(a.tex.get(),job.a->tex.get());
                 g.ctx->CopyResource(b.tex.get(),job.b->tex.get());
+                copyStart=guard.entered;
                 copied=true;
             }
         }
         if(!copied){
+            if(phases)phases->inputContext=copyTiming.enter;
             s.count([&](Metrics& m){m.inputContext.add(copyTiming.enter/1000.);});
             abandonUntouched();return false;
         }
         auto before=nowUs();
         g.ctx->Flush(); // publish shared writes together before cross-API release
         auto flushed=nowUs();
+        if(phases){
+            phases->inputContext=copyTiming.enter;
+            phases->inputCopies=cached?1:2;
+            phases->inputCopy=before-copyStart;
+            phases->inputFlush=flushed-before;
+        }
         s.count([&](Metrics& m){
             m.keyIn.add(lockCost/1e3);
             m.flush.add((flushed-before)/1000.);
@@ -198,8 +216,11 @@ struct Interop {
             m.cacheReuseAfterCancel+=reuseCanceled;
         });
         bool submit=fresh(300);
+        Us releaseStart=phases?nowUs():0;
         if(!cached)a.unlock(submit?1:0);
         b.unlock(submit?1:0);
+        Us releasedInputs=phases?nowUs():0;
+        if(phases)phases->inputRelease=releasedInputs-releaseStart;
         if(!submit){
             // B is fully copied, flushed and released on key 0. If it is
             // later the exact A of a new pair, keep it instead of reuploading.
@@ -226,8 +247,13 @@ struct Interop {
         // Only expose a normal D3D texture. The presenter never waits on
         // an external mutex and never holds one while calling DXGI.
         bool timely=fresh(0);
-        Us outputUs=consumeOutput(g.ctx.get(),timely?result.get():nullptr,output.tex.get(),output.mutex.get());
+        Us outputUs=consumeOutput(g.ctx.get(),timely?result.get():nullptr,output.tex.get(),output.mutex.get(),phases);
         Us released=nowUs();
+        if(phases){
+            phases->vulkan(keyStart-releasedInputs,vk.queueMs,vk.fenceMs,duration.gpu_ms);
+            phases->outputKey=acquired-keyStart;
+            phases->resultHost=released-acquired;
+        }
         s.count([&](Metrics& m){
             m.keyOut.add((acquired-keyStart)/1e3);
             m.resultHost.add((released-acquired)/1e3);
@@ -262,7 +288,7 @@ struct Worker {
     // requests enter the estimator, including cancelled GPU work.
     void collect(Plan* plan,Us now,PhaseTrace* trace){
         if(!observed.id)return;
-        if(trace)trace->completed(observed);
+        if(trace)trace->completed(observed,plan&&trace->tracks(observed.id)?nowUs():0);
         if(plan){
             if(observed.submitted)
                 plan->sample(observed.duration,now,observed.budget,
@@ -316,6 +342,10 @@ struct Worker {
                 published=pub.finish(j.b->frame.id,ok)&&ok;
                 observed={j.b->frame.id,t+took-j.enqueued,j.deadline-j.enqueued,
                           t+took,submitted,published};
+                if(j.phases){
+                    j.phases->finishLag=nowUs()-observed.finished;
+                    j.phases->dispatch=t-j.enqueued;
+                }
             }
             s.count([&](Metrics& m){
                 m.dispatch.add((t-j.enqueued)/1e3);
