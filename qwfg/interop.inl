@@ -267,7 +267,7 @@ struct Worker {
             if(observed.submitted)
                 plan->sample(observed.duration,now,observed.budget,
                              observed.published,observed.finished);
-            else if(plan->a2)plan->recovery={};
+            else if(plan->a2){plan->recovery={};if(plan->a23)plan->spikeRecovery.clear();}
         }
         observed={};
     }
