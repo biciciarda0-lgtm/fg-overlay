@@ -267,7 +267,11 @@ struct Worker {
             if(observed.submitted)
                 plan->sample(observed.duration,now,observed.budget,
                              observed.published,observed.finished);
-            else if(plan->a2){plan->recovery={};if(plan->a23)plan->spikeRecovery.clear();}
+            else if(plan->a2){
+                plan->recovery={};
+                if(plan->a23)plan->spikeRecovery.clear();
+                if(plan->a31)plan->loadRecovery.clear(); // a censored job is not cheap evidence
+            }
         }
         observed={};
     }
