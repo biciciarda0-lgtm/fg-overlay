@@ -490,3 +490,36 @@ counts include evaluations that never reach presentation. These hints
 cannot separate game cadence, compositor behavior, WGC delivery and
 callback scheduling or prove a lost frame. They never feed admission,
 sequence numbering, recovery or deadlines.
+
+## Alpha 3.1: evidence-gated load recovery (opt-in)
+
+The new timing selector uses the Alpha 2.3 policy including the existing
+early and isolated-spike probes. It adds a fallback if the normal estimate
+blocks a ticket after exactly one consecutive bad submitted completion.
+
+The eight-observation ring holds submitted durations and completion times,
+including failures and cancelled submitted work. A cheap observation must
+have been published with at least a third of its original budget spare
+including a 1 ms margin. A special probe needs at least three cheap recent
+observations (at least half of fresh observations), with evidence less
+than 1.2 seconds old. At least 75 ms must have elapsed since the last bad
+completion, and three timely real presentations must have occurred.
+Require at least 5 ms until the existing cutoff, matching source/host
+cadence, a recent low Present cost (<= 3.5 ms and <= a third of the current
+window), and the cheap peak plus margin fitting within two thirds of
+the current window. The special candidate does not replace the recorded
+high-cost estimate or reset ordinary backoff.
+
+Special admissions are separated by at least 200 ms within the focus
+epoch. A second consecutive failed completion disables this special
+path; ordinary capped backoff and legacy A2.3 recovery remain. Focus,
+seq/clock breaks, stale/expired frames and censored work invalidate the
+evidence; missing credit, worker pressure and slow output reset the good
+real streak. No new workers, capture paths, GPU submits, credits, images or
+cutoff extensions. A special probe can fail; submitted work may still
+contend with the game or real presentation. This is not GPU preemption.
+
+The existing phase CSV `budget_reason=load_probe` and final log field
+`a31_load_probes` distinguish special admissions (not necessarily
+successful generations). Assess real output and gap/age distributions
+as well as generated coverage, budget skips, failed jobs and worker cost.
