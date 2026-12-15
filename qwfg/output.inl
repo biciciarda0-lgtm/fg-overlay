@@ -647,7 +647,7 @@ void warpTest(unsigned width,unsigned height){
     // Exercise the GUI log lifecycle twice in a private test directory.
     // The independent ZIP test covers decoding. Here check the actual
     // WARP payloads and isolation across two starts in the same process.
-    auto root=archive::reserve(std::filesystem::temp_directory_path(),GetCurrentProcessId());
+    auto root=archive::reserve(std::filesystem::temp_directory_path());
     beginSessionLog(root);
     auto first=sessionFolder;first+=".zip";
     report("warp_session_one");
