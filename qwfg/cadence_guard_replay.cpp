@@ -32,8 +32,8 @@ struct Stats {
 // before admitting the next source. Model independent worker completion,
 // deadline/arrival race and finite host drawing; no physical scanout claims.
 Stats replay(const std::vector<Input>& inputs,bool guarded,bool spikes=false,
-             Us draw=500,unsigned hz=144,bool balanced=false,bool stutter=false,int pattern=0,bool a24=false){
-    Plan p(autoCap(hz),hz,true,true,false,true,guarded,balanced,stutter,a24);
+             Us draw=500,unsigned hz=144,bool balanced=false,bool stutter=false,int pattern=0,bool a24=false,bool a25=false){
+    Plan p(autoCap(hz),hz,true,true,false,true,guarded,balanced,stutter,a24,a25);
     Stats s;
     Us now=0,workerEnd=0,workerCost=0,workerBudget=0;
     Id workerId=0,ready=0,lastToken=0;
@@ -170,7 +170,7 @@ int main(int argc,char** argv){
         auto patch=replay(data,false,false,500,144,true);
         patch.print("a22/recorded-cadence");
         auto stutter=replay(data,false,false,500,144,true,true,0);
-        stutter.print("a23/recorded-cadence"); replay(data,false,false,500,144,true,true,0,true).print("a24/recorded-cadence");return 0;
+        stutter.print("a23/recorded-cadence"); replay(data,false,false,500,144,true,true,0,true).print("a24/recorded-cadence");replay(data,false,false,500,144,true,true,0,true,true).print("a25/recorded-cadence");return 0;
     }
     pair("144hz_30_quantized",inputs({41667,41667,20833,41667,20833}),true);
     pair("144hz_48_uniform",inputs({20833}));
@@ -219,6 +219,75 @@ int main(int argc,char** argv){
         else CHECK(patch.real>old.real&&patch.fg>old.fg&&patch.replaced<old.replaced&&patch.p95()<old.p95());
         ++scenario;
     }
+    // Coherent slightly early WGC frames are real-only, never rewritten.
+    // Cold, out-of-bound, backwards and discontinuous stamps stay rejected.
+    Source oldClock(72,true),newClock(72,true,true);
+    Plan safePlan(72,144,true,true,false,true,false,true,true,true,true);
+    unsigned oldAccepted=0,newAccepted=0,newReal=0,extraReal=0;
+    for(unsigned i=0;i<120;++i){
+        Us raw=1000000+i*33333;
+        Us lead=i>=10&&i%12>=5&&i%12<=8?8500:4500;
+        Us now=raw-lead;
+        oldAccepted+=oldClock.accept(raw,now)==Source::Take::frame;
+        auto take=newClock.accept(raw,now);
+        CHECK(take==Source::Take::frame);
+        ++newAccepted;
+        if(newClock.earlyClock){
+            ++extraReal;CHECK(!newClock.trusted);
+            Frame f{newClock.serial,raw,now,newClock.trusted,{},true};
+            auto a=safePlan.take(f,now,true);
+            CHECK(a!=Admission::generate&&a!=Admission::stale);
+            CHECK(safePlan.action(raw-1,0)==Kind::wait);
+            CHECK(safePlan.action(raw,0)==Kind::real);
+            safePlan.result(Kind::real,Draw::ok,raw);
+            ++newReal;
+        }else{
+            // Exercise the real-only clock transition independently of worker service.
+            Frame f{newClock.serial,raw,now,false};
+            CHECK(safePlan.take(f,now,true)!=Admission::stale);
+            CHECK(safePlan.action(raw,0)==Kind::real);
+            safePlan.result(Kind::real,Draw::ok,raw);++newReal;
+        }
+    }
+    CHECK(oldAccepted<newAccepted&&newAccepted==120&&newReal==120&&extraReal==newAccepted-oldAccepted);
+    std::cout<<"clock_replay a24_accepted="<<oldAccepted<<" a25_accepted="<<newAccepted<<" extra_real_only="<<extraReal<<'\n';
+    const Us stamp=1000000+120*33333;
+    CHECK(newClock.accept(stamp,stamp-12000)==Source::Take::invalid);
+    CHECK(newClock.reason==Source::Reject::future);
+    CHECK(newClock.accept(stamp,stamp-8500)==Source::Take::invalid);
+    CHECK(newClock.accept(stamp,stamp-4500)==Source::Take::frame);
+    newClock.gap();
+    CHECK(newClock.accept(stamp+33333,stamp+33333-8500)==Source::Take::invalid);
+    Source cold(72,true,true);
+    CHECK(cold.accept(stamp,stamp-8500)==Source::Take::invalid);
+    Plan noRecovery(72,144,true,true,false,true,false,true,true,true);
+    CHECK(noRecovery.take({1,stamp,stamp-8500,false,{},true},stamp-8500,true)==Admission::stale);
+    Plan flagCheck(72,144,true,true,false,true,false,true,true,true,true);
+    CHECK(flagCheck.take({1,stamp,stamp-8500,true,{},true},stamp-8500,true)==Admission::stale);
+    CHECK(flagCheck.take({1,stamp,stamp-12000,false,{},true},stamp-12000,true)==Admission::stale);
+    MildRecovery mild;
+    for(Us t=100000;t<=140000;t+=20000)mild.observe(4000,9000,t,true);
+    mild.observe(9600,9000,160000,false);
+    CHECK(mild.peak==4000);
+    for(int i=0;i<3;++i)mild.real(true);
+    CHECK(!mild.qualifies(230000,9000,800,20833,20833));
+    CHECK(mild.qualifies(240000,9000,800,20833,20833));
+    CHECK(!mild.qualifies(240000,5000,800,20833,20833));
+    CHECK(!mild.qualifies(240000,9000,3500,20833,20833));
+    CHECK(!mild.qualifies(240000,9000,800,20833,30000));
+    mild.consume(240000);mild.observe(9600,9000,250000,false);
+    CHECK(!mild.peak&&!mild.qualifies(400000,9000,800,20833,20833));
+    auto moderate=inputs({20833});
+    for(auto& f:moderate) f.service=f.id%17==7?9700:5800;
+    auto b24=replay(moderate,false,false,500,144,true,true,0,true);
+    auto b25=replay(moderate,false,false,500,144,true,true,0,true,true);
+    b24.print("a24/mild_misses");b25.print("a25/mild_misses");
+    CHECK(b25.real==b24.real&&b25.fg>b24.fg&&b25.budget<b24.budget);
+    for(auto& f:moderate) f.service=f.id>10?10500:4000;
+    b24=replay(moderate,false,false,500,144,true,true,0,true);
+    b25=replay(moderate,false,false,500,144,true,true,0,true,true);
+    b24.print("a24/sustained_misses");b25.print("a25/sustained_misses");
+    CHECK(b25.real==b24.real&&b25.fg==b24.fg&&b25.late<=b24.late+1);
     SpikeRecovery spike;
     for(Us t=100000;t<=160000;t+=20000)spike.observe(2000,9000,t,true);
     spike.observe(12000,9000,180000,false);

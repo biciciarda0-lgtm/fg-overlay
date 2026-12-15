@@ -1,4 +1,4 @@
-# QWFG 1.1.0 Alpha 2.4 · experimental Windows x64 prototype
+# QWFG 1.1.0 Alpha 2.5 · experimental Windows x64 prototype
 
 Choose **System WGC**, **Auto**, **X2 / Game overlay / Native** and select one timing mode.
 
@@ -11,14 +11,19 @@ Choose **System WGC**, **Auto**, **X2 / Game overlay / Native** and select one t
 | X2 balanced / Alpha 2.2 | Mixed-cadence recognition and balanced midpoint scheduling |
 | X2 stutter / Alpha 2.3 | A2.2 timing + bounded worker-spike recovery |
 | X2 deadline / Alpha 2.4 | A2.3 + conservative long-ticket deadline protection |
+| X2 recovery / Alpha 2.5 | A2.4 + bounded real-only clock recovery and mild-overrun retry |
 
-Choose **X2 deadline / Alpha 2.4** and compare with **X2 stutter / Alpha 2.3**.
+Choose **X2 recovery / Alpha 2.5** and compare with **X2 deadline / Alpha 2.4**.
 Test 30 FPS and uncapped at the same location, using System WGC + trace,
-Native and Auto. Stop between runs; send each session ZIP. A2.4 adds a
-bounded deadline guard only when a full contiguous input history shows
-repeated shorter arrivals and existing mixed-cadence recognition is absent.
-It never extends a cutoff or bypasses credit, clock or sequence checks.
-It cannot repair missing source frames or guarantee physical smoothness.
+Native and Auto. Stop between runs; send each session ZIP. A2.5 keeps
+original timestamps, admitting a narrowly bounded, coherent early stamp
+as real-only after confirmed history; it waits until the original stamp.
+It never interpolates that untrusted pair. A separate conservative probe
+may resume optional work after a modest isolated worker overrun, only
+after timely reals and recent fitted work. No extension to the existing
+cutoff, credit, focus, lease or sequence gates. Physical smoothness is
+still unmeasured. Inspect future rejects, early_clock_real_accepted,
+a25_mild_probes, real/FG sends, budget skips and gap tails.
 No new capture API, engine, or log files were added.
 
 Stop between runs. F10 remains available. Half FG is a separate manual

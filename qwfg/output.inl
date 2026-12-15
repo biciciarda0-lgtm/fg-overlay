@@ -263,11 +263,11 @@ struct Hud {
 };
 void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
     bool show=s.cfg.mode!=Mode::captureOnly;
-    Plan p(s.cfg.cap,hz,worker.gpu!=nullptr,true,s.cfg.stable,s.cfg.fastBudget,s.cfg.guardedCadence,s.cfg.balancedCadence,s.cfg.stutterRecovery,s.cfg.deadlineProtection);
+    Plan p(s.cfg.cap,hz,worker.gpu!=nullptr,true,s.cfg.stable,s.cfg.fastBudget,s.cfg.guardedCadence,s.cfg.balancedCadence,s.cfg.stutterRecovery,s.cfg.deadlineProtection,s.cfg.clockRecovery);
     auto* slots=display.trace?&display.trace->phase:nullptr;
-    report("x2_timing=",p.a24?"deadline_alpha24":p.a23?"stutter_alpha23":p.a22?"balanced_alpha22":p.a21?"cadence_alpha21":p.a2?"adaptive_alpha2":p.stable?"stable_alpha11":p.enabled?"legacy":"off",
+    report("x2_timing=",p.a25?"recovery_alpha25":p.a24?"deadline_alpha24":p.a23?"stutter_alpha23":p.a22?"balanced_alpha22":p.a21?"cadence_alpha21":p.a2?"adaptive_alpha2":p.stable?"stable_alpha11":p.enabled?"legacy":"off",
            " phase_limit_us=",p.stable?RealPhase::limit:0," physical_scanout=unknown");
-    unsigned earlyProbes=0,guardClamps=0,balancedShifts=0,spikeProbes=0;
+    unsigned earlyProbes=0,guardClamps=0,balancedShifts=0,spikeProbes=0,mildProbes=0;
     Real previous,current;
     winrt::handle timer(CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS));
     Us start=nowUs(),lastReport=start,lastSuccess=0,nextCheck=0,lastHud=start;
@@ -354,6 +354,7 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                 if(p.guardAdvance>0)++guardClamps;
                 if(p.balancedShift!=0)++balancedShifts;
                 if(decision==Admission::generate&&std::string_view(p.decision.reason)=="spike_probe")++spikeProbes;
+                if(decision==Admission::generate&&std::string_view(p.decision.reason)=="mild_probe")++mildProbes;
                 if(decision==Admission::generate&&std::string_view(p.decision.reason)=="early_probe")++earlyProbes;
                 if(slots)slots->begin(p,admission,decision);
                 if(replacing)worker.cancel();
@@ -449,6 +450,7 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
     if(p.a21)report("a21_deadline_clamps=",guardClamps);
     if(p.a22)report("a22_deadline_clamps=",guardClamps," a22_balanced_adjustments=",balancedShifts);
     if(p.a23)report("a23_spike_probes=",spikeProbes);
+    if(p.a25)report("a25_mild_probes=",mildProbes);
     if(end>lastReport)intervalLog(Sample(s.snapshot(),lastReportMetrics,end-lastReport),s.hud.load());
 }
 
@@ -469,7 +471,7 @@ void runSession(Session& s){
     bool automatic=s.cfg.cap==0;
     if(automatic)s.cfg.cap=autoCap(hz?hz:120);
     s.count([&](Metrics& m){m.hz=hz;m.frameBytes=uint64_t(g.w)*g.h*4;});
-    report("QWFG 1.1.0 Alpha 2.4 start privacy_log=1",
+    report("QWFG 1.1.0 Alpha 2.5 start privacy_log=1",
         " adapter=",winrt::to_string(s.cfg.adapter)," dimensions=",g.w,"x",g.h,
         " frame_payload_bytes=",uint64_t(g.w)*g.h*4," cap=",s.cfg.cap," automatic=",automatic," hz=",hz," mode=",s.cfg.mode==Mode::x2?"X2":s.cfg.mode==Mode::preview?"preview":
         s.cfg.mode==Mode::real?"real_only":"capture_only"," qpc_hz=",qpcFrequency()," wgc_tick_ns=100");

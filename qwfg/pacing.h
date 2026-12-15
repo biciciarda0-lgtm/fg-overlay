@@ -15,7 +15,7 @@ struct CaptureEvidence {
     unsigned batch=0;
     bool jumped=false,interrupted=false;
 };
-struct Frame { Id id{}; Us source{}, arrival{}; bool trusted=true; CaptureEvidence capture{}; };
+struct Frame { Id id{}; Us source{}, arrival{}; bool trusted=true; CaptureEvidence capture{}; bool earlyClock=false; };
 enum class Kind {wait, real, mid, expired};
 enum class Admission {seed, pressure, cadence, refresh, budget, generate, stale};
 enum class Skip {none,replace,worker,credit,retry,cooldown,sequence,sourceFast,sourceSlow,
@@ -62,32 +62,50 @@ constexpr unsigned stableSamples=6;
 constexpr Us presentHistoryAge=250000;
 inline unsigned autoCap(unsigned hz){return std::clamp((hz+1)/2,20u,144u);}
 inline Us maxLead(Us step){return std::min<Us>(8000,step/2);}
+// Alpha 2.5 bounded real-only allowance for coherent slightly early WGC stamps.
+inline Us earlyRealLead(Us step){return std::min<Us>(12000,maxLead(step)+3500);}
 inline bool inFocusEpoch(const Frame& f,Us since){return f.source>=since && f.arrival>=since;}
 inline bool hideIdle(Us last,Us now){return last && now-last>=250000;}
 struct Source {
     Us interval,last=0,target=0,accepted=0;
     Id serial=0;
     bool interrupted=false,trusted=true,jumped=false;
-    bool adaptive;
+    bool adaptive,clockRecovery;
+    bool earlyClock=false;
+    Us clockStamp=0,clockArrival=0;
+    unsigned clockRun=0;
     enum class Take {frame,invalid,limited};
     enum class Reject {none,zero,duplicate,backward,future,old};
     Reject reason=Reject::none;
     unsigned bad=0;
-    explicit Source(unsigned cap,bool dynamic=false):interval(period(cap)),adaptive(dynamic){}
-    void gap(){interrupted=true;target=0;}
+    explicit Source(unsigned cap,bool dynamic=false,bool recoverClock=false):interval(period(cap)),adaptive(dynamic),clockRecovery(dynamic&&recoverClock){}
+    void gap(){interrupted=true;target=0;clockStamp=clockArrival=0;clockRun=0;earlyClock=false;}
     Take reject(Reject why){
         reason=why;
+        if(clockRecovery){clockStamp=clockArrival=0;clockRun=0;earlyClock=false;}
         if(why!=Reject::duplicate && why!=Reject::backward && bad<3)++bad;
         return Take::invalid;
     }
     Take accept(Us stamp,Us now){
-        reason=Reject::none;jumped=false;
+        reason=Reject::none;jumped=earlyClock=false;
         // Never let a rejected timestamp poison the watermark or cap phase.
         if(stamp<=0)return reject(Reject::zero);
         if(stamp==last)return reject(Reject::duplicate);
         if(stamp<last)return reject(Reject::backward);
-        if(stamp>now+maxLead(interval))return reject(Reject::future);
+        const Us raw=stamp-clockStamp,host=now-clockArrival;
+        const bool coherent=clockStamp&&clockArrival&&raw>=interval*2/3&&host>=interval*2/3&&
+            raw<=adaptiveMaxSpan&&host<=adaptiveMaxSpan&&
+            std::max(raw,host)-std::min(raw,host)<=maxLead(interval);
+        if(stamp>now+maxLead(interval)){
+            if(!clockRecovery||clockRun<3||!coherent||stamp>now+earlyRealLead(interval))
+                return reject(Reject::future);
+            earlyClock=true; // retain original stamp, never interpolate this pair
+        }
         if(now-stamp>=maxAge(interval))return reject(Reject::old);
+        if(clockRecovery){
+            clockRun=coherent?std::min(3u,clockRun+1):1u;
+            clockStamp=stamp;clockArrival=now;
+        }
         last=stamp;
         if(target && stamp+interval/12<target)return Take::limited;
         // Only a confirmed break in accepted timestamps or a lost lease/focus
@@ -98,7 +116,7 @@ struct Source {
         interrupted=false;
         // A bounded lead is common on WGC. Plan checks the two clocks
         // together once there is a pair. Never rewrite either timestamp.
-        trusted=bad<3;
+        trusted=bad<3&&!earlyClock;
         bad=0;accepted=stamp;
         if(!target || stamp-target>=interval/2)target=stamp;
         target+=interval;
@@ -237,6 +255,44 @@ struct SpikeRecovery {
     void consume(Us now){clear();probeAt=now;}
 };
 
+// A2.5: narrowly scoped retry for a modest isolated deadline miss.
+// A fresh run of three successful jobs is required for each attempt.
+// Do not decay the expensive estimate, extend cutoff, or shorten sustained
+// overload backoff. Real-only traffic must remain timely during recovery.
+struct MildRecovery {
+    static constexpr unsigned history=3;
+    Us samples[history]{},peak=0,at=0,last=0,probeAt=0;
+    unsigned count=0,cursor=0,goodReals=0;
+    void clear(){count=cursor=goodReals=0;peak=at=last=0;}
+    void observe(Us duration,Us budget,Us end,bool published){
+        if(!last||end<=last||end-last>150000)clear();
+        last=end;
+        if(budget>=6000&&duration+350>=budget&&duration*5<=budget*7&&count==history&&
+           (!probeAt||end-probeAt>=300000)){
+            Us recent=0;
+            for(Us value:samples)recent=std::max(recent,value);
+            if((recent+1000)*5<=budget*4){
+                peak=recent;at=end;count=cursor=goodReals=0;return;
+            }
+        }
+        if(published&&budget>=6000&&duration+350<budget){
+            peak=at=0;goodReals=0;
+            samples[cursor]=duration;cursor=(cursor+1)%history;count=std::min(history,count+1);
+        }else clear();
+    }
+    void real(bool timely){
+        if(!timely)clear();
+        else if(peak)goodReals=std::min(3u,goodReals+1);
+    }
+    bool qualifies(Us now,Us available,Us present,Us span,Us host)const{
+        return peak&&goodReals>=3&&now-at>=75000&&now-at<220000&&
+               (!probeAt||now-probeAt>=300000)&&available>=6000&&
+               (peak+1000)*5<=available*4&&present>0&&present<=std::min<Us>(2500,available/3)&&
+               std::max(span,host)<=std::min(span,host)*9/8;
+    }
+    void consume(Us now){clear();probeAt=now;}
+};
+
 struct BudgetDecision {
     Us age=-1,estimate=0,slack=0,present=0;
     const char* reason="not_evaluated";
@@ -333,16 +389,17 @@ struct Plan {
     RealPhase phase{};
     BudgetRecovery recovery{};
     BudgetDecision decision{};
-    bool stable,a2,a21,a22,a23,a24;
+    bool stable,a2,a21,a22,a23,a24,a25,clockRecovery;
     CadenceGuard cadenceGuard{};
     MixedCadence mixedCadence{};
     SpikeRecovery spikeRecovery{};
+    MildRecovery mildRecovery{};
     Us guardFloor=0,guardAdvance=0,balancedShift=0;
-    explicit Plan(unsigned cap,unsigned hz,bool x2,bool dynamic=false,bool a1=false,bool fast=false,bool guarded=false,bool balanced=false,bool stutter=false,bool deadlineGuard=false):
+    explicit Plan(unsigned cap,unsigned hz,bool x2,bool dynamic=false,bool a1=false,bool fast=false,bool guarded=false,bool balanced=false,bool stutter=false,bool deadlineGuard=false,bool recoverClock=false):
         step(period(cap)),enabled(x2&&doubleRate(cap,hz)),adaptive(dynamic),
-        refreshSpan(hz?period(hz)*2:step),minMidGap(minPresentGap(hz)),stable(a1&&enabled&&dynamic),a2((fast||guarded||balanced||stutter||deadlineGuard)&&!stable&&enabled&&dynamic),a21(guarded&&a2),a22((balanced||stutter||deadlineGuard)&&a2),a23((stutter||deadlineGuard)&&a2),a24(deadlineGuard&&a2){}
+        refreshSpan(hz?period(hz)*2:step),minMidGap(minPresentGap(hz)),stable(a1&&enabled&&dynamic),a2((fast||guarded||balanced||stutter||deadlineGuard||recoverClock)&&!stable&&enabled&&dynamic),a21(guarded&&a2),a22((balanced||stutter||deadlineGuard||recoverClock)&&a2),a23((stutter||deadlineGuard||recoverClock)&&a2),a24((deadlineGuard||recoverClock)&&a2),a25(recoverClock&&a2),clockRecovery(recoverClock&&dynamic){}
     void reset(){
-        phase={};recovery={};decision={};cadenceGuard={};mixedCadence={};spikeRecovery={};guardFloor=guardAdvance=balancedShift=0;last={};pending={};mid=creditMissing=afterMid=false;
+        phase={};recovery={};decision={};cadenceGuard={};mixedCadence={};spikeRecovery={};mildRecovery={};guardFloor=guardAdvance=balancedShift=0;last={};pending={};mid=creditMissing=afterMid=false;
         retry=cost=cool=sampleEnd=costAt=lastRealPresent=presentCost=presentAt=0;
         probeDelay=transientRetry;overBudget=recoveryProbe=false;
         healthyCost=sampleBudget=0;healthyRun=0;
@@ -362,6 +419,7 @@ struct Plan {
             if(a2)recovery.observe(duration,available,end,fresh&&sampleEnd&&end>=sampleEnd&&
                                    end-sampleEnd<transientRetry,expensive,published);
             if(a23)spikeRecovery.observe(duration,available,end,published);
+            if(a25)mildRecovery.observe(duration,available,end,published);
             sampleEnd=end;
             bool cheap=available>0 && duration+350<=budget*2/3;
             Us oldWindow=overBudget?probeDelay:adaptiveRetry;
@@ -394,7 +452,9 @@ struct Plan {
         if(++failures>=2)cool=now+std::max<Us>(100000,step*4);
     }
     Admission take(Frame f,Us now,bool workerFree){
-        if(stopped||!f.id||f.source<=0||f.source>now+maxLead(step)||
+        const bool earlyReal=clockRecovery&&f.earlyClock&&!f.trusted&&f.arrival<=now&&
+            f.source>f.arrival+maxLead(step)&&f.source<=f.arrival+earlyRealLead(step);
+        if(stopped||!f.id||f.source<=0||(!earlyReal&&f.source>now+maxLead(step))||
            now-f.source>=maxAge(step)||
            f.id<=std::max(last.id,pending.id)||f.source<=std::max(last.source,pending.source))
             return Admission::stale;
@@ -427,6 +487,7 @@ struct Plan {
         if(a2&&(replacing||!f.trusted||f.id!=last.id+1||f.source-last.source>adaptiveMaxSpan)){
             recovery={};
             if(a23)spikeRecovery.clear();
+            if(a25)mildRecovery.clear();
         }
         if(replacing && mid)dropMid(now);
         pending=f;mid=afterMid=false;
@@ -450,6 +511,7 @@ struct Plan {
             // A short ordinary A2 cooldown may follow the isolated spike;
             // retain only its candidate, but never probe during cooldown.
             if(a23&&skip!=Skip::cooldown)spikeRecovery.clear();
+            if(a25&&skip!=Skip::cooldown)mildRecovery.clear();
             return Admission::pressure;
         }
         Us delta=f.source-last.source;
@@ -467,6 +529,7 @@ struct Plan {
         if(skip!=Skip::none){
             if(a2)recovery={};
             if(a23)spikeRecovery.clear();
+            if(a25)mildRecovery.clear();
             return Admission::cadence;
         }
         // Base pacing on the source interval. Bound host lag and compressed
@@ -541,6 +604,9 @@ struct Plan {
         // Extra guard for dispatch jitter. Do not reset cost on a probe.
         const bool spikeProbe=a23&&blocked&&!early&&(overBudget||tighter)&&
             spikeRecovery.qualifies(now,available,decision.present,delta,host);
+        const bool mildProbe=a25&&blocked&&!early&&!spikeProbe&&overBudget&&
+            mildRecovery.qualifies(now,available,decision.present,delta,host);
+        if(mildProbe)estimate=mildRecovery.peak+650;
         if(early)estimate=recovery.peak+350;
         if(spikeProbe)estimate=spikeRecovery.peak+650;
         decision.estimate=estimate;
@@ -557,10 +623,11 @@ struct Plan {
             decision.reason="present_pressure";
             skip=Skip::presentPressure;return Admission::pressure;
         }
-        recoveryProbe=spikeProbe||early||(adaptive&&(overBudget||tighter)&&cost&&now-costAt>=window);
-        decision.reason=spikeProbe?"spike_probe":early?"early_probe":recoveryProbe?"retry_probe":!estimate?"cold":"fit";
+        recoveryProbe=mildProbe||spikeProbe||early||(adaptive&&(overBudget||tighter)&&cost&&now-costAt>=window);
+        decision.reason=mildProbe?"mild_probe":spikeProbe?"spike_probe":early?"early_probe":recoveryProbe?"retry_probe":!estimate?"cold":"fit";
         if(a2&&recoveryProbe)recovery={};
         if(a23&&(spikeProbe||early))spikeRecovery.consume(now);
+        if(a25&&recoveryProbe)mildRecovery.consume(now);
         realDue=targetReal;
         mid=true;
         return Admission::generate;
@@ -570,6 +637,7 @@ struct Plan {
     void deferForCredit(Us now){
         if(a2)recovery={};
         if(a23)spikeRecovery.clear();
+        if(a25)mildRecovery.clear();
         mid=false;afterMid=false;retry=backoff=0;
         if(!stable)realDue=std::max(now,pending.source);
         creditMissing=true;skip=Skip::credit;
@@ -582,7 +650,11 @@ struct Plan {
     void grant(){creditMissing=false;}
     Kind action(Us now,Id completed,Id rejected=0){
         if(stopped||!pending.id)return Kind::wait;
-        if(now>=expiry){if(a23)spikeRecovery.clear();phase.missed=true;pending={};mid=false;afterMid=false;retry=backoff=0;return Kind::expired;}
+        if(now>=expiry){
+            if(a23)spikeRecovery.clear();
+            if(a25)mildRecovery.clear();
+            phase.missed=true;pending={};mid=false;afterMid=false;retry=backoff=0;return Kind::expired;
+        }
         // Once the worker has definitively rejected the active result,
         // stop waiting for that ID. A1 keeps its original real slot.
         if(mid&&(now>=cutoff||rejected==pending.id))dropMid(now);
@@ -607,6 +679,7 @@ struct Plan {
     void result(Kind k,Draw r,Us now){
         if(a2&&r!=Draw::ok)recovery={};
         if(a23&&r!=Draw::ok)spikeRecovery.clear();
+        if(a25&&r!=Draw::ok)mildRecovery.clear();
         if(r==Draw::credit){creditMissing=true;return;}
         if(r==Draw::drawing){
             backoff=std::clamp(backoff*2,1u,8u);
@@ -630,6 +703,7 @@ struct Plan {
                 else if(recovery.peak)recovery.goodReals=std::min(2u,recovery.goodReals+1);
             }
             if(a23)spikeRecovery.real(!phase.missed);
+            if(a25)mildRecovery.real(!phase.missed);
             last=pending; lastRealPresent=now;pending={};afterMid=false;
         }
     }

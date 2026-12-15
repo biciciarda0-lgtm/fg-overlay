@@ -425,3 +425,15 @@ history. When mixed cadence is not confirmed, two low observations plus
 four near-low observations and a current long interval qualify the existing
 real deadline guard. Any discontinuity resets this evidence. The guard never
 extends a deadline, forces a midpoint or bypasses worker or credit checks.
+
+## Alpha 2.5 (experimental): clock and moderate-overrun recovery
+
+The optional clock path allows a bounded slightly early stamp only after
+three coherent samples. The original stamp is retained and the frame is
+marked untrusted/real-only. The presenter still waits for source time;
+no clock rewrite, focus relaxation, stale lease reuse or interpolation
+across an untrusted pair. Invalid timestamps and focus gaps reset history.
+A distinct modest-overrun retry candidate uses three fresh fitted worker
+samples, three timely real outputs and a low recent Present cost. Existing
+cutoff, lease, publication, credit and backoff checks remain. No new network
+or file access is introduced.

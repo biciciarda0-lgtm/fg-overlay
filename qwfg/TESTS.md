@@ -1,4 +1,43 @@
-# QWFG 1.1.0 Alpha 2.4 · validation
+# QWFG 1.1.0 Alpha 2.5 · validation
+
+## Alpha 2.5 bounded clock and worker recovery
+
+Two A2.4 hardware sessions had distinct issues: the 30 FPS test reported
+94 future stamps (maximum observed lead 9.190 ms, ordinary 72-cap lead
+limit about 6.944 ms), and the uncapped test logged 552 overrun-backoff
+skips. Focus-discard intervals are not representative of gameplay.
+Optional A2.5 mode requires three coherent samples before admitting a
+slightly early stamp, at most min(12 ms, normal lead + 3.5 ms). Original
+stamp stays intact, real-only until the clock pair is trusted again.
+Zero, backward, duplicate, old, cold, discontinuous and excessive future
+stamps remain rejected. Reset history on focus/capture gap; no interpolation
+on marked early frames, no real before source time.
+
+In a deterministic 120-frame 30 FPS test with periodic 8.5 ms lead,
+accepted 84 → 120, including 36 added real-only frames. This is a synthetic
+test, not reconstruction of the 94 rejected hardware stamps.
+
+A modest overrun (at most 140% of budget) after three fitted jobs can
+qualify one extra probe after at least 75 ms and three timely reals, with
+fresh Present cost and comparable source/host spans. At most one per
+300 ms; require fresh fitted samples to rearm. Ordinary overload
+estimates and cooldowns remain unchanged. The 600-input synthetic moderate
+overrun case kept 600 real, FG 144 → 152, budget skips 420 → 412, late 35
+in both. Sustained overload kept 600 real, 9 FG, 505 budget skips and 15
+late in both. Tests also cover cold, excessive lead, reset, real timestamp,
+present pressure and no repeated fast probes after a failed probe.
+
+Corrected local replay of the two A2.4 logs: request_us is already elapsed
+worker service (worker_end_us is absolute). Use request_us when present,
+window median for unobserved work, modeled 0.5 ms draw and independently
+reset five-second windows. No rejected input records can be reconstructed.
+The 30 FPS replay has 2292 accepted inputs (2062 observed costs): both modes
+2175 real, 2070 FG, 10 budget skips, two late. The uncapped replay has
+2375 inputs (1671 observed costs); A2.4 → A2.5: 2355 → 2355 real, 1650 →
+1756 FG, 557 → 466 budget skips, 63 late unchanged. These are modeled
+submissions, not game FPS or physical presentation. Actual costs for
+previously skipped jobs, GPU contention, focus events and scanout are
+not reproduced. No private trace is shipped. Test both modes on hardware.
 
 ## Alpha 2.4 deadline protection (experimental)
 
@@ -22,13 +61,14 @@ partly because 72 FPS source intervals need about 6.94 ms X2 gaps; increased
 submission count alone is not proof of better pacing. In the irregular 48
 case gap p95 is 31.048 → 28.284 ms, short gaps 35 → 45.
 
-Local replay using 29 independent five-second windows and 4972 normalized
-input records from A2.3 hardware logs, with modeled fixed 0.5 ms draw and
-observed worker elapsed cost when present (window median otherwise):
-4768 → 4797 real, 4515 → 4544 FG, 204 → 175 replacements. Short gaps
-237 → 241. These are simulated counts, not measured hardware gains.
-No private raw logs are committed. Real GPU contention and scanout are
-not reconstructed. The new selector is optional; retest on hardware.
+Correction (A2.5): the original A2.4 replay incorrectly interpreted the
+request_us duration field as an absolute timestamp, effectively modeling
+missing costs as 1.8 ms. Re-running the same 29 windows with actual
+request_us durations when available (4248 observed, per-window median
+otherwise) gives 4789 → 4818 real, 4260 → 4284 FG, 183 → 154 replacements,
+226 → 231 budget skips, and 44 late unchanged. Short gaps 325 → 327.
+These are modeled counts only; actual GPU contention and scanout are not
+reconstructed. No private raw log is committed. Hardware test is required.
 
 ## Alpha 2.3 bounded worker recovery
 
