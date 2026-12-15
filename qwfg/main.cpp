@@ -43,6 +43,7 @@
 #include <utility>
 
 #include "pacing.h"
+#include "diagnostics.h"
 namespace {
 using namespace std::string_view_literals;
 using Clock = std::chrono::steady_clock;
@@ -301,7 +302,7 @@ struct Bench {
         require(api.vkEnumerateInstanceVersion && api.vkEnumerateInstanceVersion(&version)==VK_SUCCESS &&
                 version>=VK_API_VERSION_1_3,"Vulkan 1.3 loader required");
         VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
-        app.pApplicationName="QWFG"; app.applicationVersion=VK_MAKE_API_VERSION(0,1,0,4); app.apiVersion=VK_API_VERSION_1_3;
+        app.pApplicationName="QWFG"; app.applicationVersion=VK_MAKE_API_VERSION(0,1,0,5); app.apiVersion=VK_API_VERSION_1_3;
         VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
         ci.pApplicationInfo=&app;
         check(api.vkCreateInstance(&ci,nullptr,&instance),"CreateInstance");
@@ -494,6 +495,7 @@ struct Bench {
         check(api.vkBeginCommandBuffer(cmd,&bi),"BeginCommandBuffer");
     }
     bool uncertain=false;
+    double queueMs=0,fenceMs=0;
     double submit(const void* next=nullptr, uint64_t timeout=90'000'000'000ull) {
         check(api.vkEndCommandBuffer(cmd),"EndCommandBuffer");
         check(api.vkResetFences(device,1,&fence),"ResetFences");
@@ -501,6 +503,7 @@ struct Bench {
         si.pNext=next; si.commandBufferCount=1; si.pCommandBuffers=&cmd;
         auto start=Clock::now();
         check(api.vkQueueSubmit(queue,1,&si,fence),"QueueSubmit");
+        auto queued=Clock::now();
         auto rc=api.vkWaitForFences(device,1,&fence,VK_TRUE,timeout);
         if (rc!=VK_SUCCESS) {
             if(next){
@@ -514,7 +517,10 @@ struct Bench {
             report("ERROR fence wait VkResult=",int(rc)," (bounded timeout). Aborting");
             std::_Exit(3);
         }
-        return std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+        auto end=Clock::now();
+        queueMs=std::chrono::duration<double,std::milli>(queued-start).count();
+        fenceMs=std::chrono::duration<double,std::milli>(end-queued).count();
+        return queueMs+fenceMs;
     }
     void transition(zerofg::Image& d,VkImageLayout target) {
         VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -738,7 +744,7 @@ void openLog(const char* name){
 int command(int argc,char** argv){
     try {
         if(argc==2 && argv[1]=="--help"sv){
-            report("QWFG 1.0.3.4 | --list-adapters | --self-test | --warp-test | --benchmark [--adapter N] [--720p | --1080p] [--smoke] [--software] [--reduced]");
+            report("QWFG 1.0.3.5 | --list-adapters | --self-test | --warp-test | --benchmark [--adapter N] [--720p | --1080p] [--smoke] [--software] [--reduced]");
             return 0;
         }
         if(argc==2 && argv[1]=="--self-test"sv){selfTest();return 0;}
@@ -751,7 +757,7 @@ int command(int argc,char** argv){
         Options o=bench?parse(argc-1,argv+1):parse(argc,argv);
         require(!bench||!o.list,"Unexpected list flag");
         openLog("qwfg-benchmark.log");
-        report("QWFG 1.0.3.4 offline | ReallyZero 1.3.0 + cleanup barrier | unix_s=",
+        report("QWFG 1.0.3.5 offline | ReallyZero 1.3.0 + cleanup barrier | unix_s=",
                std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()));
         Bench test;
         test.open();

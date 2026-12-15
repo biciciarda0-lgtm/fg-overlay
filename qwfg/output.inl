@@ -56,7 +56,9 @@ LRESULT CALLBACK overlayProc(HWND h,UINT msg,WPARAM w,LPARAM l){
     if(msg==WM_CLOSE){PostQuitMessage(0);return 0;}
     return DefWindowProcW(h,msg,w,l);
 }
+#include "trace.inl"
 struct Output {
+    std::unique_ptr<Trace> trace;
     Session& s;
     Graphics& g;
     HWND window{};
@@ -81,6 +83,7 @@ struct Output {
     }
     void hide(){
         if(visible)ShowWindow(window,SW_HIDE);
+        if(trace)trace->history.reset();
         visible=false;prepared=0; // credit is chain-owned across cancellation
     }
     void place(){
@@ -105,6 +108,7 @@ struct Output {
         rect=r;
     }
     void open(HMONITOR mon){
+        if(s.cfg.trace)trace=std::make_unique<Trace>();
         monitor=mon;
         mt=g.ctx.as<ID3D11Multithread>();
         WNDCLASSW wc{};wc.lpfnWndProc=overlayProc;wc.hInstance=GetModuleHandleW(nullptr);
@@ -161,6 +165,7 @@ struct Output {
                 ContextGuard guard(mt.get(),copyTiming);
                 if(copyBudget(guard.entered,deadline)&&s.running()){
                     g.ctx->CopyResource(back.get(),src);
+                    if(trace)trace->marker.put(g,back.get(),token);
                     copied=true;
                 }
             }
@@ -175,10 +180,11 @@ struct Output {
             });
         }
         if(!fresh())return Draw::late;
-        auto t=nowUs();
+        auto t=ticksNow();
         HRESULT rc=chain->Present(1,DXGI_PRESENT_DO_NOT_WAIT);
-        auto end=nowUs();
-        s.count([&](Metrics& m){m.present.add((end-t)/1e3);});
+        auto end=ticksNow();
+        if(trace)trace->record(chain.get(),token,t,end,rc);
+        s.count([&](Metrics& m){m.present.add(qpcUs(end-t,qpcFrequency())/1e3);});
         if(rc==DXGI_ERROR_WAS_STILL_DRAWING){
             s.count([](Metrics& m){++m.drawing;});return Draw::drawing;
         }
@@ -229,10 +235,11 @@ struct Hud {
             std::wostringstream o;o<<std::fixed<<std::setprecision(1)<<v;return o.str();
         };
         std::wostringstream value;
-        value<<L"QWFG  |  Output "<<fmt(sample.real+sample.mid)<<L" presents/s\n"
-             <<L"Real "<<fmt(sample.real)<<L"  +  FG "<<fmt(sample.mid)<<L"\n"
-             <<L"Capture "<<fmt(sample.accepted)<<L"  |  GPU "<<fmt(sample.gpu)<<L" ms";
-        if(requested==2)value<<L"\nSubmitted "<<fmt(sample.submitted)<<L" ms   Copy "<<fmt(sample.copy)
+        value<<L"QWFG  |  Submitted/s  "<<fmt(sample.real+sample.mid)<<L"\n"
+             <<L"Capture submits/s "<<fmt(sample.real)<<L"  +  FG/s "<<fmt(sample.mid)<<L"\n"
+             <<L"WGC/s "<<fmt(sample.capture)<<L"  |  Accepted/s "<<fmt(sample.accepted)<<L"\n"
+             <<L"Game FPS N/A  |  Scanout N/A  |  GPU "<<fmt(sample.gpu)<<L" ms";
+        if(requested==2)value<<L"\nWorker "<<fmt(sample.submitted)<<L" ms   Copy "<<fmt(sample.copy)
             <<L" ms\nPresent "<<fmt(sample.present)<<L" ms   Credit "<<fmt(sample.credit)
             <<L" ms\nPresent gap "<<fmt(sample.gap)<<L" ms\nJobs "<<sample.jobs<<L"  Late "<<sample.late
             <<L"  Replace "<<sample.replace<<L"\nEarly reject "<<sample.earlyReject<<L"  Abort "<<sample.preSubmitAbort<<L"\nBudget skips "<<sample.budget<<L"  No credit "<<sample.noCredit
@@ -240,7 +247,7 @@ struct Hud {
         RECT r{};
         if(FAILED(DwmGetWindowAttribute(s.cfg.target.hwnd,DWMWA_EXTENDED_FRAME_BOUNDS,&r,sizeof(r)))&&
            !GetWindowRect(s.cfg.target.hwnd,&r))return;
-        int width=std::min<int>(340,r.right-r.left),height=requested==2?200:65;
+        int width=std::min<int>(340,r.right-r.left),height=requested==2?220:89;
         if(width<=0)return;
         int y=r.top+12;
         if(s.cfg.mode==Mode::preview)y=out.rect.bottom+8;
@@ -429,10 +436,12 @@ void runSession(Session& s){
     bool automatic=s.cfg.cap==0;
     if(automatic)s.cfg.cap=autoCap(hz?hz:120);
     s.count([&](Metrics& m){m.hz=hz;m.frameBytes=uint64_t(g.w)*g.h*4;});
-    report("QWFG 1.0.3.4 start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
+    report("QWFG 1.0.3.5 start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
         " adapter=",winrt::to_string(s.cfg.adapter)," dimensions=",g.w,"x",g.h,
         " frame_payload_bytes=",uint64_t(g.w)*g.h*4," cap=",s.cfg.cap," automatic=",automatic," hz=",hz," mode=",s.cfg.mode==Mode::x2?"X2":s.cfg.mode==Mode::preview?"preview":
         s.cfg.mode==Mode::real?"real_only":"capture_only"," qpc_hz=",qpcFrequency()," wgc_tick_ns=100");
+    logRefresh(mon);
+    report("trace_requested=",s.cfg.trace," game_fps=unknown scanout=unknown");
     Worker worker(s,g);
     if((s.cfg.mode==Mode::x2||s.cfg.mode==Mode::preview)&&doubleRate(s.cfg.cap,hz)){
         worker.gpu=std::make_unique<Interop>();
@@ -449,6 +458,7 @@ void runSession(Session& s){
         if(producer.joinable())producer.join();
         if(compute.joinable())compute.join();
         summary(s,start,"session");
+        if(display.trace)display.trace->save();
     };
     try{
         if(worker.gpu)compute=std::thread([&]{s.protect([&]{worker.loop();});});
@@ -506,6 +516,32 @@ void warpTest(unsigned width,unsigned height){
         pattern.data()+y*g.w,4*g.w);
     g.ctx->Unmap(staging.get(),0);
     require(same,"Capture copy mismatch");
+    Trace trace;
+    auto marked=g.texture();
+    for(Id token:{Id(31),Id(32)}){
+        g.ctx->CopyResource(marked.get(),held[0]->tex.get());
+        trace.marker.put(g,marked.get(),token);
+        g.ctx->CopyResource(staging.get(),marked.get());
+        hr(g.ctx->Map(staging.get(),0,D3D11_MAP_READ,0,&view),"WARP marker map");
+        for(unsigned y=0;y<g.h;++y){
+            auto row=reinterpret_cast<const uint32_t*>(static_cast<char*>(view.pData)+view.RowPitch*y);
+            for(unsigned x=0;x<g.w;++x){
+                unsigned u=x-(g.w-markWidth)/2,v=y-(g.h-markHeight-8);
+                auto expected=u<markWidth&&v<markHeight?markerPixel(token,u,v):pattern[y*g.w+x];
+                same&=row[x]==expected;
+            }
+        }
+        g.ctx->Unmap(staging.get(),0);
+        require(same,"WARP trace marker extent or contents");
+    }
+    trace.record(nullptr,31,100,101,DXGI_ERROR_WAS_STILL_DRAWING);
+    trace.rows.push_back({102,104,31,S_OK,S_OK,S_OK,7,true});
+    trace.rows.back().stats.PresentCount=7;trace.rows.back().match=31;
+    std::ostringstream csv;trace.csv(csv);
+    auto data=csv.str();
+    require(data.find(",16,FG,31,")!=std::string::npos&&data.find(",0,,,,,,,\n")!=std::string::npos&&
+            data.find(",1,0,7,0,7,0,0,31")!=std::string::npos,"Trace attempt or ID fields");
+    report("WARP trace capture/FG marker and CSV passed");
     held[0].reset();
     require(bool(pool.publish(src.get(),{},cost,INT64_MAX)),"Completed slot was not recycled");
     // Two independent WARP devices exercise the actual NT-handle and

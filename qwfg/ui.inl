@@ -6,7 +6,7 @@ constexpr COLORREF ink=RGB(233,244,247),muted=RGB(160,184,196),mint=RGB(99,232,1
 constexpr COLORREF amber=RGB(255,183,114),blue=RGB(126,192,255);
 }
 struct App {
-    HWND window{},targets{},devices{},modes{},rates{},toggle{},reload{};
+    HWND window{},targets{},devices{},modes{},rates{},options{},toggle{},reload{};
     int dpi=96;
     HFONT normal{},bold{},large{},numbers{};
     HBRUSH brush=CreateSolidBrush(skin::panel);
@@ -90,6 +90,10 @@ struct App {
         devices=control(3,32,207,636,40);
         modes=control(4,32,288,396,40);
         rates=control(5,442,288,226,40);
+        options=control(7,32,337,396,39);
+        for(auto name:{L"System WGC",L"Paced WGC   /   experimental",
+                       L"System WGC + trace and marker",L"Paced WGC + trace and marker"})add(options,name);
+        SendMessageW(options,CB_SETCURSEL,0,0);
         toggle=control(6,32,601,636,51,true);
         for(auto name:{L"X2   /   Game overlay   /   Native",L"X2   /   Corner preview   /   Native",
                        L"Real only   /   Game overlay",L"Capture only   /   No output",
@@ -101,7 +105,7 @@ struct App {
         require(SetTimer(window,1,350,nullptr)!=0,"UI timer");
     }
     void controls(bool enable){
-        for(auto w:{targets,devices,modes,rates,reload})EnableWindow(w,enable);
+        for(auto w:{targets,devices,modes,rates,options,reload})EnableWindow(w,enable);
         SetWindowTextW(toggle,enable?L"Start capture":L"Stop capture   ·   Ctrl + Shift + F11");
         EnableWindow(toggle,!disabled);
         InvalidateRect(window,nullptr,FALSE);
@@ -117,9 +121,11 @@ struct App {
         int src=selected(targets)-1,dev=selected(devices),mode=selected(modes),rate=selected(rates);
         require(src>=0&&size_t(src)<choices.size()&&exists(choices[src]),"Select a visible game window. Refresh if it changed.");
         require(dev>=0&&size_t(dev)<adapters.size()&&mode>=0&&mode<6&&rate>=0&&rate<4,"Select an adapter, mode and cap");
+        int option=selected(options);
+        require(option>=0&&option<4,"Choose a WGC mode");
         static constexpr unsigned caps[]={0,30,60,72};
         auto selectedDevice=adapters[dev];
-        auto run=std::make_shared<Session>(Config{choices[src],outputMode(mode),caps[rate],selectedDevice.luid,selectedDevice.name,mode>=4});
+        auto run=std::make_shared<Session>(Config{choices[src],outputMode(mode),caps[rate],selectedDevice.luid,selectedDevice.name,mode>=4,bool(option&1),option>=2});
         require(RegisterHotKey(window,11,MOD_CONTROL|MOD_SHIFT|MOD_NOREPEAT,VK_F11)!=0,
                 "Ctrl + Shift + F11 is already in use. Capture did not start.");
         hudKey=RegisterHotKey(window,10,MOD_CONTROL|MOD_SHIFT|MOD_NOREPEAT,VK_F10)!=0;
@@ -184,22 +190,22 @@ struct App {
         fill(dc,r,bg);
         for(int i=0;i<3;i++)fill(dc,box(32+i*10,29+i*4,6,30-i*4),i==1?blue:mint);
         text(dc,box(75,16,160,54),L"QWFG",large,ink);
-        text(dc,box(234,25,220,36),L"1.0.3.4   /   VALIDATION",bold,muted);
+        text(dc,box(234,25,220,36),L"1.0.3.5   /   VALIDATION",bold,muted);
         text(dc,box(449,25,219,36),session?L"●   SESSION ON":L"○   IDLE",bold,session?mint:muted,DT_RIGHT);
         fill(dc,box(32,80,636,1),edge);
         text(dc,box(32,97,636,23),L"Source window",bold,muted);
         text(dc,box(32,178,636,23),L"Graphics adapter   /   same-device capture and compute",bold,muted);
         text(dc,box(32,258,388,23),L"Output mode",bold,muted);
         text(dc,box(442,258,226,23),L"Source maximum   /   FPS",bold,muted);
-        text(dc,box(32,341,636,28),L"SDR   ·   Half FG softens generated frames   ·   Interpolation adds delay",normal,muted);
+        text(dc,box(442,341,226,28),L"SDR  ·  FG adds delay",normal,muted);
         fill(dc,box(32,385,636,142),panel);
         auto cell=[&](int col,int y,const wchar_t* name,std::wstring value,COLORREF c){
             text(dc,box(51+col*208,y,192,22),name,normal,muted);
             text(dc,box(51+col*208,y+20,192,35),value,numbers,c);
         };
-        cell(0,395,L"Captured",std::to_wstring(last.captured),ink);
-        cell(1,395,L"Real presents",std::to_wstring(last.real),blue);
-        cell(2,395,L"Generated presents",std::to_wstring(last.mid),mint);
+        cell(0,395,L"WGC received",std::to_wstring(last.captured),ink);
+        cell(1,395,L"Capture submits",std::to_wstring(last.real),blue);
+        cell(2,395,L"FG submits",std::to_wstring(last.mid),mint);
         auto ms=[](Average metric){
             if(!metric.n)return std::wstring(L"—");
             std::wostringstream line;line<<std::fixed<<std::setprecision(2)<<metric.mean()<<L" ms";return line.str();
@@ -270,12 +276,13 @@ int gui(bool test=false){
         RECT r=app.box(0,0,700,708);
         DWORD style=WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX;
         AdjustWindowRectExForDpi(&r,style,FALSE,0,app.dpi);
-        auto h=CreateWindowExW(0,wc.lpszClassName,L"QWFG 1.0.3.4   /   External frame generation",
+        auto h=CreateWindowExW(0,wc.lpszClassName,L"QWFG 1.0.3.5   /   External frame generation",
             style,CW_USEDEFAULT,CW_USEDEFAULT,r.right-r.left,r.bottom-r.top,nullptr,nullptr,wc.hInstance,&app);
         require(h!=nullptr,"Cannot open control panel");
         app.init();
         if(test){
             bool defaults=App::selected(app.targets)==0&&App::selected(app.modes)==0&&
+                App::selected(app.options)==0&&SendMessageW(app.options,CB_GETCOUNT,0,0)==4&&
                 App::selected(app.rates)==0&&SendMessageW(app.modes,CB_GETCOUNT,0,0)==6&&!app.session&&
                 App::outputMode(0)==Mode::x2&&App::outputMode(4)==Mode::x2&&
                 App::outputMode(1)==Mode::preview&&App::outputMode(5)==Mode::preview;

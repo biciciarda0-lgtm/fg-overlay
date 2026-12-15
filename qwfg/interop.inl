@@ -107,7 +107,7 @@ Us consumeOutput(ID3D11DeviceContext* ctx,ID3D11Texture2D* dst,ID3D11Texture2D* 
     hr(mutex->ReleaseSync(0),"Output key release");
     return cost;
 }
-struct Job {Real a,b;Us deadline;};
+struct Job {Real a,b;Us deadline;Us enqueued=0;};
 struct Interop {
     Bench vk;
     SharedImage input[2]{{vk},{vk}};
@@ -158,14 +158,16 @@ struct Interop {
         bool reuseCanceled=cached&&cache.fromCanceled;
         // Copy only B on a consecutive pair. Key 0 returned by Vulkan
         // already permits the next acquire of cached A without D3D access.
+        Us lockStart=nowUs();
         if(!cached)a.lock(0);
         try{b.lock(0);}catch(...){if(!cached)a.unlock(0);throw;}
+        Us lockCost=nowUs()-lockStart;
         // The keyed waits can consume the remaining budget. Never submit
         // a pixel copy or flush if the ticket is already obsolete.
         auto abandonUntouched=[&]{
             if(!cached)a.unlock(0);
             b.unlock(0);
-            s.count([&](Metrics& m){m.inputAvoided+=cached?1:2;++m.inputAbortBeforeCopy;});
+            s.count([&](Metrics& m){m.keyIn.add(lockCost/1e3);m.inputAvoided+=cached?1:2;++m.inputAbortBeforeCopy;});
         };
         if(!fresh(500)){abandonUntouched();return false;}
         CopyTiming copyTiming;
@@ -189,6 +191,7 @@ struct Interop {
         g.ctx->Flush(); // publish shared writes together before cross-API release
         auto flushed=nowUs();
         s.count([&](Metrics& m){
+            m.keyIn.add(lockCost/1e3);
             m.flush.add((flushed-before)/1000.);
             m.inputContext.add(copyTiming.enter/1000.);
             m.inputCopies+=cached?1:2;
@@ -217,12 +220,18 @@ struct Interop {
         submitted=true;
         auto duration=vk.execute(a.desc,b.desc,output.desc,true,&k,release,this);
         cache.publishB(job.b->frame.id,false);
+        Us keyStart=nowUs();
         output.lock(1);
+        Us acquired=nowUs();
         // Only expose a normal D3D texture. The presenter never waits on
         // an external mutex and never holds one while calling DXGI.
         bool timely=fresh(0);
         Us outputUs=consumeOutput(g.ctx.get(),timely?result.get():nullptr,output.tex.get(),output.mutex.get());
+        Us released=nowUs();
         s.count([&](Metrics& m){
+            m.keyOut.add((acquired-keyStart)/1e3);
+            m.resultHost.add((released-acquired)/1e3);
+            m.queue.add(vk.queueMs);m.fence.add(vk.fenceMs);
             ++m.completed;m.cached+=cached;
             if(outputUs>=0)m.outputFlush.add(outputUs/1000.);
             m.submit.add(duration.host_ms);
@@ -274,7 +283,7 @@ struct Worker {
     void start(Job j){
         std::lock_guard guard(lock);
         require(!busy,"GPU admission invariant");
-        busy=true;pub.arm(j.b->frame.id);job=std::move(j);request.set();
+        busy=true;pub.arm(j.b->frame.id);j.enqueued=nowUs();job=std::move(j);request.set();
     }
     void loop(){
         HANDLE events[]={s.stop.h.get(),request.h.get()};
@@ -295,6 +304,7 @@ struct Worker {
                 if(submitted)cost=took;
             }
             s.count([&](Metrics& m){
+                m.dispatch.add((t-j.enqueued)/1e3);
                 m.worker.add(took/1000.);
                 if(submitted){++m.submittedCost;m.workerSubmitted.add(took/1000.);}
                 else ++m.workerPreSubmitAbort;

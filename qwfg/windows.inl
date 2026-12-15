@@ -15,9 +15,12 @@ Us qpcFrequency(){
     static const auto freq=[](){LARGE_INTEGER f;QueryPerformanceFrequency(&f);return f.QuadPart;}();
     return freq;
 }
-Us nowUs(){
+Us ticksNow(){
     LARGE_INTEGER t; QueryPerformanceCounter(&t);
-    return qpcUs(t.QuadPart,qpcFrequency());
+    return t.QuadPart;
+}
+Us nowUs(){
+    return qpcUs(ticksNow(),qpcFrequency());
 }
 struct Event {
     winrt::handle h;
@@ -43,7 +46,7 @@ struct Config {
     unsigned cap;
     LUID luid;
     std::wstring adapter;
-    bool reduced=false;
+    bool reduced=false,paced=false,trace=false;
 };
 struct Average {
     uint64_t n=0;
@@ -69,6 +72,9 @@ std::ostream& operator<<(std::ostream& o,const Range& r){
     return o<<r.n<<"/"<<r.lo<<"/"<<r.sum/r.n<<"/"<<r.hi;
 }
 struct Metrics {
+    Cadence stamps,arrivals;
+    uint64_t notices=0,wakes=0,empty=0,multiple=0;
+    Average handoff,dispatch,keyIn,keyOut,queue,fence,resultHost;
     uint64_t drained=0,evaluated=0,unfocused=0,focusReset=0,idleHide=0,preFocus=0;
     uint64_t duplicate=0,backward=0,zero=0,future=0,old=0,lead=0,untrusted=0,jumps=0;
     uint64_t expiredCopy=0,lostFocus=0,seeds=0,expiredReal=0;
@@ -137,6 +143,8 @@ void summary(Session& s,Us start,const char* label){
         " downscales=",m.downscales," upscales=",m.upscales,
         " hz=",m.hz," WGC=",m.captured," accepted=",m.accepted," limited=",m.limited,
         " invalid_stamp=",m.invalid," pool_busy=",m.busy," mailbox_replaced=",m.replaced,
+        " notices=",m.notices," wakes=",m.wakes," empty_wakes=",m.empty," multi_batches=",m.multiple,
+        " raw_bins=",m.stamps," arrival_bins=",m.arrivals,
         " drained_extra=",m.drained," evaluated=",m.evaluated," focus_discard=",m.unfocused,
         " zero=",m.zero," duplicate=",m.duplicate," backward=",m.backward," future=",m.future," old=",m.old,
         " lead_over_1ms=",m.lead," clock_real_only=",m.untrusted," source_gap=",m.jumps,
@@ -166,6 +174,8 @@ void summary(Session& s,Us start,const char* label){
         " short_present_gap_to_mid=",m.shortToMid," short_present_gap_to_real=",m.shortToReal,
         " [n/min/mean/max_ms] raw_age=",m.rawAge," raw_delta=",m.rawDelta," arrival_delta=",m.arrivalDelta,
         " [n/mean/peak_ms] drain=",m.drain," surface=",m.surface," context_enter=",m.waitContext,
+        " capture_to_publish=",m.handoff," worker_dispatch=",m.dispatch," input_key=",m.keyIn,
+        " queue_submit=",m.queue," fence_wait=",m.fence," output_key=",m.keyOut," result_host=",m.resultHost,
         " pool_query=",m.queryCall," copy_end=",m.copyCall," frame_close=",m.close," WGC_age=",m.age," capture_copy_host=",m.copy," shared_flush=",m.flush,
         " downscale_gpu=",m.down," engine_gpu=",m.engine," upscale_gpu=",m.up,
         " output_flush=",m.outputFlush," capture_flush=",m.captureFlush," worker=",m.worker," worker_submitted=",m.workerSubmitted," interpolate_gpu=",m.flow," submit_fence_host=",m.submit,
@@ -176,6 +186,9 @@ void summary(Session& s,Us start,const char* label){
 // Interval deltas, not session averages. The HUD and interval log share the
 // same definitions. These are capture/present rates, never game-engine FPS.
 struct Sample {
+    Cadence stamps,arrivals;
+    uint64_t notices,wakes,empty,multiple,extra,evaluated,unfocused;
+    double handoff,dispatch,keyIn,keyOut,queue,fence,resultHost,close,flush,creditMid,context;
     WorkSize work{};
     bool reduced=false;
     double down=-1,engine=-1,up=-1;
@@ -193,7 +206,16 @@ struct Sample {
         seconds=std::max<Us>(1,duration)/1e6;
         capture=(a.captured-b.captured)/seconds;accepted=(a.accepted-b.accepted)/seconds;
         real=(a.real-b.real)/seconds;mid=(a.mid-b.mid)/seconds;
-        coverage=real>0?100*mid/real:0;
+        coverage=real>0?100*mid/real:-1;
+        stamps=difference(a.stamps,b.stamps);arrivals=difference(a.arrivals,b.arrivals);
+        notices=a.notices-b.notices;wakes=a.wakes-b.wakes;empty=a.empty-b.empty;
+        multiple=a.multiple-b.multiple;extra=a.drained-b.drained;
+        evaluated=a.evaluated-b.evaluated;unfocused=a.unfocused-b.unfocused;
+        handoff=mean(a.handoff,b.handoff);dispatch=mean(a.dispatch,b.dispatch);
+        keyIn=mean(a.keyIn,b.keyIn);keyOut=mean(a.keyOut,b.keyOut);
+        queue=mean(a.queue,b.queue);fence=mean(a.fence,b.fence);resultHost=mean(a.resultHost,b.resultHost);
+        close=mean(a.close,b.close);flush=mean(a.flush,b.flush);creditMid=mean(a.creditMid,b.creditMid);
+        context=mean(a.waitContext,b.waitContext);
         work=a.work;reduced=a.reduced;
         down=mean(a.down,b.down);engine=mean(a.engine,b.engine);up=mean(a.up,b.up);
         gpu=mean(a.flow,b.flow);worker=mean(a.worker,b.worker);submitted=mean(a.workerSubmitted,b.workerSubmitted);copy=mean(a.copy,b.copy);
@@ -215,11 +237,18 @@ struct Sample {
 };
 void intervalLog(const Sample& v,unsigned hud){
     report(std::fixed,std::setprecision(2),"interval seconds=",v.seconds,
+        " notices=",v.notices," wakes=",v.wakes," empty_wakes=",v.empty," multi_batches=",v.multiple,
+        " drained_extra=",v.extra," evaluated=",v.evaluated," focus_discard=",v.unfocused,
+        " raw_bins=",v.stamps," arrival_bins=",v.arrivals,
         " capture_fps=",v.capture," accepted_fps=",v.accepted," real_present_fps=",v.real,
         " generated_present_fps=",v.mid," total_present_fps=",v.real+v.mid," generated_per_real_pct=",v.coverage,
         " fg_path=",v.work.w?(v.reduced?"half":"native"):"off"," work=",v.work.w,"x",v.work.h,
         " down_ms=",v.down," engine_ms=",v.engine," up_ms=",v.up,
         " gpu_ms=",v.gpu," worker_ms=",v.worker," worker_submitted_ms=",v.submitted," capture_copy_ms=",v.copy," present_ms=",v.present,
+        " capture_to_publish_ms=",v.handoff," frame_close_ms=",v.close," capture_context_ms=",v.context,
+        " worker_dispatch_ms=",v.dispatch," input_key_ms=",v.keyIn," shared_flush_ms=",v.flush,
+        " queue_submit_ms=",v.queue," fence_wait_ms=",v.fence," output_key_ms=",v.keyOut,
+        " result_host_ms=",v.resultHost," mid_credit_ms=",v.creditMid,
         " real_credit_ms=",v.credit," present_gap_ms=",v.gap," jobs=",v.jobs," late=",v.late,
         " replaced_real=",v.replace," budget_skip=",v.budget," no_credit=",v.noCredit,
         " early_mid_reject=",v.earlyReject," pre_submit_abort=",v.preSubmitAbort," worker_no_result=",v.noResult,
@@ -348,6 +377,39 @@ struct CaptureSession {
         try{if(pool)pool.Close();}catch(...){}
     }
 };
+// Build with SDK 26100. Query the optional WinRT interface at runtime.
+struct IntervalProbe {
+    capture::IGraphicsCaptureSession5 api{nullptr};
+    std::string before="NA",after="NA",status="unsupported";
+    Us target=0;
+    HRESULT error=S_OK;
+    void configure(const capture::GraphicsCaptureSession& session,const Config& cfg){
+        target=requestedTicks(cfg.cap);
+        api=session.try_as<capture::IGraphicsCaptureSession5>();
+        if(!api)return;
+        try{
+            status="read_failed";
+            auto value=api.MinUpdateInterval().count();
+            before=std::to_string(value);
+            if(changeInterval(cfg.paced,value,target)){
+                status="set_failed";
+                api.MinUpdateInterval(winrt::Windows::Foundation::TimeSpan{target});
+                status="requested";
+            }else status=!cfg.paced?"system":value<0?"invalid":"already_short_enough";
+        }catch(const winrt::hresult_error& e){error=e.code();}
+    }
+    void readback(bool paced){
+        HRESULT read=S_OK;
+        if(api){
+            try{after=std::to_string(api.MinUpdateInterval().count());}
+            catch(const winrt::hresult_error& e){read=e.code();}
+        }
+        report("wgc_interval supported=",bool(api)," opt_in=",paced," status=",status,
+            " target_100ns=",target," before_100ns=",before," after_start_100ns=",after,
+            " config_hr=",int32_t(error)," readback_hr=",api?std::to_string(int32_t(read)):"NA");
+    }
+};
+struct Notices : Event {std::atomic<uint64_t> count{0};};
 void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
     CapturePool owned(g);
     auto dx=g.dev.as<IDXGIDevice>();
@@ -357,13 +419,17 @@ void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
     CaptureSession cap;
     cap.pool=capture::Direct3D11CaptureFramePool::CreateFreeThreaded(device,
         directx::DirectXPixelFormat::B8G8R8A8UIntNormalized,3,{int(g.w),int(g.h)});
-    auto arrived=std::make_shared<Event>(),closed=std::make_shared<Event>(true);
+    auto arrived=std::make_shared<Notices>();
+    auto closed=std::make_shared<Event>(true);
     // No callback touches session memory or the D3D context.
-    auto onFrame=cap.pool.FrameArrived(winrt::auto_revoke,[arrived](auto const&,auto const&){arrived->set();});
+    auto onFrame=cap.pool.FrameArrived(winrt::auto_revoke,[arrived](auto const&,auto const&){++arrived->count;arrived->set();});
     auto onClose=item.Closed(winrt::auto_revoke,[closed](auto const&,auto const&){closed->set();});
     cap.session=cap.pool.CreateCaptureSession(item);
     // Keep the WGC default capture border. No borderless-access request.
+    IntervalProbe interval;
+    interval.configure(cap.session,s.cfg);
     cap.session.StartCapture();
+    interval.readback(s.cfg.paced);
     HANDLE waits[]={s.stop.h.get(),closed->h.get(),arrived->h.get()};
     Source source(s.cfg.cap,true);
     Us lastKick=0,priorRaw=0,priorArrival=0;
@@ -386,7 +452,11 @@ void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
             if(f)f.Close();
             f=std::move(next);++drained;
         }
-        if(!f)continue;
+        auto notices=arrived->count.load();
+        if(!f){
+            s.count([&](Metrics& m){m.notices=notices;++m.wakes;++m.empty;});
+            continue;
+        }
         Us drainedAt=nowUs();
         auto size=f.ContentSize();
         require(size.Width==int(g.w)&&size.Height==int(g.h),"Source resized. Restart capture");
@@ -395,14 +465,15 @@ void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
         Us now=nowUs();
         auto decision=active?source.accept(stamp,now):Source::Take::invalid;
         s.count([&](Metrics& m){
+            m.notices=notices;++m.wakes;m.multiple+=drained>1;
             m.captured+=drained;m.drained+=drained-1;m.drain.add((drainedAt-drainStart)/1e3);
             if(!active){++m.unfocused;return;}
             ++m.evaluated;
             if(stamp>0){
                 m.rawAge.add(now-stamp);
-                if(priorRaw)m.rawDelta.add(stamp-priorRaw);
+                if(priorRaw){m.rawDelta.add(stamp-priorRaw);m.stamps.add(stamp-priorRaw);}
             }
-            if(priorArrival)m.arrivalDelta.add(now-priorArrival);
+            if(priorArrival){m.arrivalDelta.add(now-priorArrival);m.arrivals.add(now-priorArrival);}
             m.jumps+=source.jumped;
             if(decision==Source::Take::limited)++m.limited;
             if(decision==Source::Take::invalid)++m.invalid;
@@ -427,39 +498,44 @@ void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
         Us surfaceEnd=nowUs(),expiry=stamp+maxAge(source.interval);
         CopyTiming timing;
         auto held=owned.publish(tex.get(),{source.serial,stamp,now,source.trusted},timing,expiry);
-        Us closing=nowUs();
-        tex=nullptr;access=nullptr;f.Close();
+        // The private lease and its query are already ordered on the
+        // same protected context. Keep WGC refs here until Close returns.
+        Us closing=0;
+        finishCopy([&]{
+            if(!held){source.gap();return;}
+            bool focusLost=!focused(s.cfg.target);
+            {
+                std::lock_guard guard(s.mutex);
+                auto& m=s.totals;
+                Us offer=nowUs();
+                if(focusLost||offer>=expiry||!s.running()){
+                    source.gap();
+                    if(focusLost)++m.lostFocus;else if(offer>=expiry)++m.expiredCopy;
+                    return;
+                }
+                ++m.accepted;m.age.add((now-stamp)/1e3);m.handoff.add((offer-now)/1e3);
+                m.lead+=stamp>now+1000;m.untrusted+=!source.trusted;
+                if(s.newest)++m.replaced;
+                s.newest=held;
+            }
+            s.wake.set();
+        },[&]{
+            closing=nowUs();
+            tex=nullptr;access=nullptr;f.Close();
+        });
         Us copied=nowUs();
         s.count([&](Metrics& m){
             m.surface.add((surfaceEnd-surfaceStart)/1e3);
             m.waitContext.add(timing.enter/1e3);m.queryCall.add(timing.query/1e3);
             if(held)m.copyCall.add(timing.copy/1e3);
+            else if(timing.expired)++m.expiredCopy;
+            else ++m.busy;
             m.close.add((copied-closing)/1e3);
             m.copy.add((copied-now)/1e3);
         });
         if(!held){
-            source.gap();
-            s.count([&](Metrics& m){if(timing.expired)++m.expiredCopy;else ++m.busy;});
             if(!timing.expired&&copied-lastKick>50000)kick();
-            continue;
-        }
-        // Count actual copies, not source IDs which may include discontinuities.
-        if(s.cfg.mode==Mode::captureOnly && ++queued==4){kick();queued=0;}
-        bool focusLost=!focused(s.cfg.target);
-        if(focusLost||nowUs()>=expiry){
-            source.gap();
-            s.count([&](Metrics& m){if(focusLost)++m.lostFocus;else ++m.expiredCopy;});
-            continue;
-        }
-        {
-            std::lock_guard guard(s.mutex);
-            auto& m=s.totals;
-            ++m.accepted;m.age.add((now-stamp)/1e3);
-            m.lead+=stamp>now+1000;m.untrusted+=!source.trusted;
-            if(s.newest)++m.replaced;
-            s.newest=std::move(held);
-        }
-        s.wake.set();
+        }else if(s.cfg.mode==Mode::captureOnly && ++queued==4){kick();queued=0;}
     }
 }
 #include "interop.inl"

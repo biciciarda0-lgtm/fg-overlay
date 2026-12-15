@@ -1,4 +1,24 @@
-# QWFG 1.0.3.4 · Windows x64 validation candidate
+# QWFG 1.0.3.5 · Windows x64 validation candidate
+
+## 1.0.3.5 · Capture cadence and visibility
+
+**Start with System WGC** (default). The presenter can now pick up a private capture copy before the producer finishes releasing the Windows frame. This removes one avoidable wait. Closing the frame can still delay the next capture. Native and Half FG, the source cap, deadlines and output credits are unchanged.
+
+### Test a source that appears stuck near 48/s
+
+1. Unzip to a writable folder. Run **QWFG.exe**, choose the window and GPU, then **Capture only**, **Auto** and **System WGC**. At a configured 144 Hz, Auto limits acceptance to 72/s. Start, return focus to the game and repeat a steady pan for 30 seconds. Stop with Ctrl+Shift+F11.
+2. Repeat with **Paced WGC**. On supported systems it requests a positive minimum update interval derived from the cap (13 ms at 72) when the original is longer or below 1 ms. It never asks for unrestricted capture. This can increase capture traffic and GPU contention. Return to System WGC if responsiveness worsens.
+3. Compare focused five-second windows in **qwfg.log**. Check `wgc_interval` support, status, original and post-start values (10,000 ticks = 1 ms). A readback is a setting, not delivered cadence. Compare the fourth and fifth `raw_bins` buckets, around 13.89 and 20.83 ms. At 144 Hz those correspond to two and three refreshes. Compare `arrival_bins`, `capture_fps`, `evaluated`, `accepted_fps` and drain counts. A manual 60 cap can still quantize to three refreshes. No operating system cap is assumed.
+4. Alternate the same two settings in **Real only**, then **X2 overlay**. Keep scene, game limiter, graphics settings, power, adapter, focus and output mode fixed. Use three runs per setting. Keep trace and HUD off for cost comparisons. Check independent game-process timing, budget skips, worker, fence, Present and credit waits. A faster capture stream can leave less time for each midpoint.
+
+**Ctrl+Shift+F10** cycles the HUD. WGC/s includes drained frames. Accepted/s counts published private copies. Capture submits/s and FG/s count successful QWFG Present calls by kind. F3 measures the game independently. Game FPS and physical scanout remain unavailable in QWFG. An FG submission can contain the same picture as an endpoint.
+
+### Check the screen separately
+
+1. Select **System WGC + trace and marker** or **Paced WGC + trace and marker** with X2 overlay. Keep the HUD off. Record a short steady pan using an external high-speed camera aimed at the bottom center and nearby moving detail. At 144 Hz prefer 480 fps or faster, with short exposure (e.g. 1/1000 s) and fixed focus. A screen recorder can miss the excluded overlay.
+2. Step through the video. The 56×12 gray patch has a lighter **left** block for capture or **right** block for FG. Three middle bars encode the low three bits of the newer source ID, least significant on the left. Look for capture A, FG B, capture B. Compare moving edges outside the patch to both endpoints. A visible FG marker establishes that image reached the filmed region. It cannot establish distinct interpolation, full-panel scanout or latency. Camera aliasing, rolling shutter and repeated exposures can hide or split a refresh. Check a **Real only** control with the marker.
+3. Stop normally. Output sessions with trace overwrite **qwfg-trace.csv** beside the EXE. Save it separately before another trace. The first 8,192 attempts are retained, with omissions counted at stop. Rows contain QWFG PID, session-local chain token, QPC frequency and call bounds, B ID, kind, token, signed HRESULTs and available DXGI IDs. Retries share a token. Blank fields mean unavailable or unsampled. A sampled OS ID can match an **earlier** row via `matched_token`. Missing matches do not establish drops. Trace adds work and changes a tiny part of the image. Capture only has no output trace.
+4. Optional external [PresentMon](https://github.com/GameTechDev/PresentMon/blob/main/README-ConsoleApplication.md) comparison with an already available console tool and existing permissions, for example `PresentMon.exe --process_name QWFG.exe --process_name javaw.exe --qpc_time --timed 20 --terminate_after_timed --output_file compare.csv`. Substitute the actual game executable. Separate PIDs and SwapChainAddress values. QWFG has one composition swap chain. The HUD is a separate layered GDI window. Compare matched time windows. The CSV chain token is local, not an address. CPUStartQPC can precede Present. For exact joins use ETW Present-start QPC inside a single call's begin/end on the same process and chain, rejecting ambiguous matches. OS events are still indirect evidence. No ETW tool is required or launched by QWFG.
 
 ## 1.0.3.4 · Compare Native and Half FG
 
@@ -112,7 +132,7 @@ The panel shows cumulative capture and successful Present counts with session me
 
 - WGC counts dequeued frames. Accepted counts follow timestamp, focus, source cap and pool checks. Mailbox replacements and abandoned real tickets are separate.
 - Jobs, completed GPU calls and successful generated Presents are different counts. A generated slot may show an endpoint on static content, cuts or motion failures. Late, skipped and expired work never increments successful Presents.
-- Capture copy and back-buffer copy are host submission durations. Vulkan timestamps cover interpolation including its output blit. Submit/fence wall time includes queue contention. Worker time also includes interop. These measures overlap. Present call time excludes waiting for a credit. Real and midpoint ages use WGC QPC times, with the midpoint time halfway between inputs.
+- Capture copy includes WGC release. Back-buffer copy covers host preparation. Vulkan timestamps cover interpolation including its output blit. Submit/fence wall time includes queue contention. Worker time also includes interop. These measures overlap. Present call time excludes waiting for a credit. Real and midpoint ages use WGC QPC times, with the midpoint time halfway between inputs.
 - The game may slow down or exhibit ghosting, especially during camera movement, occlusion, HUD changes or cuts. No game motion vectors or depth are available. The validation target is less than 10% game FPS loss. Physical performance, visual quality and compatibility remain unverified.
 
 ## Diagnose a burst or freeze

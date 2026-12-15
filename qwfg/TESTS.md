@@ -1,4 +1,19 @@
-# QWFG 1.0.3.4 validation
+# QWFG 1.0.3.5 validation
+
+## 1.0.3.5 · Controlled capture replay
+
+Linux compiles capture_replay.cpp with the production 1.0.3.4 pacing header and a model of its Windows close-before-publish order. Both platforms run the current production policy and handoff helper. These are simulated submissions over 120 inputs with immediate credits, 144 Hz configuration, cap 72, 4 ms source lead, 0.3 ms copy, 0.1 ms release, 2.4 ms worker and 0.2 ms Present unless varied. There is no WGC or physical display in this replay.
+
+| Source and isolated variation | 1.0.3.4 capture / FG | 1.0.3.5 capture / FG |
+| --- | --- | --- |
+| 48 Hz or 72 Hz, no stalls | 120 / 119 | 120 / 119 |
+| 48 Hz, 8 ms release every fourth input | 120 / 89 | 120 / 119 |
+| 48 Hz, 17 ms worker | 120 / 0 | 120 / 0 |
+| 48 Hz, 13.3 ms real Present every fourth input | 120 / 89 | 120 / 89 |
+
+This isolates the avoidable handoff delay. The release still finishes before the next input in these fixtures. The test cannot predict results under a stalled producer, driver serialization or correlated load. The slow Present case retains 30 spacing skips. The slow worker retains budget and deadline rejection.
+
+Additional checks cover opt-in interval boundaries including zero and sub-ms, cadence bins, exact DXGI ID lookup, repeated, reset, regressed, evicted and invalid samples, marker direction and ID bits. WARP verifies both patch types and untouched surrounding pixels, plus CSV attempt/success fields. The hidden UI checks default options. CI cannot validate driver MinUpdateInterval behavior, actual composition statistics, ETW correlation, camera visibility or live cross-API timing. See README for the separate hardware procedure.
 
 ## 1.0.3.4 · Matched offline comparison
 
@@ -82,10 +97,10 @@ hotkey is already taken, it is unavailable for that session.
 
 ## Automated checks
 
-On Windows x64 use recent Visual Studio 2022 C++ tools, Windows SDK and CMake 3.22+. From the repository root run the following commands. The build downloads the two pinned, SHA-256 checked source archives. The packaged executable needs neither download.
+On Windows x64 use recent Visual Studio 2022 C++ tools, Windows SDK 10.0.26100.0 and CMake 3.27+. From the repository root run the following commands. The build downloads the two pinned, SHA-256 checked source archives. The packaged executable needs neither download.
 
 ```powershell
-cmake -S qwfg -B build -A x64
+cmake -S qwfg -B build -A "x64,version=10.0.26100.0"
 cmake --build build --config Release --parallel 2
 ctest --test-dir build -C Release --output-on-failure
 cmake --install build --config Release --prefix package
