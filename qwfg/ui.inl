@@ -103,6 +103,7 @@ struct App {
         add(timing,L"X2 cadence / Alpha 2.1");
         add(timing,L"X2 balanced / Alpha 2.2");
         add(timing,L"X2 stutter / Alpha 2.3");
+        add(timing,L"X2 recovery / Alpha 3.1");
         SendMessageW(timing,CB_SETCURSEL,0,0);
         toggle=control(6,32,601,636,51,true);
         for(auto name:{L"X2   /   Game overlay   /   Native",L"X2   /   Corner preview   /   Native",
@@ -137,9 +138,10 @@ struct App {
         auto selectedDevice=adapters[dev];
         const auto captureMode=wgcOption(option);
         const int policy=selected(timing);
+        require(policy>=0&&policy<7,"Choose a timing policy");
         Config config{choices[src],outputMode(mode),caps[rate],selectedDevice.luid,selectedDevice.name,
             mode>=4,captureMode.paced,captureMode.trace,policy==1,policy==2,policy==3,policy==4,policy==5,
-            captureMode.buffered};
+            captureMode.buffered,policy==6};
         auto run=std::make_shared<Session>(std::move(config));
         require(RegisterHotKey(window,11,MOD_CONTROL|MOD_SHIFT|MOD_NOREPEAT,VK_F11)!=0,
                 "Ctrl + Shift + F11 is already in use. Capture did not start.");
@@ -150,7 +152,7 @@ struct App {
             thread=std::thread([run,key=hudKey]{
                 run->protect([&]{
                     beginSessionLog(logPath("logs"));
-                    report("QWFG 1.1.0 Alpha 3.0 hud_hotkey=",run->hudPlain?"F10":key?"Ctrl+Shift+F10":"unavailable");
+                    report("QWFG 1.1.0 Alpha 3.1 hud_hotkey=",run->hudPlain?"F10":key?"Ctrl+Shift+F10":"unavailable");
                     runSession(*run);
                 });
                 if(!run->error.empty())report("stop_error=",run->error);
@@ -220,7 +222,7 @@ struct App {
         fill(dc,r,bg);
         for(int i=0;i<3;i++)fill(dc,box(32+i*10,29+i*4,6,30-i*4),i==1?blue:mint);
         text(dc,box(75,16,160,54),L"QWFG",large,ink);
-        text(dc,box(234,25,220,36),L"1.1.0 Alpha 3.0",bold,muted);
+        text(dc,box(234,25,220,36),L"1.1.0 Alpha 3.1",bold,muted);
         text(dc,box(449,25,219,36),session?L"●   SESSION ON":L"○   IDLE",bold,session?mint:muted,DT_RIGHT);
         fill(dc,box(32,80,636,1),edge);
         text(dc,box(32,97,636,23),L"Source window",bold,muted);
@@ -308,13 +310,13 @@ int gui(bool test=false){
         RECT r=app.box(0,0,700,708);
         DWORD style=WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX;
         AdjustWindowRectExForDpi(&r,style,FALSE,0,app.dpi);
-        auto h=CreateWindowExW(0,wc.lpszClassName,L"QWFG 1.1.0 Alpha 3.0   /   External frame generation",
+        auto h=CreateWindowExW(0,wc.lpszClassName,L"QWFG 1.1.0 Alpha 3.1   /   External frame generation",
             style,CW_USEDEFAULT,CW_USEDEFAULT,r.right-r.left,r.bottom-r.top,nullptr,nullptr,wc.hInstance,&app);
         require(h!=nullptr,"Cannot open control panel");
         app.init();
         if(test){
             bool defaults=App::selected(app.targets)==0&&App::selected(app.modes)==0&&
-                App::selected(app.timing)==0&&SendMessageW(app.timing,CB_GETCOUNT,0,0)==6&&
+                App::selected(app.timing)==0&&SendMessageW(app.timing,CB_GETCOUNT,0,0)==7&&
                 App::selected(app.options)==0&&SendMessageW(app.options,CB_GETCOUNT,0,0)==8&&
                 App::selected(app.rates)==0&&SendMessageW(app.modes,CB_GETCOUNT,0,0)==6&&!app.session&&
                 App::outputMode(0)==Mode::x2&&App::outputMode(4)==Mode::x2&&
