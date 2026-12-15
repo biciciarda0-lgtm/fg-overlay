@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(qwfg VERSION 1.1.0 LANGUAGES CXX) # Alpha 2.4
+project(qwfg VERSION 1.1.0 LANGUAGES CXX) # Alpha 2.6
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "64-bit build required")
 endif()
@@ -51,6 +51,9 @@ if(MSVC)
   target_compile_options(QWFG PRIVATE /bigobj /utf-8)
 endif()
 enable_testing()
+add_executable(fg_load_test fg_load_test.cpp)
+target_compile_features(fg_load_test PRIVATE cxx_std_20)
+add_test(NAME adaptive_fg_load COMMAND fg_load_test)
 add_executable(worker_phase_replay worker_phase_replay.cpp)
 target_compile_features(worker_phase_replay PRIVATE cxx_std_20)
 add_test(NAME worker_phases COMMAND worker_phase_replay)

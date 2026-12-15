@@ -46,8 +46,9 @@ struct Config {
     unsigned cap;
     LUID luid;
     std::wstring adapter;
-    bool reduced=false,paced=false,trace=false,stable=false,fastBudget=false,guardedCadence=false,balancedCadence=false,stutterRecovery=false;
+    bool paced=false,trace=false,stable=false,fastBudget=false,guardedCadence=false,balancedCadence=false,stutterRecovery=false;
     bool workerPhases=false;
+    Scale scale=Scale::native;
 };
 struct Average {
     uint64_t n=0;
@@ -95,8 +96,8 @@ struct Metrics {
     uint64_t replaceMid=0,replaceAfter=0,replaceOnly=0;
     unsigned latency=0;
     WorkSize work{};
-    bool reduced=false;
-    uint64_t downscales=0,upscales=0;
+    bool reduced=false,activeHalf=false;
+    uint64_t downscales=0,upscales=0,balancedJobs=0,halfJobs=0,scaleSwitches=0;
     Average down,engine,up;
     Average creditMid,creditReal,inputContext,backContext;
     Average age,copy,flush,outputFlush,captureFlush,worker,workerSubmitted,flow,submit,backcopy,present,gap,realAge,midAge;
@@ -144,7 +145,7 @@ void summary(Session& s,Us start,const char* label){
     CopyCounts copies{m.copyCall.n,m.inputCopies,m.outputFlush.n,m.backcopy.n};
     double seconds=(nowUs()-start)/1e6;
     report(std::fixed,std::setprecision(3),label," seconds=",seconds,
-        " fg_path=",m.work.w?(m.reduced?"half":"native"):"off"," work=",m.work.w,"x",m.work.h,
+        " fg_path=",m.work.w?(m.reduced?(m.activeHalf?"half":"balanced"):"native"):"off"," work=",m.work.w,"x",m.work.h," balanced_jobs=",m.balancedJobs," half_jobs=",m.halfJobs," scale_switches=",m.scaleSwitches,
         " downscales=",m.downscales," upscales=",m.upscales,
         " hz=",m.hz," WGC=",m.captured," accepted=",m.accepted," limited=",m.limited,
         " invalid_stamp=",m.invalid," pool_busy=",m.busy," mailbox_replaced=",m.replaced,
@@ -197,7 +198,7 @@ struct Sample {
     uint64_t notices,wakes,empty,multiple,extra,evaluated,unfocused;
     double handoff,dispatch,keyIn,keyOut,queue,fence,resultHost,close,flush,creditMid,context,requestCost,requestBudget;
     WorkSize work{};
-    bool reduced=false;
+    bool reduced=false,activeHalf=false;
     double down=-1,engine=-1,up=-1;
     double seconds=0,capture=0,accepted=0,real=0,mid=0,coverage=0;
     double gpu=-1,worker=-1,submitted=-1,copy=-1,present=-1,credit=-1,gap=-1;
@@ -225,7 +226,7 @@ struct Sample {
         queue=mean(a.queue,b.queue);fence=mean(a.fence,b.fence);resultHost=mean(a.resultHost,b.resultHost);
         close=mean(a.close,b.close);flush=mean(a.flush,b.flush);creditMid=mean(a.creditMid,b.creditMid);
         context=mean(a.waitContext,b.waitContext);
-        work=a.work;reduced=a.reduced;
+        work=a.work;reduced=a.reduced;activeHalf=a.activeHalf;
         down=mean(a.down,b.down);engine=mean(a.engine,b.engine);up=mean(a.up,b.up);
         gpu=mean(a.flow,b.flow);worker=mean(a.worker,b.worker);submitted=mean(a.workerSubmitted,b.workerSubmitted);copy=mean(a.copy,b.copy);
         present=mean(a.present,b.present);credit=mean(a.creditReal,b.creditReal);gap=mean(a.gap,b.gap);
@@ -253,7 +254,7 @@ void intervalLog(const Sample& v,unsigned hud){
         " raw_bins=",v.stamps," arrival_bins=",v.arrivals,
         " capture_fps=",v.capture," accepted_fps=",v.accepted," real_present_fps=",v.real,
         " generated_present_fps=",v.mid," total_present_fps=",v.real+v.mid," generated_per_real_pct=",v.coverage,
-        " fg_path=",v.work.w?(v.reduced?"half":"native"):"off"," work=",v.work.w,"x",v.work.h,
+        " fg_path=",v.work.w?(v.reduced?(v.activeHalf?"half":"balanced"):"native"):"off"," work=",v.work.w,"x",v.work.h,
         " down_ms=",v.down," engine_ms=",v.engine," up_ms=",v.up,
         " gpu_ms=",v.gpu," worker_ms=",v.worker," worker_submitted_ms=",v.submitted," capture_copy_ms=",v.copy," present_ms=",v.present,
         " capture_to_publish_ms=",v.handoff," frame_close_ms=",v.close," capture_context_ms=",v.context,

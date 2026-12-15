@@ -1,4 +1,4 @@
-# QWFG 1.1.0 Alpha 2.4 · validation
+# QWFG 1.1.0 Alpha 2.6 · validation
 
 ## Deterministic checks
 
@@ -534,3 +534,17 @@ The new fixture also exercises stale healthy history, repeated overload,
 a cheap estimate that cannot fit a tighter deadline, and the hard minimum
 budget. The earlier sustained overload replay remains unchanged. These
 counts are policy-level evidence only, not hardware FPS estimates.
+
+
+## Alpha 2.6 GPU scale tests
+
+`adaptive_fg_load` verifies three expensive samples are needed, queue-only
+pressure and invalid measurements do not trigger switches, and 90 consecutive
+good samples permit a quality recovery. Offline `--benchmark --adapter 0 --software
+--smoke --balanced` validates the same four scenes at 75% work dimensions;
+`--adaptive` additionally switches to Half and back after validation fences,
+checking static and motion imagery and cache misses across sequence gaps.
+Software smoke does not establish hardware performance. In game, compare
+Native, Balanced 75% and Adaptive FG at 30 FPS and uncapped using identical
+settings and the Alpha 2.3 timing. Log full-size real submits, coverage,
+GPU/fence timing, long presentation gaps and adaptive switch counts.

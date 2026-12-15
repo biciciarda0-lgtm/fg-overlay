@@ -1,4 +1,4 @@
-# QWFG 1.1.0 Alpha 2.4 · worker timing
+# QWFG 1.1.0 Alpha 2.6 · GPU workload scaling
 
 ## Why measure the handoff
 
@@ -486,3 +486,15 @@ attribution aids rather than causal proof; discarded samples are still
 counted in existing summary fields and do not get phase rows. No new
 CSV, worker, queue, lock or GPU dispatch is introduced. The interpolation
 engine and sampler keep their existing behavior.
+
+
+## Adaptive reduced workload
+
+Balanced and Half share the same transfer layout and external keyed textures.
+Two independent interpolators and their private downscale and midpoint images
+are allocated once before capture. The active path swaps ownership of those
+resources and its input cache index after a completed fence, never shared
+external ownership. No new queue or change in presentation deadlines. A
+returning path may have stale cached sequence IDs; exact-ID tests prevent
+reuse of the wrong input. The budget controller uses actual GPU and Vulkan
+wall time relative to remaining job deadline and has asymmetric hysteresis.

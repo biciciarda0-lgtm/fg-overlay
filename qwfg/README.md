@@ -1,4 +1,23 @@
-# QWFG 1.1.0 Alpha 2.4 · experimental Windows x64 prototype
+# QWFG 1.1.0 Alpha 2.6 · experimental Windows x64 prototype
+
+## Alpha 2.6 — GPU workload scaling
+
+The original Native and Half FG output modes and Alpha 2.3 timing remain available.
+**Balanced 75%** runs interpolation at ceil(0.75 × width) by ceil(0.75 × height)
+(e.g. 1440×810 at 1080p); only generated images are upscaled. **Adaptive FG**
+starts at Balanced, with an independently allocated Half FG engine (960×540).
+It switches after three consecutive measured expensive Vulkan jobs and tries
+Balanced again after 90 consistently inexpensive, timely jobs. It ignores
+missing GPU measurements and does not downshift for fence pressure alone.
+Both engines retain separate image caches and resources; scale changes occur
+only after the previous fence. No new per-frame submission, CPU readback, or
+cross-API ownership change. Extra GPU memory is required in adaptive mode.
+Generated-frame sharpness can vary; use fixed Balanced or Native if distracting.
+Pixel savings are not equivalent to frame-rate gains. Compare real and generated
+submit rates, GPU timing, fence waits and visible pacing using the same scene.
+Logs include `adaptive_scale_switch`, `balanced_jobs`, `half_jobs` and
+`scale_switches`. For diagnosis use System WGC + trace, marker and worker phases.
+
 
 Choose **System WGC**, **Auto**, **X2 / Game overlay / Native** and select one timing mode.
 

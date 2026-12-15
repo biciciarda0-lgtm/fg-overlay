@@ -22,6 +22,7 @@ export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_
 export MESA_SHADER_CACHE_DIR="$tmp/cache"
 "$exe" --list-adapters | grep 'type=Cpu'
 if "$exe" --benchmark --smoke; then echo "Silent CPU fallback"; exit 1; fi
+if [[ "${QWFG_SCALE_ONLY:-0}" != 1 ]]; then
 for size in "" --720p --1080p; do
     for path in native half; do
         args=()
@@ -43,4 +44,14 @@ for size in "" --720p --1080p; do
     diff <(cut -d' ' -f1-2 native.txt | grep '^validation=') <(cut -d' ' -f1-2 half.txt | grep '^validation=')
     echo "Lavapipe only: ${size:-tiny}"
     grep -H '^vulkan_timestamp' native.txt half.txt
+done
+fi
+for path in balanced adaptive; do
+    "$exe" --benchmark --adapter 0 --software --smoke "--$path" 2>&1 | tee "$path.txt"
+    grep -q '^fg_path=balanced ' "$path.txt"
+    expected=4
+    if [[ "$path" == adaptive ]]; then expected=7; fi
+    test "$(grep -c '^validation=' "$path.txt")" = "$expected"
+    grep -q '^vulkan_timestamp valid=4/4 median_ms=' "$path.txt"
+    if grep -Ei 'validation error|VUID-|SYNC-HAZARD|ERROR' "$path.txt"; then exit 1; fi
 done

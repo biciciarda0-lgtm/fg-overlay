@@ -27,6 +27,7 @@
 #endif
 #include <algorithm>
 #include <mutex>
+#include <memory>
 #include <array>
 #include <charconv>
 #include <chrono>
@@ -43,6 +44,7 @@
 #include <utility>
 
 #include "pacing.h"
+#include "fg_load.h"
 #include "diagnostics.h"
 #include "phase_trace.h"
 #include "session_zip.h"
@@ -88,12 +90,15 @@ void check(zerofg::Status rc, const char* op) {
 // inside the full source rectangle and round the working extent up.
 struct WorkSize {unsigned w,h;};
 constexpr WorkSize reducedSize(unsigned w,unsigned h){return {(w+1)/2,(h+1)/2};}
+constexpr WorkSize balancedSize(unsigned w,unsigned h){return {unsigned((uint64_t(w)*3+3)/4),unsigned((uint64_t(h)*3+3)/4)};}
+using qwfg::Scale;
 constexpr bool usable(WorkSize size){return size.w>=64 && size.h>=64;}
 constexpr auto packed=VK_FORMAT_A2B10G10R10_UNORM_PACK32;
 struct Options {
     unsigned w=1280,h=720;
     std::optional<unsigned> adapter;
-    bool list=false, smoke=false, software=false, reduced=false;
+    bool list=false, smoke=false, software=false;
+    Scale scale=Scale::native;
 };
 Options parse(int argc, char** argv) {
     Options o;
@@ -109,7 +114,9 @@ Options parse(int argc, char** argv) {
             o.adapter=n;
         } else if (a=="--list-adapters" && argc==2) o.list=true;
         else if (a=="--smoke" && !o.smoke) o.smoke=true;
-        else if (a=="--reduced" && !o.reduced) o.reduced=true;
+        else if (a=="--reduced" && o.scale==Scale::native) o.scale=Scale::half;
+        else if (a=="--balanced" && o.scale==Scale::native) o.scale=Scale::balanced;
+        else if (a=="--adaptive" && o.scale==Scale::native) o.scale=Scale::adaptive;
         else if (a=="--software" && !o.software) o.software=true;
         else if ((a=="--720p" || a=="--1080p") && !resolution) {
             resolution=true;
@@ -188,8 +195,26 @@ Pixels staticReference(const Pixels& src,unsigned w,unsigned h){
     }
     return dst;
 }
+// Independent bilinear CPU reference for arbitrary reduced extent.
+Pixels resample(const Pixels& src,unsigned sw,unsigned sh,unsigned dw,unsigned dh){
+    Pixels dst(size_t(dw)*dh,0xff000000);
+    for(unsigned y=0;y<dh;++y)for(unsigned x=0;x<dw;++x){
+        double sx=(x+.5)*sw/dw-.5,sy=(y+.5)*sh/dh-.5;
+        int ix=int(std::floor(sx)),iy=int(std::floor(sy));
+        double fx=sx-ix,fy=sy-iy;
+        for(unsigned c:{0u,8u,16u}){
+            auto at=[&](int u,int v){return double((src[size_t(std::clamp(v,0,int(sh)-1))*sw+std::clamp(u,0,int(sw)-1)]>>c)&255u);};
+            double a=at(ix,iy)*(1-fx)+at(ix+1,iy)*fx;
+            double b=at(ix,iy+1)*(1-fx)+at(ix+1,iy+1)*fx;
+            dst[size_t(y)*dw+x]|=unsigned(std::lround(a*(1-fy)+b*fy))<<c;
+        }
+    }
+    return dst;
+}
 void selfTest() {
     require(usable(reducedSize(128,128))&&!usable(reducedSize(126,720)),"Minimum work size");
+    auto bal=balancedSize(1921,1081);
+    require(bal.w==1441&&bal.h==811,"Balanced odd dimensions");
     auto odd=reducedSize(1921,1081);
     require(odd.w==961&&odd.h==541,"Odd source dimensions");
     require(stats({5,1,2,4})==std::pair{3.,5.},"Percentiles");
@@ -242,13 +267,33 @@ struct Bench {
     Texture scaledInputs[2],midpoint;
     unsigned front=0;
     bool reduced=false;
+    Scale scale=Scale::native;
     WorkSize work{};
+    struct Spare {
+        Texture inputs[2],mid;
+        std::unique_ptr<zerofg::Interpolator> engine;
+        WorkSize size{};
+        unsigned front=0;
+    } spare;
+    qwfg::LoadControl load;
+    bool activeHalf=false;
+    const char* path()const{return !reduced?"native":activeHalf?"half":"balanced";}
+    void selectHalf(bool half){
+        if(scale!=Scale::adaptive || activeHalf==half)return;
+        // Only called after the previous fence completed or before the first
+        // record. Each engine keeps its own sequence-keyed input cache.
+        std::swap(engine,spare.engine);
+        for(unsigned i=0;i<2;++i)std::swap(scaledInputs[i],spare.inputs[i]);
+        std::swap(midpoint,spare.mid);
+        std::swap(work,spare.size);std::swap(front,spare.front);
+        activeHalf=half;
+    }
     unsigned queryCount()const{return reduced?4:2;}
-    void configure(unsigned width,unsigned height,bool scale){
-        w=width;h=height;reduced=scale;
-        work=reduced?reducedSize(w,h):WorkSize{w,h};
-        require(!scale||usable(work),"Reduced FG unsuitable for this window size. Select Native");
-        if(scale){
+    void configure(unsigned width,unsigned height,Scale kind){
+        w=width;h=height;scale=kind;reduced=kind!=Scale::native;activeHalf=kind==Scale::half;
+        work=!reduced?WorkSize{w,h}:activeHalf?reducedSize(w,h):balancedSize(w,h);
+        require(!reduced||(usable(work)&&(kind!=Scale::adaptive||usable(reducedSize(w,h)))),"Reduced FG unsuitable for this window size. Select Native");
+        if(reduced){
             VkFormatProperties bgra{},rgb10{};
             api.vkGetPhysicalDeviceFormatProperties(gpu.id,format,&bgra);
             api.vkGetPhysicalDeviceFormatProperties(gpu.id,packed,&rgb10);
@@ -256,7 +301,7 @@ struct Bench {
                     (rgb10.optimalTilingFeatures&VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT),
                     "Reduced FG requires linear GPU blits. Select Native");
         }
-        report("fg_path=",scale?"half":"native"," source=",w,"x",h," work=",work.w,"x",work.h,
+        report("fg_path=",path()," adaptive_scale=",scale==Scale::adaptive," source=",w,"x",h," work=",work.w,"x",work.h,
                " output=",w,"x",h," working_pixels=",uint64_t(work.w)*work.h);
     }
     std::unique_ptr<zerofg::Interpolator> engine;
@@ -266,7 +311,7 @@ struct Bench {
     ~Bench() {
         if (device) {
             if (pool) api.vkDestroyCommandPool(device,pool,nullptr);
-            engine.reset();
+            engine.reset();spare.engine.reset();
             auto release=[&](Texture& t){
                 if (t.desc.view) api.vkDestroyImageView(device,t.desc.view,nullptr);
                 if (t.desc.image) api.vkDestroyImage(device,t.desc.image,nullptr);
@@ -276,6 +321,8 @@ struct Bench {
             release(out);
             for(auto& t:scaledInputs)release(t);
             release(midpoint);
+            for(auto& t:spare.inputs)release(t);
+            release(spare.mid);
             if (mapped) api.vkUnmapMemory(device,host);
             if (staging) api.vkDestroyBuffer(device,staging,nullptr);
             if (host) api.vkFreeMemory(device,host,nullptr);
@@ -455,7 +502,7 @@ struct Bench {
         }
     }
     void prepare(const Options& o) {
-        configure(o.w,o.h,o.reduced); bytes=VkDeviceSize(w)*h*4;
+        configure(o.w,o.h,o.scale); bytes=VkDeviceSize(w)*h*4;
         prepareDevice();
         VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         bi.size=bytes; bi.usage=VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT;
@@ -471,6 +518,13 @@ struct Bench {
         prepareEngine();
     }
     void prepareEngine() {
+        preparePath(engine,scaledInputs,midpoint,work);
+        if(scale==Scale::adaptive){
+            spare.size=reducedSize(w,h);
+            preparePath(spare.engine,spare.inputs,spare.mid,spare.size);
+        }
+    }
+    void preparePath(std::unique_ptr<zerofg::Interpolator>& engine,Texture (&inputs)[2],Texture& mid,WorkSize work){
         zerofg::CreateInfo z;
         z.vulkan={instance,gpu.id,device,get};
         z.mode=zerofg::Mode::kReallyZero;
@@ -486,8 +540,8 @@ struct Bench {
         require(bool(engine),"Missing Interpolator");
         check(engine->Resize(work.w,work.h,format,reduced?packed:format),"Resize");
         if(reduced){
-            for(auto& t:scaledInputs)texture(t,work,format,VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_SAMPLED_BIT);
-            texture(midpoint,work,packed,VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+            for(auto& t:inputs)texture(t,work,format,VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_SAMPLED_BIT);
+            texture(mid,work,packed,VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
         }
     }
 
@@ -675,7 +729,7 @@ struct Bench {
         report("validation=",label," step_px=",y-x," rgb8_mae_to_truth=",error," best_endpoint_mae=",endpoint,
                " naive_blend_mae=",naive," distance_A=",da," distance_B=",db);
         if(x==y && reduced){
-            double resampled=mae(pixels,staticReference(truth,w,h));
+            double resampled=mae(pixels,activeHalf?staticReference(truth,w,h):resample(resample(truth,w,h,work.w,work.h),work.w,work.h,w,h));
             report("static_resampled_rgb8_mae=",resampled);
             require(error<=5 && resampled<=1,"Reduced static image mismatch");
         }else if (x==y) require(error<=1,"Static output mismatch");
@@ -690,6 +744,13 @@ struct Bench {
         validate("translation",0,1,10);
         validate("occlusion",1,2,11,true);
         validate("camera_pan_reticle",ring+1,ring+2,20);
+        if(scale==Scale::adaptive){
+            selectHalf(true);
+            validate("adaptive_half_static",0,ring,31);
+            validate("adaptive_half_motion",0,1,40);
+            selectHalf(false);
+            validate("adaptive_balanced_return",0,1,50);
+        }
         report("Offline checks passed. Starting warm sequence");
         std::vector<double> gpuTimes,hostTimes,down,core,up;
         for (unsigned i=0;i<warm+count;++i) {
@@ -767,7 +828,7 @@ void endSessionLog(bool trace,bool saved){
 int command(int argc,char** argv){
     try {
         if(argc==2 && argv[1]=="--help"sv){
-            report("QWFG 1.1.0 Alpha 2.4 | --list-adapters | --self-test | --warp-test | --benchmark [--adapter N] [--720p | --1080p] [--smoke] [--software] [--reduced]");
+            report("QWFG 1.1.0 Alpha 2.6 | --list-adapters | --self-test | --warp-test | --benchmark [--adapter N] [--720p | --1080p] [--smoke] [--software] [--reduced | --balanced | --adaptive]");
             return 0;
         }
         if(argc==2 && argv[1]=="--self-test"sv){selfTest();return 0;}
@@ -780,7 +841,7 @@ int command(int argc,char** argv){
         Options o=bench?parse(argc-1,argv+1):parse(argc,argv);
         require(!bench||!o.list,"Unexpected list flag");
         openLog("qwfg-benchmark.log");
-        report("QWFG 1.1.0 Alpha 2.4 offline | ReallyZero 1.3.0 + cleanup barrier | unix_s=",
+        report("QWFG 1.1.0 Alpha 2.6 offline | ReallyZero 1.3.0 + cleanup barrier | unix_s=",
                std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()));
         Bench test;
         test.open();

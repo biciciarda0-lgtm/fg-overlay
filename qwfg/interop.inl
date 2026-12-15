@@ -135,7 +135,7 @@ struct Interop {
             }
         }
         require(found,"Vulkan and D3D11 device LUID mismatch");
-        vk.configure(g.w,g.h,cfg.reduced);vk.prepareDevice(true);
+        vk.configure(g.w,g.h,cfg.scale);vk.prepareDevice(true);
         require(vk.api.vkGetMemoryWin32HandlePropertiesKHR!=nullptr,"Win32 import entry point missing");
         for(auto& i:input)i.create(g.dev.get(),VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT|
             (vk.reduced?VK_IMAGE_USAGE_TRANSFER_SRC_BIT:0));
@@ -239,6 +239,7 @@ struct Interop {
         k.acquireCount=k.releaseCount=3;k.pAcquireSyncs=k.pReleaseSyncs=mem;
         k.pAcquireKeys=keys.acquire;k.pReleaseKeys=keys.release;k.pAcquireTimeouts=timeout;
         submitted=true;
+        const auto remaining=std::max<Us>(0,job.deadline-nowUs());
         auto duration=vk.execute(a.desc,b.desc,output.desc,true,&k,release,this);
         cache.publishB(job.b->frame.id,false);
         Us keyStart=nowUs();
@@ -264,11 +265,19 @@ struct Interop {
             if(duration.gpu_ms>0)m.flow.add(duration.gpu_ms);
             m.downscales+=duration.shrinks;
             m.upscales+=vk.reduced;
+            m.work=vk.work;m.activeHalf=vk.activeHalf;
+            if(vk.reduced){if(vk.activeHalf)++m.halfJobs;else ++m.balancedJobs;}
             if(vk.reduced&&duration.gpu_ms>0){
                 m.down.add(duration.down);m.engine.add(duration.core);m.up.add(duration.up);
             }
         });
-        return timely&&fresh(0);
+        const bool delivered=timely&&fresh(0);
+        if(vk.scale==Scale::adaptive && vk.load.observe(duration.gpu_ms,duration.host_ms,remaining/1000.,delivered)){
+            vk.selectHalf(vk.load.half);
+            s.count([](Metrics& m){++m.scaleSwitches;});
+            report("adaptive_scale_switch=",vk.path()," work=",vk.work.w,"x",vk.work.h);
+        }
+        return delivered;
     }
 };
 

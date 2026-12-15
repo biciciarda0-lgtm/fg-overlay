@@ -469,7 +469,7 @@ void runSession(Session& s){
     bool automatic=s.cfg.cap==0;
     if(automatic)s.cfg.cap=autoCap(hz?hz:120);
     s.count([&](Metrics& m){m.hz=hz;m.frameBytes=uint64_t(g.w)*g.h*4;});
-    report("QWFG 1.1.0 Alpha 2.4 start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
+    report("QWFG 1.1.0 Alpha 2.6 start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
         " adapter=",winrt::to_string(s.cfg.adapter)," dimensions=",g.w,"x",g.h,
         " frame_payload_bytes=",uint64_t(g.w)*g.h*4," cap=",s.cfg.cap," automatic=",automatic," hz=",hz," mode=",s.cfg.mode==Mode::x2?"X2":s.cfg.mode==Mode::preview?"preview":
         s.cfg.mode==Mode::real?"real_only":"capture_only"," qpc_hz=",qpcFrequency()," wgc_tick_ns=100");
@@ -480,7 +480,7 @@ void runSession(Session& s){
     if((s.cfg.mode==Mode::x2||s.cfg.mode==Mode::preview)&&doubleRate(s.cfg.cap,hz)){
         worker.gpu=std::make_unique<Interop>();
         worker.gpu->open(g,s.cfg);
-        s.count([&](Metrics& m){m.work=worker.gpu->vk.work;m.reduced=worker.gpu->vk.reduced;});
+        s.count([&](Metrics& m){m.work=worker.gpu->vk.work;m.reduced=worker.gpu->vk.reduced;m.activeHalf=worker.gpu->vk.activeHalf;});
     }
     if(!s.running())return;
     Output display(s,g);
@@ -519,7 +519,7 @@ void warpTest(unsigned width,unsigned height){
     a.copyCall.add(1);a.inputCopies+=2;a.outputFlush.add(1);a.backcopy.add(1);
     ++a.inputAvoided;++a.backAvoided;++a.cacheReuseAfterCancel;
     ++a.skip[size_t(Skip::pacing)];a.paceDelayed+=2;++a.shortToMid;a.shortToReal+=3;
-    a.reduced=true;a.work=reducedSize(1920,1080);
+    a.reduced=true;a.activeHalf=true;a.work=reducedSize(1920,1080);
     a.down.add(0.25);a.engine.add(1.5);a.up.add(0.25);
     Sample interval(a,b,1000000);
     require(interval.reduced&&interval.work.w==960&&interval.work.h==540&&
