@@ -1,14 +1,19 @@
-name: QWFG Alpha 2.3 Windows tests
+name: QWFG secure Windows build and release gate
 on:
   push:
-    branches: [qwfg-alpha2-3]
+    branches: [qwfg-security-alpha23, 'qwfg-release-*']
     paths: ['qwfg/**', '.github/workflows/qwfg-alpha2-tests.yml']
 permissions:
   contents: read
+  actions: read
 jobs:
   windows:
     runs-on: windows-2022
     timeout-minutes: 15
+    outputs:
+      artifact-id: ${{ steps.stage.outputs['artifact-id'] }}
+      archive-sha: ${{ steps.stage.outputs['artifact-digest'] }}
+      exe-sha: ${{ steps.hash.outputs.sha }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
@@ -16,12 +21,128 @@ jobs:
       - run: cmake -S qwfg -B build -A "x64,version=10.0.26100.0" -DCMAKE_REQUIRE_FIND_PACKAGE_Python3=ON
       - run: cmake --build build --config Release --parallel 2
       - run: ctest --test-dir build -C Release --verbose --output-on-failure
-
-      - name: Package tested Alpha 2.3 build
+      - name: Install the tested build
         run: cmake --install build --config Release --prefix package
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - name: Record executable SHA-256 before transfer
+        id: hash
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash package/QWFG.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "sha=$hash" >> $env:GITHUB_OUTPUT
+          Write-Host "Executable SHA256: $hash"
+      - name: Stage for scanning only - NOT A RELEASE
+        id: stage
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: QWFG-1.1.0-Alpha2.3-win-x64
+          name: INTERNAL-UNVERIFIED-CANDIDATE
           path: package/
           if-no-files-found: error
+          retention-days: 1
+  security:
+    needs: windows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Fetch and verify exact candidate ZIP and original Alpha 2.3 ZIP
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_ID: ${{ needs.windows.outputs['artifact-id'] }}
+          CANDIDATE_SHA: ${{ needs.windows.outputs['archive-sha'] }}
+          EXE_SHA: ${{ needs.windows.outputs['exe-sha'] }}
+          AUDIT_BASE: ${{ github.ref_name == 'qwfg-security-alpha23' }}
+        run: |
+          set -euo pipefail
+          [[ "$CANDIDATE_ID" =~ ^[0-9]+$ ]]
+          [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$EXE_SHA" =~ ^[0-9a-f]{64}$ ]]
+          mkdir -p "$RUNNER_TEMP/qwfg-gate"
+          cd "$RUNNER_TEMP/qwfg-gate"
+          fetch_zip() {
+            curl --fail --silent --show-error --location --retry 2 \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$1/zip" -o "$2"
+            printf '%s  %s\n' "$3" "$2" | sha256sum --check
+          }
+          fetch_zip "$CANDIDATE_ID" candidate.zip "$CANDIDATE_SHA"
+          if [[ "$AUDIT_BASE" == 'true' ]]; then
+            fetch_zip 16888450245 original-alpha23.zip 2afdaf69685e5e15ff9f0b0e5f7bba00dfb0590bb865f87fff904de69fd8534b
+          fi
+          python3 - <<'PY'
+          import hashlib, os, pathlib, stat, zipfile
+          expected = {
+              "QWFG.exe", "README.md", "ARCHITECTURE.md", "TESTS.md",
+              "LICENSE", "NOTICE", "licenses/ZeroFG-Apache-2.0.txt",
+              "licenses/ZeroFG-ATTRIBUTION.md", "licenses/Vulkan-Headers-LICENSE.md",
+          }
+          def verify(archive, expected_exe):
+              dest = pathlib.Path(archive).with_suffix("")
+              dest.mkdir()
+              with zipfile.ZipFile(archive) as z:
+                  entries = z.infolist()
+                  names = [e.filename for e in entries]
+                  if len(names) != len(expected) or set(names) != expected:
+                      raise RuntimeError("unexpected or duplicate archive member")
+                  if sum(e.file_size for e in entries) > 64 * 1024 * 1024:
+                      raise RuntimeError("package exceeds review limit")
+                  for e in entries:
+                      if e.flag_bits & 1 or stat.S_ISLNK(e.external_attr >> 16):
+                          raise RuntimeError("encrypted or symlink member")
+                  if z.testzip() is not None:
+                      raise RuntimeError("invalid archive CRC")
+                  for e in entries:
+                      p = dest / e.filename
+                      p.parent.mkdir(parents=True, exist_ok=True)
+                      p.write_bytes(z.read(e))
+              exe = (dest / "QWFG.exe").read_bytes()
+              actual = hashlib.sha256(exe).hexdigest()
+              if not exe.startswith(b"MZ") or actual != expected_exe:
+                  raise RuntimeError("executable digest/header mismatch")
+              print(f"{archive}: {len(expected)} allowed files; EXE SHA256 {actual}")
+          verify("candidate.zip", os.environ["EXE_SHA"])
+          if os.environ["AUDIT_BASE"] == "true":
+              verify("original-alpha23.zip", "86af93afcffad334a18e676ec5b17aa9c401c47d626b4b129934c1efc964bbca")
+          PY
+      - name: Install Ubuntu ClamAV
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install --no-install-recommends -y clamav clamav-freshclam
+      - name: Fetch current antivirus definitions
+        run: |
+          set -euo pipefail
+          sudo systemctl stop clamav-freshclam || true
+          sudo freshclam --stdout
+          clamscan --version
+          test -s /var/lib/clamav/main.cvd || test -s /var/lib/clamav/main.cld
+          test -s /var/lib/clamav/daily.cvd || test -s /var/lib/clamav/daily.cld
+      - name: Scan ZIP and all extracted files; failure blocks publishing
+        env:
+          AUDIT_BASE: ${{ github.ref_name == 'qwfg-security-alpha23' }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/qwfg-gate"
+          if [[ "$AUDIT_BASE" == 'true' ]]; then
+            clamscan --infected --archive-verbose --alert-exceeds-max --recursive original-alpha23.zip original-alpha23
+          fi
+          clamscan --infected --archive-verbose --alert-exceeds-max --recursive candidate.zip candidate
+      - name: Preserve exact scanned ZIP and hash manifest
+        if: startsWith(github.ref_name, 'qwfg-release-')
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/qwfg-gate"
+          mkdir verified
+          cp candidate.zip verified/QWFG-verified.zip
+          (cd verified && sha256sum QWFG-verified.zip > SHA256SUMS.txt && sha256sum --check SHA256SUMS.txt)
+      - name: Publish verified artifact only on an explicit release branch
+        if: startsWith(github.ref_name, 'qwfg-release-')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: QWFG-verified-${{ github.sha }}
+          path: ${{ runner.temp }}/qwfg-gate/verified/
+          if-no-files-found: error
           retention-days: 14
+      - name: Summarize security result (not a guarantee of safety)
+        run: |
+          echo '## Security gate passed' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Archive and executable hashes matched; package allowlist and CRC passed; ClamAV scan completed with current signatures.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'A passing scan is not a digital signature, Chrome approval, or a comprehensive malware guarantee.' >> "$GITHUB_STEP_SUMMARY"
