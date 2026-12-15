@@ -99,7 +99,7 @@ struct PhaseTrace {
              "hold_plan_us,source_wait_us,phase,prev_fg,fg,real,mid_submit_us,mid_error_us,"
              "real_submit_us,real_error_us,real_end_us,credit_misses,retries,held_us,credit_wait_us,other_wait_us,confirmed_span_us,candidate_span_us,cadence_run,admit_window_us,last_cost_us,probe_delay_us,"
              "estimate_age_us,estimate_us,admit_slack_us,present_cost_us,budget_reason,"
-             "worker_state,request_us,request_budget_us,worker_slack_us,worker_end_us,cadence_floor_us,deadline_advance_us,balanced_mid_shift_us,mixed_cadence_mean_us\n";
+             "worker_state,request_us,request_budget_us,worker_slack_us,worker_end_us,cadence_floor_us,deadline_advance_us,balanced_mid_shift_us,mixed_cadence_mean_us,raw_span_us,host_span_us,capture_wait_us,previous_close_us,previous_capture_work_us,capture_drain_us,capture_batch,source_jump,source_interrupted\n";
         for(auto& r:rows){
             Us source=r.frame.source;
             out<<chain<<','<<r.frame.id<<','<<source<<','<<r.frame.arrival<<','<<r.admitted<<','
@@ -121,7 +121,10 @@ struct PhaseTrace {
             if(w.id)out<<(!w.submitted?"censored":w.published?"published":"drained")<<','
                        <<w.duration<<','<<w.budget<<','<<w.budget-w.duration<<','<<w.finished;
             else out<<"unobserved,,,,";
-            out<<','<<r.guardFloor<<','<<r.guardAdvance<<','<<r.balancedShift<<','<<r.mixedMean<<'\n';
+            out<<','<<r.guardFloor<<','<<r.guardAdvance<<','<<r.balancedShift<<','<<r.mixedMean;
+            const auto& c=r.frame.capture;
+            out<<','<<c.rawSpan<<','<<c.hostSpan<<','<<c.wait<<','<<c.priorClose<<','<<c.priorWork
+               <<','<<c.drain<<','<<c.batch<<','<<c.jumped<<','<<c.interrupted<<'\n';
         }
     }
 };
