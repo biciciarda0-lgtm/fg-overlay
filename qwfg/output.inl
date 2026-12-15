@@ -110,7 +110,7 @@ struct Output {
     void open(HMONITOR mon){
         if(s.cfg.trace){
             trace=std::make_unique<Trace>();
-            trace->content.open(g);
+            trace->content.open(g,!s.cfg.marker);
         }
         monitor=mon;
         mt=g.ctx.as<ID3D11Multithread>();
@@ -168,7 +168,7 @@ struct Output {
                 ContextGuard guard(mt.get(),copyTiming);
                 if(copyBudget(guard.entered,deadline)&&s.running()){
                     g.ctx->CopyResource(back.get(),src);
-                    if(trace)trace->marker.put(g,back.get(),token);
+                    if(trace&&s.cfg.marker)trace->marker.put(g,back.get(),token);
                     copied=true;
                 }
             }
@@ -263,9 +263,9 @@ struct Hud {
 };
 void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
     bool show=s.cfg.mode!=Mode::captureOnly;
-    Plan p(s.cfg.cap,hz,worker.gpu!=nullptr,true,s.cfg.stable,s.cfg.fastBudget,s.cfg.guardedCadence,s.cfg.balancedCadence,s.cfg.stutterRecovery);
+    Plan p(s.cfg.cap,hz,worker.gpu!=nullptr,true,s.cfg.stable,s.cfg.fastBudget,s.cfg.guardedCadence,s.cfg.balancedCadence,s.cfg.stutterRecovery,s.cfg.clockRecovery);
     auto* slots=display.trace?&display.trace->phase:nullptr;
-    report("x2_timing=",p.a23?"stutter_alpha23":p.a22?"balanced_alpha22":p.a21?"cadence_alpha21":p.a2?"adaptive_alpha2":p.stable?"stable_alpha11":p.enabled?"legacy":"off",
+    report("x2_timing=",p.clockRecovery?"qw_clock":p.a23?"stutter_alpha23":p.a22?"balanced_alpha22":p.a21?"cadence_alpha21":p.a2?"adaptive_alpha2":p.stable?"stable_alpha11":p.enabled?"legacy":"off",
            " phase_limit_us=",p.stable?RealPhase::limit:0," physical_scanout=unknown");
     unsigned earlyProbes=0,guardClamps=0,balancedShifts=0,spikeProbes=0;
     Real previous,current;
@@ -412,7 +412,7 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                         else{++m.real;m.realAge.add((end-source)/1e3);}
                         if(m.last){
                             Us gap=end-m.last;
-                            m.gap.add(gap/1e3);
+                            m.gap.add(gap/1e3);m.presentGaps.add(gap);
                             if(gap<minPresentGap(m.hz)){
                                 if(mid)++m.shortToMid;else ++m.shortToReal;
                             }
@@ -469,12 +469,12 @@ void runSession(Session& s){
     bool automatic=s.cfg.cap==0;
     if(automatic)s.cfg.cap=autoCap(hz?hz:120);
     s.count([&](Metrics& m){m.hz=hz;m.frameBytes=uint64_t(g.w)*g.h*4;});
-    report("QWFG 1.1.0 Alpha 2.3 start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
+    report("QWFG 1.2.0 start privacy_log=1",
         " adapter=",winrt::to_string(s.cfg.adapter)," dimensions=",g.w,"x",g.h,
         " frame_payload_bytes=",uint64_t(g.w)*g.h*4," cap=",s.cfg.cap," automatic=",automatic," hz=",hz," mode=",s.cfg.mode==Mode::x2?"X2":s.cfg.mode==Mode::preview?"preview":
         s.cfg.mode==Mode::real?"real_only":"capture_only"," qpc_hz=",qpcFrequency()," wgc_tick_ns=100");
     logRefresh(mon);
-    report("trace_requested=",s.cfg.trace," game_fps=unknown scanout=unknown");
+    report("trace_requested=",s.cfg.trace," marker_requested=",s.cfg.marker," clock_recovery=",s.cfg.clockRecovery," game_fps=unknown scanout=unknown");
     Worker worker(s,g);
     if((s.cfg.mode==Mode::x2||s.cfg.mode==Mode::preview)&&doubleRate(s.cfg.cap,hz)){
         worker.gpu=std::make_unique<Interop>();
@@ -585,7 +585,7 @@ void warpTest(unsigned width,unsigned height){
             data.find(",1,0,7,0,7,0,0,31")!=std::string::npos,"Trace attempt or ID fields");
     report("WARP trace capture/FG marker and CSV passed");
     auto& probe=trace.content;
-    probe.open(g);
+    probe.open(g,true);
     require(probe.enabled,"WARP content probe resources");
     auto imageA=g.texture(), imageB=g.texture(), imageG=g.texture();
     std::vector<uint32_t> colorPixels(g.w*g.h,0xff000000u);
@@ -610,6 +610,10 @@ void warpTest(unsigned width,unsigned height){
     require(mixed.pixels==ContentProbe::tiles*ContentProbe::tile*ContentProbe::tile&&
             mixed.mean(mixed.ab)==200&&mixed.mean(mixed.ag)==100&&mixed.mean(mixed.bg)==100&&
             std::string_view(mixed.category())=="distinct_sample","WARP content difference");
+    auto edge=probe.rows.back().edges;
+    require(edge.pixels==ContentProbe::edgeTiles*ContentProbe::tile*ContentProbe::tile&&
+            edge.mean(edge.ab)==200&&edge.mean(edge.ag)==100&&edge.mean(edge.bg)==100,
+            "WARP peripheral sample mismatch");
     auto endpoint=readSample(imageA.get(),33,2);
     require(endpoint.ag==0&&endpoint.mean(endpoint.bg)==200&&
             std::string_view(endpoint.category())=="near_endpoint_sample","WARP endpoint classification");
@@ -617,10 +621,11 @@ void warpTest(unsigned width,unsigned height){
     // Exercise the GUI log lifecycle twice in a private test directory.
     // The independent ZIP test covers decoding. Here check the actual
     // WARP payloads and isolation across two starts in the same process.
-    auto root=archive::reserve(std::filesystem::temp_directory_path(),GetCurrentProcessId());
+    auto root=archive::reserve(std::filesystem::temp_directory_path());
     beginSessionLog(root);
     auto first=sessionFolder;first+=".zip";
     report("warp_session_one");
+    reportFailure(FailureStage::session,-1);
     endSessionLog(true,trace.save());
     beginSessionLog(root);
     auto second=sessionFolder;second+=".zip";
@@ -629,7 +634,8 @@ void warpTest(unsigned width,unsigned height){
     auto full=archive::read(first,archive::maxPayload);
     auto plain=archive::read(second,archive::maxPayload);
     require(first!=second&&full.find("warp_session_one")!=std::string::npos&&
-            full.find("distinct_sample")!=std::string::npos&&
+            full.find("stop_error=session_failed hresult=-1")!=std::string::npos&&
+            full.find("unix_s=")==std::string::npos&&full.find("distinct_sample")!=std::string::npos&&
             full.find("budget_reason")!=std::string::npos&&full.find("present_hr")!=std::string::npos&&
             plain.find("warp_session_two")!=std::string::npos&&plain.find("warp_session_one")==std::string::npos&&
             plain.find(".csv")==std::string::npos,"WARP session ZIP contents");

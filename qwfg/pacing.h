@@ -15,7 +15,7 @@ struct CaptureEvidence {
     unsigned batch=0;
     bool jumped=false,interrupted=false;
 };
-struct Frame { Id id{}; Us source{}, arrival{}; bool trusted=true; CaptureEvidence capture{}; };
+struct Frame { Id id{}; Us source{}, arrival{}; bool trusted=true; CaptureEvidence capture{}; bool earlyClock=false; };
 enum class Kind {wait, real, mid, expired};
 enum class Admission {seed, pressure, cadence, refresh, budget, generate, stale};
 enum class Skip {none,replace,worker,credit,retry,cooldown,sequence,sourceFast,sourceSlow,
@@ -62,32 +62,50 @@ constexpr unsigned stableSamples=6;
 constexpr Us presentHistoryAge=250000;
 inline unsigned autoCap(unsigned hz){return std::clamp((hz+1)/2,20u,144u);}
 inline Us maxLead(Us step){return std::min<Us>(8000,step/2);}
+// QW bounded real-only allowance for coherent slightly early WGC stamps.
+inline Us earlyRealLead(Us step){return std::min<Us>(12000,maxLead(step)+3500);}
 inline bool inFocusEpoch(const Frame& f,Us since){return f.source>=since && f.arrival>=since;}
 inline bool hideIdle(Us last,Us now){return last && now-last>=250000;}
 struct Source {
     Us interval,last=0,target=0,accepted=0;
     Id serial=0;
     bool interrupted=false,trusted=true,jumped=false;
-    bool adaptive;
+    bool adaptive,clockRecovery;
+    bool earlyClock=false;
+    Us clockStamp=0,clockArrival=0;
+    unsigned clockRun=0;
     enum class Take {frame,invalid,limited};
     enum class Reject {none,zero,duplicate,backward,future,old};
     Reject reason=Reject::none;
     unsigned bad=0;
-    explicit Source(unsigned cap,bool dynamic=false):interval(period(cap)),adaptive(dynamic){}
-    void gap(){interrupted=true;target=0;}
+    explicit Source(unsigned cap,bool dynamic=false,bool recoverClock=false):interval(period(cap)),adaptive(dynamic),clockRecovery(dynamic&&recoverClock){}
+    void gap(){interrupted=true;target=0;clockStamp=clockArrival=0;clockRun=0;earlyClock=false;}
     Take reject(Reject why){
         reason=why;
+        if(clockRecovery){clockStamp=clockArrival=0;clockRun=0;earlyClock=false;}
         if(why!=Reject::duplicate && why!=Reject::backward && bad<3)++bad;
         return Take::invalid;
     }
     Take accept(Us stamp,Us now){
-        reason=Reject::none;jumped=false;
+        reason=Reject::none;jumped=earlyClock=false;
         // Never let a rejected timestamp poison the watermark or cap phase.
         if(stamp<=0)return reject(Reject::zero);
         if(stamp==last)return reject(Reject::duplicate);
         if(stamp<last)return reject(Reject::backward);
-        if(stamp>now+maxLead(interval))return reject(Reject::future);
+        const Us raw=stamp-clockStamp,host=now-clockArrival;
+        const bool coherent=clockRecovery&&clockStamp&&clockArrival&&raw>=interval*2/3&&host>=interval*2/3&&
+            raw<=adaptiveMaxSpan&&host<=adaptiveMaxSpan&&
+            std::max(raw,host)-std::min(raw,host)<=maxLead(interval);
+        if(stamp>now+maxLead(interval)){
+            if(!clockRecovery||clockRun<3||!coherent||stamp>now+earlyRealLead(interval))
+                return reject(Reject::future);
+            earlyClock=true; // retain original stamp, never interpolate this pair
+        }
         if(now-stamp>=maxAge(interval))return reject(Reject::old);
+        if(clockRecovery){
+            clockRun=coherent?std::min(3u,clockRun+1):1u;
+            clockStamp=stamp;clockArrival=now;
+        }
         last=stamp;
         if(target && stamp+interval/12<target)return Take::limited;
         // Only a confirmed break in accepted timestamps or a lost lease/focus
@@ -98,7 +116,7 @@ struct Source {
         interrupted=false;
         // A bounded lead is common on WGC. Plan checks the two clocks
         // together once there is a pair. Never rewrite either timestamp.
-        trusted=bad<3;
+        trusted=bad<3&&!earlyClock;
         bad=0;accepted=stamp;
         if(!target || stamp-target>=interval/2)target=stamp;
         target+=interval;
@@ -333,14 +351,14 @@ struct Plan {
     RealPhase phase{};
     BudgetRecovery recovery{};
     BudgetDecision decision{};
-    bool stable,a2,a21,a22,a23;
+    bool stable,a2,a21,a22,a23,clockRecovery;
     CadenceGuard cadenceGuard{};
     MixedCadence mixedCadence{};
     SpikeRecovery spikeRecovery{};
     Us guardFloor=0,guardAdvance=0,balancedShift=0;
-    explicit Plan(unsigned cap,unsigned hz,bool x2,bool dynamic=false,bool a1=false,bool fast=false,bool guarded=false,bool balanced=false,bool stutter=false):
+    explicit Plan(unsigned cap,unsigned hz,bool x2,bool dynamic=false,bool a1=false,bool fast=false,bool guarded=false,bool balanced=false,bool stutter=false,bool recoverClock=false):
         step(period(cap)),enabled(x2&&doubleRate(cap,hz)),adaptive(dynamic),
-        refreshSpan(hz?period(hz)*2:step),minMidGap(minPresentGap(hz)),stable(a1&&enabled&&dynamic),a2((fast||guarded||balanced||stutter)&&!stable&&enabled&&dynamic),a21(guarded&&a2),a22((balanced||stutter)&&a2),a23(stutter&&a2){}
+        refreshSpan(hz?period(hz)*2:step),minMidGap(minPresentGap(hz)),stable(a1&&enabled&&dynamic),a2((fast||guarded||balanced||stutter)&&!stable&&enabled&&dynamic),a21(guarded&&a2),a22((balanced||stutter)&&a2),a23(stutter&&a2),clockRecovery(dynamic&&recoverClock){}
     void reset(){
         phase={};recovery={};decision={};cadenceGuard={};mixedCadence={};spikeRecovery={};guardFloor=guardAdvance=balancedShift=0;last={};pending={};mid=creditMissing=afterMid=false;
         retry=cost=cool=sampleEnd=costAt=lastRealPresent=presentCost=presentAt=0;
@@ -394,7 +412,9 @@ struct Plan {
         if(++failures>=2)cool=now+std::max<Us>(100000,step*4);
     }
     Admission take(Frame f,Us now,bool workerFree){
-        if(stopped||!f.id||f.source<=0||f.source>now+maxLead(step)||
+        const bool earlyReal=clockRecovery&&f.earlyClock&&!f.trusted&&f.arrival>0&&f.arrival<=now&&
+            f.source>f.arrival+maxLead(step)&&f.source<=f.arrival+earlyRealLead(step);
+        if(stopped||!f.id||f.source<=0||(f.earlyClock&&!earlyReal)||(!earlyReal&&f.source>now+maxLead(step))||
            now-f.source>=maxAge(step)||
            f.id<=std::max(last.id,pending.id)||f.source<=std::max(last.source,pending.source))
             return Admission::stale;

@@ -47,6 +47,7 @@ struct Config {
     LUID luid;
     std::wstring adapter;
     bool reduced=false,paced=false,trace=false,stable=false,fastBudget=false,guardedCadence=false,balancedCadence=false,stutterRecovery=false;
+    bool clockRecovery=false,marker=false;
 };
 struct Average {
     uint64_t n=0;
@@ -73,10 +74,11 @@ std::ostream& operator<<(std::ostream& o,const Range& r){
 }
 struct Metrics {
     Cadence stamps,arrivals;
+    PresentGaps presentGaps;
     uint64_t notices=0,wakes=0,empty=0,multiple=0;
     Average handoff,dispatch,keyIn,keyOut,queue,fence,resultHost,requestCost,requestBudget;
     uint64_t drained=0,evaluated=0,unfocused=0,focusReset=0,idleHide=0,preFocus=0;
-    uint64_t duplicate=0,backward=0,zero=0,future=0,old=0,lead=0,untrusted=0,jumps=0;
+    uint64_t duplicate=0,backward=0,zero=0,future=0,old=0,lead=0,untrusted=0,jumps=0,earlyReal=0;
     uint64_t expiredCopy=0,lostFocus=0,seeds=0,expiredReal=0;
     std::array<uint64_t,size_t(Skip::count)> skip{};
     Range rawAge,rawDelta,arrivalDelta;
@@ -119,10 +121,11 @@ struct Session {
     Real newest;
     std::wstring status=L"Preparing capture";
     std::string error;
+    std::optional<int32_t> errorCode;
     explicit Session(Config c):cfg(std::move(c)){}
     bool running()const{return !stop.signaled();}
-    void fail(std::string e){
-        {std::lock_guard g(mutex);if(error.empty())error=std::move(e);}
+    void fail(std::string e,std::optional<int32_t> code={}){
+        {std::lock_guard g(mutex);if(error.empty()){error=std::move(e);errorCode=code;}}
         stop.set();
     }
     void state(const wchar_t* message){std::lock_guard g(mutex);status=message;}
@@ -132,7 +135,7 @@ struct Session {
     bool newer(){std::lock_guard g(mutex);return bool(newest);}
     template<class F> void protect(F fn){
         try{Apartment apt;fn();}
-        catch(const winrt::hresult_error& e){fail("Windows capture error "+std::to_string(int32_t(e.code())));}
+        catch(const winrt::hresult_error& e){fail("Windows capture error "+std::to_string(int32_t(e.code())),int32_t(e.code()));}
         catch(const std::exception& e){fail(e.what());}
         catch(...){fail("Unexpected session failure");}
     }
@@ -150,7 +153,7 @@ void summary(Session& s,Us start,const char* label){
         " raw_bins=",m.stamps," arrival_bins=",m.arrivals,
         " drained_extra=",m.drained," evaluated=",m.evaluated," focus_discard=",m.unfocused,
         " zero=",m.zero," duplicate=",m.duplicate," backward=",m.backward," future=",m.future," old=",m.old,
-        " lead_over_1ms=",m.lead," clock_real_only=",m.untrusted," source_gap=",m.jumps,
+        " lead_over_1ms=",m.lead," clock_real_only=",m.untrusted," clock_early_accepted=",m.earlyReal," source_gap=",m.jumps,
         " copy_expired=",m.expiredCopy," copy_focus_lost=",m.lostFocus,
         " focus_reset=",m.focusReset," idle_hide=",m.idleHide," pre_focus=",m.preFocus,
         " seeds=",m.seeds," expired_real=",m.expiredReal,
@@ -175,6 +178,9 @@ void summary(Session& s,Us start,const char* label){
         " skip_budget=",m.skip[size_t(Skip::budget)]," skip_clock=",m.skip[size_t(Skip::clock)],
         " skip_pacing=",m.skip[size_t(Skip::pacing)]," pacing_delayed_jobs=",m.paceDelayed,
         " skip_present_pressure=",m.skip[size_t(Skip::presentPressure)]," worker_recovery_probes=",m.budgetProbes,
+        " present_gap_samples=",m.presentGaps.total()," present_gap_p95_upper_us=",m.presentGaps.percentileUpper(95),
+        " present_gap_p99_upper_us=",m.presentGaps.percentileUpper(99)," present_gap_max_us=",m.presentGaps.worst,
+        " present_gap_over_100ms=",m.presentGaps.over100(),
         " short_present_gap_to_mid=",m.shortToMid," short_present_gap_to_real=",m.shortToReal,
         " [n/min/mean/max_ms] raw_age=",m.rawAge," raw_delta=",m.rawDelta," arrival_delta=",m.arrivalDelta,
         " [n/mean/peak_ms] drain=",m.drain," surface=",m.surface," context_enter=",m.waitContext,
@@ -442,7 +448,7 @@ void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
     cap.session.StartCapture();
     interval.readback(s.cfg.paced);
     HANDLE waits[]={s.stop.h.get(),closed->h.get(),arrived->h.get()};
-    Source source(s.cfg.cap,true);
+    Source source(s.cfg.cap,true,s.cfg.clockRecovery);
     Us lastKick=0,priorRaw=0,priorArrival=0,priorClose=0,priorWork=0;
     unsigned queued=0;
     auto kick=[&]{
@@ -517,7 +523,7 @@ void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
         g.validateSurface(tex.get());
         Us surfaceEnd=nowUs(),expiry=stamp+maxAge(source.interval);
         CopyTiming timing;
-        auto held=owned.publish(tex.get(),{source.serial,stamp,now,source.trusted,evidence},timing,expiry);
+        auto held=owned.publish(tex.get(),{source.serial,stamp,now,source.trusted,evidence,source.earlyClock},timing,expiry);
         // The private lease and its query are already ordered on the
         // same protected context. Keep WGC refs here until Close returns.
         Us closing=0;
@@ -534,7 +540,7 @@ void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
                     return;
                 }
                 ++m.accepted;m.age.add((now-stamp)/1e3);m.handoff.add((offer-now)/1e3);
-                m.lead+=stamp>now+1000;m.untrusted+=!source.trusted;
+                m.lead+=stamp>now+1000;m.untrusted+=!source.trusted;m.earlyReal+=source.earlyClock;
                 if(s.newest)++m.replaced;
                 s.newest=held;
             }

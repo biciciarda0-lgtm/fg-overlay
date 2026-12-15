@@ -245,7 +245,7 @@ int main(int argc,char** argv){
     std::istringstream lines(csv.str());std::string hdr,data;
     std::getline(lines,hdr);std::getline(lines,data);
     CHECK(std::count(hdr.begin(),hdr.end(),',')==std::count(data.begin(),data.end(),','));
-    CHECK(data.ends_with(",62500,63200,61000,250,500,50,1,1,0"));
+    CHECK(data.ends_with(",62500,63200,61000,250,500,50,1,1,0,1,0"));
     CHECK(stutter.action(1000000,0)==Kind::real);
     stutter.result(Kind::real,Draw::ok,1000500);
     stutter.spikeRecovery.peak=2000;

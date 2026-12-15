@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <array>
-#include <chrono>
+#include <random>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -18,11 +18,11 @@ namespace fs=std::filesystem;
 inline constexpr char const* members[]={"qwfg.log","qwfg-phase.csv","qwfg-trace.csv","qwfg-content.csv"};
 inline constexpr size_t maxPayload=32u*1024*1024;
 inline void check(bool ok){if(!ok)throw std::runtime_error("Session archive verification failed");}
-inline fs::path reserve(const fs::path& root,uint64_t pid){
+inline fs::path reserve(const fs::path& root){
     fs::create_directories(root);
-    auto clock=std::chrono::system_clock::now().time_since_epoch();
-    auto stamp=std::chrono::duration_cast<std::chrono::microseconds>(clock).count();
-    auto prefix="QWFG-"+std::to_string(stamp)+"-"+std::to_string(pid)+"-";
+    // Opaque local reservation, without wall-clock or process identifiers.
+    std::random_device rng;
+    auto prefix="QWFG-"+std::to_string(rng())+"-"+std::to_string(rng())+"-";
     for(unsigned i=0;i<1024;++i){
         auto dir=root/(prefix+std::to_string(i));
         auto zip=dir;zip+=".zip";

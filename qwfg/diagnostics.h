@@ -17,6 +17,31 @@ constexpr unsigned nextHudMode(unsigned current,bool direct){
     return direct?(current==2?0u:2u):(current+1)%3;
 }
 
+// Fixed, allocation-free successful Present completion-gap histogram.
+// This is a host metric, not physical refresh/scanout.
+struct PresentGaps {
+    static constexpr std::array<Us,12> upper{4000,7000,10000,14000,17000,20000,25000,34000,50000,67000,100000,200000};
+    std::array<uint64_t,upper.size()+1> counts{};
+    Us worst=0;
+    void add(Us dt){
+        if(dt<=0)return;
+        auto pos=std::lower_bound(upper.begin(),upper.end(),dt);
+        ++counts[size_t(pos-upper.begin())];
+        worst=std::max(worst,dt);
+    }
+    uint64_t total()const{uint64_t n=0;for(auto x:counts)n+=x;return n;}
+    Us percentileUpper(unsigned pct)const{
+        const auto n=total();
+        if(!n||!pct||pct>100)return 0;
+        auto rank=(n*pct+99)/100;
+        for(size_t i=0;i<counts.size();++i){
+            if(rank<=counts[i])return i<upper.size()?upper[i]:worst;
+            rank-=counts[i];
+        }
+        return worst;
+    }
+    uint64_t over100()const{return counts[11]+counts[12];}
+};
 struct Cadence {
     std::array<uint64_t,7> counts{};
     void add(Us dt){

@@ -1,44 +1,40 @@
-# QWFG 1.1.0 Alpha 2.3 · experimental Windows x64 prototype
+# QWFG 1.2.0 · Windows x64 development release
 
-Choose **System WGC**, **Auto**, **X2 / Game overlay / Native** and select one timing mode.
+This release starts from the known Alpha 2.3 pacing baseline, not the
+2.4–2.6 or 3.x experiments. The default reference mode remains conservative;
+it is not a claim of stable production quality.
 
 | Selector | Behavior |
 |---|---|
-| X2 timing / Legacy | Default A1.1 control |
-| X2 stable / Alpha 1.1 | Unchanged cadence-confirmed real phase |
-| X2 adaptive / Alpha 2 | Unchanged A2 control |
-| X2 cadence / Alpha 2.1 | A2 with a recent-arrival deadline guard |
-| X2 balanced / Alpha 2.2 | Mixed-cadence recognition and balanced midpoint scheduling |
-| X2 stutter / Alpha 2.3 | A2.2 timing + bounded worker-spike recovery |
+| X2 reference / 2.3 | Original 2.3 scheduling and rejection policy (default) |
+| X2 QW / Clock | 2.3 scheduling with a bounded coherent WGC clock allowance |
+| Older timing selectors | Historical controls, unchanged |
 
-For the new patch choose **X2 stutter / Alpha 2.3**. Compare with **X2 balanced / Alpha 2.2**. All older selectors remain available. Test in-game 30 FPS then uncapped at the same location, using
-System WGC + trace and Native first. Stop between runs; send each session ZIP.
-The new mode retains A2.2 timing. After a proven cheap worker history,
-one bounded recovery probe may resume optional work earlier after an
-isolated cost spike, without extending its deadline or bypassing credit,
-clock or sequence checks. Missing source frames cannot be reconstructed
-on time after a stall. The existing phase trace adds producer observations
-to help distinguish source delivery from producer processing. Physical
-scanout and game FPS remain unmeasured.
-No new capture API, engine, or log files were added.
+QW Clock requires three coherent input samples before permitting a modest
+positive timestamp lead above the original limit, capped at 12 ms. Such
+frames are real-only, retaining the original timestamp and deadline; neither
+neighboring interpolation pair may use an untrusted frame. Cold, duplicate,
+backwards, implausibly early, and stale frames stay rejected. Focus and
+capture gaps withdraw the extra allowance. The normal clock-valid path is
+unchanged. This is not a prediction of improved hardware FPS.
 
-Stop between runs. F10 remains available. Half FG is a separate manual
-choice. Capture only, Real only and refresh fallback ignore X2 timing.
-The Alpha 2 change concerns the worker budget. It keeps capture, shader,
-keyed mutex, fence and engine behavior intact.
-
-In short, unmatched shader-on Minecraft sessions with trace, A1.1 Stable
-had 33.9% FG/real and 53.3% budget skips, versus 70.9% and 22.2% for
-Legacy. These rates motivated a Legacy control. The missing detailed
-System Stable trace prevents attributing losses to a specific stage.
-Neither the Half nor the trace-off comparison isolated a causal effect.
+For a controlled A/B, select **X2 / Game overlay / Native**, **Auto**,
+**System WGC + trace** (no visible marker). Compare the reference and QW
+modes at the same location and in-game FPS limit (30, then uncapped) for
+50–60 seconds each. Stop capture between runs. The existing optional
+marker modes remain available for external optical analysis. The new
+marker-free trace additionally reports sparse edge tile RGB differences.
+Normal non-trace capture still does not read back images. All sessions now
+include a fixed-memory histogram of successful Present completion gaps:
+sample count, p95/p99 bucket upper estimates, actual worst gap and count
+above 100 ms. These are host observations, not physical scanout or game FPS.
 
 ### Collect one session
 
 Start capture from a writable directory. On stop, look beside the EXE
-under **logs/** for `QWFG-<Unix microseconds>-<PID>-<counter>.zip`.
+under **logs/** for `QWFG-<random>-<random>-<counter>.zip`.
 The app reserves a unique folder first. A session without output trace
-contains only `qwfg.log`. Choose **System WGC + trace and marker** with
+contains only `qwfg.log`. Choose **System WGC + trace** with
 output for `qwfg-phase.csv`, `qwfg-trace.csv` and `qwfg-content.csv`
 in the same ZIP. The new fields and gates are in ARCHITECTURE.md.
 Old GUI logs and CSVs remain untouched. The offline benchmark retains
@@ -288,3 +284,8 @@ Start with the same cap and resolution in Capture only, Real only, then X2. Keep
 - `pending_seen` counts arrivals evaluated with a pending ticket. A stale candidate leaves it intact (`pending_kept`). Actual replacements (`replaced_real`) split into `replace_mid_pending`, `replace_after_mid` and `replace_real_only`. The overlapping subsets `replace_missing_credit` and `replace_expired` indicate missing permission or an already expired ticket. Mailbox replacements happen upstream.
 
 See [TESTS.md](TESTS.md) for the offline benchmark, manual A/B procedure and log sharing. [ARCHITECTURE.md](ARCHITECTURE.md) describes synchronization, limitations and the upstream fix. The wrapper and adapted LarpFG code are MIT licensed. ZeroFG and Vulkan headers use Apache-2.0. See LICENSE, NOTICE and licenses/.
+
+
+### Security-only privacy baseline
+
+Session ZIP names use opaque random reservation IDs, not the local clock or process ID. The legacy trace PID column is retained as zero for analysis compatibility. Absolute wall-clock timestamps and raw exception strings are not persisted; the UI may show technical errors locally, and log errors contain fixed stage labels plus numeric Windows codes where available. GPU model/driver, resolution, timings, relative/monotonic counters and frame statistics remain diagnostic data. Do not publish diagnostic archives without inspecting them. No automatic log upload is implemented.

@@ -73,6 +73,13 @@ template<class... T> void report(const T&... fields) {
         file<<bytes<<std::endl;
     }
 }
+// Persist only a fixed stage label and numeric OS error, never exception text.
+enum class FailureStage {session,command};
+void reportFailure(FailureStage stage,std::optional<int32_t> code={}) {
+    const char* name=stage==FailureStage::session?"stop_error=session_failed":"error=command_failed";
+    if(code)report(name," hresult=",*code);
+    else report(name);
+}
 void require(bool condition, const std::string& message) {
     if (!condition) throw std::runtime_error(message);
 }
@@ -742,7 +749,7 @@ void openLog(const char* name){
 // GUI sessions are serialized by App. report() also runs on the UI thread.
 void beginSessionLog(const std::filesystem::path& root){
     std::lock_guard guard(logMutex);
-    sessionFolder=qw::archive::reserve(root,GetCurrentProcessId());
+    sessionFolder=qw::archive::reserve(root);
     file.clear();
     file.open(sessionFolder/"qwfg.log",std::ios::binary);
     require(file.good(),"Cannot create session log under logs");
@@ -767,7 +774,7 @@ void endSessionLog(bool trace,bool saved){
 int command(int argc,char** argv){
     try {
         if(argc==2 && argv[1]=="--help"sv){
-            report("QWFG 1.1.0 Alpha 2.3 | --list-adapters | --self-test | --warp-test | --benchmark [--adapter N] [--720p | --1080p] [--smoke] [--software] [--reduced]");
+            report("QWFG 1.2.0 | --list-adapters | --self-test | --warp-test | --benchmark [--adapter N] [--720p | --1080p] [--smoke] [--software] [--reduced]");
             return 0;
         }
         if(argc==2 && argv[1]=="--self-test"sv){selfTest();return 0;}
@@ -780,14 +787,17 @@ int command(int argc,char** argv){
         Options o=bench?parse(argc-1,argv+1):parse(argc,argv);
         require(!bench||!o.list,"Unexpected list flag");
         openLog("qwfg-benchmark.log");
-        report("QWFG 1.1.0 Alpha 2.3 offline | ReallyZero 1.3.0 + cleanup barrier | unix_s=",
-               std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()));
+        report("QWFG 1.2.0 offline | ReallyZero 1.3.0 + cleanup barrier | privacy_log=1");
         Bench test;
         test.open();
         if(test.select(o)){test.prepare(o);test.run(o.smoke);}
         require(file.good(),"Failed writing benchmark log");
         return 0;
-    }catch(const std::exception& e){report("ERROR ",e.what());return 1;}
+    }
+#ifdef _WIN32
+    catch(const winrt::hresult_error& e){reportFailure(FailureStage::command,int32_t(e.code()));return 1;}
+#endif
+    catch(const std::exception&){reportFailure(FailureStage::command);return 1;}
 }
 #ifdef _WIN32
 int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int){

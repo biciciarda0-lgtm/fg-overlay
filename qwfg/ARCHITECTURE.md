@@ -1,4 +1,21 @@
-# QWFG 1.1.0 Alpha 2 · budget and logging
+# QWFG 1.2.0 · architecture
+
+## 1.2.0: isolated clock and diagnostic changes
+
+- QW Clock changes only the opt-in source/admission clock gate; all 2.3
+  worker budget, fence, keyed-mutex, credit, cadence and expiry mechanics
+  remain intact. Early accepted frames preserve the original WGC timestamp
+  and are marked untrusted; interpolation is not permitted on either pair.
+- `qw_clock_replay` tests coherent recovery, cold/invalid/reset rejection,
+  real deadlines and untrusted neighbors; it also checks the histogram
+  percentile and >100 ms accounting. Synthetic replays are not real FPS.
+- Successful Present completion gaps exclude reset-to-first-frame pauses.
+  p95/p99 values are upper bounds from fixed bins in microseconds, and
+  max is the actual observed gap. No inference about scanout is made.
+- Marker-free trace uses the five prior center tiles plus four 16x16 tiles
+  at the edge midpoints, at the old 500 ms sampling interval. No image bytes
+  are persisted; only aggregate RGB differences. Distinctness is not a
+  quality score. WARP tests the edge and center sample counts and values.
 
 ## What A2 changes
 
