@@ -1,4 +1,4 @@
-# QWFG 1.1.0 Alpha 3.0 · experimental Windows x64 prototype
+# QWFG 1.1.0 Alpha 3.1 · experimental Windows x64 prototype
 
 Choose **System WGC**, **Auto**, **X2 / Game overlay / Native** and select one timing mode.
 
@@ -10,6 +10,23 @@ Choose **System WGC**, **Auto**, **X2 / Game overlay / Native** and select one t
 | X2 cadence / Alpha 2.1 | A2 with a recent-arrival deadline guard |
 | X2 balanced / Alpha 2.2 | Mixed-cadence recognition and balanced midpoint scheduling |
 | X2 stutter / Alpha 2.3 | A2.2 timing + bounded worker-spike recovery |
+| X2 recovery / Alpha 3.1 | A2.3 plus evidence-gated load recovery (experimental) |
+
+### Alpha 3.1 budget experiment
+
+Compare **X2 stutter / Alpha 2.3** with **X2 recovery / Alpha 3.1** using
+the same three-buffer **System WGC** capture mode, Native and Auto. Alpha
+3.1 adds an optional recovery attempt after a measured budget overrun.
+It keeps existing Alpha 2.3 probes, real-frame priority, original cutoff,
+current credit and worker-free requirements. It does not speed up a GPU
+job, increase the deadline, infer missing source frames or guarantee X2.
+In overload it may deliberately continue presenting only real frames.
+
+The new `load_probe` phase reason and `a31_load_probes` stop counter
+distinguish the new admissions. The existing `worker_recovery_probes`
+total includes them. No new CSV or output files. Buffered WGC remains an
+opt-in control, not the preferred setting. No measured hardware improvement
+is claimed; see TESTS.md for controlled comparisons.
 
 ### Alpha 3.0 capture experiment
 
@@ -23,8 +40,8 @@ Buffered requests four capture buffers, drains at most four frames per wake
 and evaluates only the last one. It can absorb a short producer delay at the
 cost of an extra WGC buffer and potentially more discards, drain time or
 latency. It cannot restore missing deliveries. Frame Close still runs on the
-capture thread and may stall the next capture. Timing, worker budgets,
-interpolation and output settings are unchanged. No hardware benefit has
+capture thread and may stall the next capture. Changing the capture option does not itself change timing, worker budgets,
+interpolation or output settings. No hardware benefit has
 been established. See [TESTS.md](TESTS.md) for matched comparisons.
 
 Stop between runs. F10 remains available. Half FG is a separate manual
