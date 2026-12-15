@@ -46,7 +46,7 @@ struct Config {
     unsigned cap;
     LUID luid;
     std::wstring adapter;
-    bool reduced=false,paced=false,trace=false,stable=false,fastBudget=false,guardedCadence=false,balancedCadence=false;
+    bool reduced=false,paced=false,trace=false,stable=false,fastBudget=false,guardedCadence=false,balancedCadence=false,stutterRecovery=false;
 };
 struct Average {
     uint64_t n=0;
@@ -443,13 +443,14 @@ void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
     interval.readback(s.cfg.paced);
     HANDLE waits[]={s.stop.h.get(),closed->h.get(),arrived->h.get()};
     Source source(s.cfg.cap,true);
-    Us lastKick=0,priorRaw=0,priorArrival=0;
+    Us lastKick=0,priorRaw=0,priorArrival=0,priorClose=0,priorWork=0;
     unsigned queued=0;
     auto kick=[&]{
         auto t=nowUs();g.ctx->Flush();lastKick=nowUs();
         s.count([&](Metrics& m){m.captureFlush.add((lastKick-t)/1e3);});
     };
     while(s.running()){
+        Us waitStart=nowUs();
         DWORD r=WaitForMultipleObjects(3,waits,FALSE,500);
         if(r==WAIT_TIMEOUT)continue;
         if(r==WAIT_OBJECT_0)break;
@@ -466,6 +467,7 @@ void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
         auto notices=arrived->count.load();
         if(!f){
             s.count([&](Metrics& m){m.notices=notices;++m.wakes;++m.empty;});
+            // Preserve the last nonempty producer iteration for attribution.
             continue;
         }
         Us drainedAt=nowUs();
@@ -474,7 +476,11 @@ void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
         bool active=focused(s.cfg.target);
         Us stamp=active?wgcUs(f.SystemRelativeTime().count()):0;
         Us now=nowUs();
+        CaptureEvidence evidence{stamp>0&&priorRaw?stamp-priorRaw:0,
+            active&&priorArrival?now-priorArrival:0,drainStart-waitStart,priorClose,priorWork,
+            drainedAt-drainStart,drained,false,source.interrupted};
         auto decision=active?source.accept(stamp,now):Source::Take::invalid;
+        evidence.jumped=active&&source.jumped;
         s.count([&](Metrics& m){
             m.notices=notices;++m.wakes;m.multiple+=drained>1;
             m.captured+=drained;m.drained+=drained-1;m.drain.add((drainedAt-drainStart)/1e3);
@@ -500,7 +506,10 @@ void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
         });
         priorRaw=stamp>0?stamp:0;priorArrival=active?now:0;
         if(!active)source.gap();
-        if(decision!=Source::Take::frame){f.Close();continue;}
+        if(decision!=Source::Take::frame){
+            Us closeStart=nowUs();f.Close();Us end=nowUs();
+            priorClose=end-closeStart;priorWork=end-drainStart;continue;
+        }
         Us surfaceStart=nowUs();
         auto access=f.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
         com_ptr<ID3D11Texture2D> tex;
@@ -508,7 +517,7 @@ void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
         g.validateSurface(tex.get());
         Us surfaceEnd=nowUs(),expiry=stamp+maxAge(source.interval);
         CopyTiming timing;
-        auto held=owned.publish(tex.get(),{source.serial,stamp,now,source.trusted},timing,expiry);
+        auto held=owned.publish(tex.get(),{source.serial,stamp,now,source.trusted,evidence},timing,expiry);
         // The private lease and its query are already ordered on the
         // same protected context. Keep WGC refs here until Close returns.
         Us closing=0;
@@ -535,6 +544,7 @@ void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
             tex=nullptr;access=nullptr;f.Close();
         });
         Us copied=nowUs();
+        priorClose=copied-closing;
         s.count([&](Metrics& m){
             m.surface.add((surfaceEnd-surfaceStart)/1e3);
             m.waitContext.add(timing.enter/1e3);m.queryCall.add(timing.query/1e3);
@@ -547,6 +557,7 @@ void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
         if(!held){
             if(!timing.expired&&copied-lastKick>50000)kick();
         }else if(s.cfg.mode==Mode::captureOnly && ++queued==4){kick();queued=0;}
+        priorWork=nowUs()-drainStart;
     }
 }
 #include "interop.inl"
