@@ -75,7 +75,7 @@ struct PhaseTrace {
         auto& r=rows.back();
         if(credit){r.creditWait+=end-begin;return;}
         // Only count the real-only part of a wait as deliberate hold.
-        Us deliberate=p.mid?0:std::max<Us>(0,std::min(end,p.realDue)-
+        Us deliberate=p.mid?0:std::max<Us>(0,std::min(end,p.realWake())-
                                            std::max({begin,p.pending.source,p.retry}));
         r.held+=deliberate;
         r.otherWait+=end-begin-deliberate;

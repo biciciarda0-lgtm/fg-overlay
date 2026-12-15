@@ -59,10 +59,11 @@ struct Trace {
         matches+=row.match!=0;
     }
     void csv(std::ostream& out)const{
+        // Retain legacy CSV column shape; pid is always zero, never an OS PID.
         out<<"pid,chain_token,qpc_hz,begin_qpc,end_qpc,b_id,kind,token,present_hr,success,id_hr,present_id,"
               "stats_hr,os_present_id,os_refresh,os_sync_qpc,matched_token\n";
         for(auto& r:rows){
-            out<<GetCurrentProcessId()<<','<<chainToken<<','<<qpcFrequency()<<','<<r.begin<<','<<r.end<<','
+            out<<0<<','<<chainToken<<','<<qpcFrequency()<<','<<r.begin<<','<<r.end<<','
                <<(r.token+1)/2<<','<<((r.token&1)?"FG":"capture")<<','<<r.token<<','<<r.result<<','<<(r.result==S_OK)<<',';
             if(r.result==S_OK)out<<r.idResult;
             out<<',';

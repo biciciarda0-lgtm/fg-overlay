@@ -264,10 +264,11 @@ struct Hud {
 void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
     bool show=s.cfg.mode!=Mode::captureOnly;
     Plan p(s.cfg.cap,hz,worker.gpu!=nullptr,true,s.cfg.stable,s.cfg.fastBudget,s.cfg.guardedCadence,s.cfg.balancedCadence,s.cfg.stutterRecovery);
+    p.rescueAfterMid=p.a23&&s.cfg.rescueAfterMid;
     auto* slots=display.trace?&display.trace->phase:nullptr;
-    report("x2_timing=",p.a23?"stutter_alpha23":p.a22?"balanced_alpha22":p.a21?"cadence_alpha21":p.a2?"adaptive_alpha2":p.stable?"stable_alpha11":p.enabled?"legacy":"off",
+    report("x2_timing=",p.rescueAfterMid?"real_rescue_alpha3":p.a23?"stutter_alpha23":p.a22?"balanced_alpha22":p.a21?"cadence_alpha21":p.a2?"adaptive_alpha2":p.stable?"stable_alpha11":p.enabled?"legacy":"off",
            " phase_limit_us=",p.stable?RealPhase::limit:0," physical_scanout=unknown");
-    unsigned earlyProbes=0,guardClamps=0,balancedShifts=0,spikeProbes=0;
+    unsigned earlyProbes=0,guardClamps=0,balancedShifts=0,spikeProbes=0,rescueEligible=0,rescueEarlyDraw=0,rescueEarlySubmit=0;
     Real previous,current;
     winrt::handle timer(CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS));
     Us start=nowUs(),lastReport=start,lastSuccess=0,nextCheck=0,lastHud=start;
@@ -403,8 +404,14 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                 auto end=nowUs();
                 if(result==Draw::ok||result==Draw::drawing)p.samplePresent(end-drawStart,end);
                 if(slots)slots->draw(mid,result,submit,end,p.afterMid);
+                const bool rescueWindow=!mid&&p.rescueAfterMid&&p.realWake()<p.realDue;
+                const bool earlyRescue=rescueWindow&&drawStart<p.realDue;
+                const bool earlyRescueSubmit=rescueWindow&&submit>0&&submit<p.realDue;
                 p.result(kind,result,end);
                 if(result==Draw::ok){
+                    if(mid&&p.realWake()<p.realDue)++rescueEligible;
+                    if(earlyRescue)++rescueEarlyDraw;
+                    if(earlyRescueSubmit)++rescueEarlySubmit;
                     lastSuccess=end;
                     auto source=mid?(current->frame.source+previous->frame.source)/2:current->frame.source;
                     s.count([&](Metrics& m){
@@ -449,6 +456,8 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
     if(p.a21)report("a21_deadline_clamps=",guardClamps);
     if(p.a22)report("a22_deadline_clamps=",guardClamps," a22_balanced_adjustments=",balancedShifts);
     if(p.a23)report("a23_spike_probes=",spikeProbes);
+    if(p.rescueAfterMid)report("alpha3_rescue_eligible=",rescueEligible," alpha3_rescue_early_draw_ok=",rescueEarlyDraw,
+        " alpha3_rescue_trace_early_submit=",rescueEarlySubmit);
     if(end>lastReport)intervalLog(Sample(s.snapshot(),lastReportMetrics,end-lastReport),s.hud.load());
 }
 
@@ -469,7 +478,7 @@ void runSession(Session& s){
     bool automatic=s.cfg.cap==0;
     if(automatic)s.cfg.cap=autoCap(hz?hz:120);
     s.count([&](Metrics& m){m.hz=hz;m.frameBytes=uint64_t(g.w)*g.h*4;});
-    report("QWFG 1.1.0 Alpha 2.3 start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
+    report("QWFG 1.1.0 Alpha 3 start privacy_log=1",
         " adapter=",winrt::to_string(s.cfg.adapter)," dimensions=",g.w,"x",g.h,
         " frame_payload_bytes=",uint64_t(g.w)*g.h*4," cap=",s.cfg.cap," automatic=",automatic," hz=",hz," mode=",s.cfg.mode==Mode::x2?"X2":s.cfg.mode==Mode::preview?"preview":
         s.cfg.mode==Mode::real?"real_only":"capture_only"," qpc_hz=",qpcFrequency()," wgc_tick_ns=100");
@@ -617,10 +626,11 @@ void warpTest(unsigned width,unsigned height){
     // Exercise the GUI log lifecycle twice in a private test directory.
     // The independent ZIP test covers decoding. Here check the actual
     // WARP payloads and isolation across two starts in the same process.
-    auto root=archive::reserve(std::filesystem::temp_directory_path(),GetCurrentProcessId());
+    auto root=archive::reserve(std::filesystem::temp_directory_path());
     beginSessionLog(root);
     auto first=sessionFolder;first+=".zip";
     report("warp_session_one");
+    reportFailure(FailureStage::session,-1);
     endSessionLog(true,trace.save());
     beginSessionLog(root);
     auto second=sessionFolder;second+=".zip";
@@ -629,7 +639,8 @@ void warpTest(unsigned width,unsigned height){
     auto full=archive::read(first,archive::maxPayload);
     auto plain=archive::read(second,archive::maxPayload);
     require(first!=second&&full.find("warp_session_one")!=std::string::npos&&
-            full.find("distinct_sample")!=std::string::npos&&
+            full.find("stop_error=session_failed hresult=-1")!=std::string::npos&&
+            full.find("unix_s=")==std::string::npos&&full.find("distinct_sample")!=std::string::npos&&
             full.find("budget_reason")!=std::string::npos&&full.find("present_hr")!=std::string::npos&&
             plain.find("warp_session_two")!=std::string::npos&&plain.find("warp_session_one")==std::string::npos&&
             plain.find(".csv")==std::string::npos,"WARP session ZIP contents");

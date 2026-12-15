@@ -1,4 +1,12 @@
-# QWFG 1.1.0 Alpha 2 · budget and logging
+# QWFG 1.1.0 Alpha 3 · A2.3 restart
+
+## Alpha 3: bounded real wake experiment
+
+Separate opt-in mode: after a successful midpoint, use one earlier coherent successful real pair to predict the next arrival. If the original real target is within 0–2 ms after that prediction, choose a wake 1 ms before it, subject to source stamp, successful midpoint completion plus minimum gap, and original cutoff. The original real target remains the trace and recovery-accounting reference. Thus the advance is at most 3 ms and cannot change the current worker cutoff or budget. No rescue occurs after a newer capture has been queued. Existing actual-credit, freshness, expiry and focus gates remain authoritative. A faster real may affect subsequent native credit; hardware impact is unknown.
+
+Log `x2_timing=real_rescue_alpha3` identifies the new arm. Session counters `alpha3_rescue_eligible`, `alpha3_rescue_early_draw_ok` and `alpha3_rescue_trace_early_submit` distinguish a qualifying wake, an early host draw that succeeds, and a trace-confirmed early submission. None implies physical scanout.
+
+## Historical Alpha 2–2.3 design
 
 ## What A2 changes
 

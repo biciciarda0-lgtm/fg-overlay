@@ -1,4 +1,6 @@
-# QWFG 1.1.0 Alpha 2.3 · experimental Windows x64 prototype
+# QWFG 1.1.0 Alpha 3 · experimental Windows x64 prototype
+
+This is a restart from the Alpha 2.3 baseline, not the earlier Alpha 3.0 capture experiment. Alpha 2.4–2.6 pacing and interop changes are not included. The existing privacy hardening is retained.
 
 Choose **System WGC**, **Auto**, **X2 / Game overlay / Native** and select one timing mode.
 
@@ -9,11 +11,14 @@ Choose **System WGC**, **Auto**, **X2 / Game overlay / Native** and select one t
 | X2 adaptive / Alpha 2 | Unchanged A2 control |
 | X2 cadence / Alpha 2.1 | A2 with a recent-arrival deadline guard |
 | X2 balanced / Alpha 2.2 | Mixed-cadence recognition and balanced midpoint scheduling |
-| X2 stutter / Alpha 2.3 | A2.2 timing + bounded worker-spike recovery |
+| X2 stutter / Alpha 2.3 | A2.2 timing + bounded worker-spike recovery (unchanged reference) |
+| X2 real rescue / Alpha 3 | Experimental post-midpoint real wake correction |
 
-For the new patch choose **X2 stutter / Alpha 2.3**. Compare with **X2 balanced / Alpha 2.2**. All older selectors remain available. Test in-game 30 FPS then uncapped at the same location, using
+For this experiment choose **X2 real rescue / Alpha 3**. Compare directly with **X2 stutter / Alpha 2.3**. All older selectors remain available. The default is unchanged (Legacy). Test in-game 30 FPS then uncapped at the same location, using
 System WGC + trace and Native first. Stop between runs; send each session ZIP.
-The new mode retains A2.2 timing. After a proven cheap worker history,
+Alpha 3 preserves A2.3 admission, worker budgets and original real deadline. After a successful midpoint it may wake the real up to 3 ms earlier if the previous coherent pair predicts a near collision. No credit or freshness check is bypassed. In 28 modeled historical windows both arms produced identical real/FG counts; no hardware improvement is claimed. The session log reports eligible tickets, early successful draws and traced early Present submissions.
+
+The Alpha 2.3 baseline retains A2.2 timing. After a proven cheap worker history,
 one bounded recovery probe may resume optional work earlier after an
 isolated cost spike, without extending its deadline or bypassing credit,
 clock or sequence checks. Missing source frames cannot be reconstructed
@@ -36,7 +41,7 @@ Neither the Half nor the trace-off comparison isolated a causal effect.
 ### Collect one session
 
 Start capture from a writable directory. On stop, look beside the EXE
-under **logs/** for `QWFG-<Unix microseconds>-<PID>-<counter>.zip`.
+under **logs/** for `QWFG-<random>-<random>-<counter>.zip`.
 The app reserves a unique folder first. A session without output trace
 contains only `qwfg.log`. Choose **System WGC + trace and marker** with
 output for `qwfg-phase.csv`, `qwfg-trace.csv` and `qwfg-content.csv`
@@ -288,3 +293,8 @@ Start with the same cap and resolution in Capture only, Real only, then X2. Keep
 - `pending_seen` counts arrivals evaluated with a pending ticket. A stale candidate leaves it intact (`pending_kept`). Actual replacements (`replaced_real`) split into `replace_mid_pending`, `replace_after_mid` and `replace_real_only`. The overlapping subsets `replace_missing_credit` and `replace_expired` indicate missing permission or an already expired ticket. Mailbox replacements happen upstream.
 
 See [TESTS.md](TESTS.md) for the offline benchmark, manual A/B procedure and log sharing. [ARCHITECTURE.md](ARCHITECTURE.md) describes synchronization, limitations and the upstream fix. The wrapper and adapted LarpFG code are MIT licensed. ZeroFG and Vulkan headers use Apache-2.0. See LICENSE, NOTICE and licenses/.
+
+
+### Security-only privacy baseline
+
+Session ZIP names use opaque random reservation IDs, not the local clock or process ID. The legacy trace PID column is retained as zero for analysis compatibility. Absolute wall-clock timestamps and raw exception strings are not persisted; the UI may show technical errors locally, and log errors contain fixed stage labels plus numeric Windows codes where available. GPU model/driver, resolution, timings, relative/monotonic counters and frame statistics remain diagnostic data. Do not publish diagnostic archives without inspecting them. No automatic log upload is implemented.

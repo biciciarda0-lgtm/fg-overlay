@@ -1,4 +1,10 @@
-# QWFG 1.1.0 Alpha 2.3 · validation
+# QWFG 1.1.0 Alpha 3 · validation
+
+## Alpha 3 restart experiment
+
+A2.3 remains a selectable reference; no A2.4–2.6 pacing changes are carried over. Synthetic narrow-collision replay preserved one real and one midpoint (3→4 real, 2→3 FG), with one additional gap below 8 ms. Regular 48/30 FPS model output remained identical. Boundary, slow midpoint, credit, replacement, expiry and reset checks passed locally. In 28 normalized A2.3 log windows (4,904 inputs; missing worker costs estimated by each window median, fixed 0.5 ms draw), both arms modeled 4,724 real and 4,206 generated submissions, 180 replacements and 215 budget skips. No performance gain established. Wider experimental thresholds produced more short gaps; keep the original 3 ms maximum advance. Do not infer hardware FPS or scanout from these model results. Compare the two timing selectors in the same game scene, using System WGC + trace and marker, Native, Auto.
+
+## Historical Alpha 2.3 validation
 
 ## Alpha 2.3 bounded worker recovery
 

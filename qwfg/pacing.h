@@ -337,6 +337,8 @@ struct Plan {
     CadenceGuard cadenceGuard{};
     MixedCadence mixedCadence{};
     SpikeRecovery spikeRecovery{};
+    bool rescueAfterMid=false;
+    Us priorSpan=0,midEnd=0;
     Us guardFloor=0,guardAdvance=0,balancedShift=0;
     explicit Plan(unsigned cap,unsigned hz,bool x2,bool dynamic=false,bool a1=false,bool fast=false,bool guarded=false,bool balanced=false,bool stutter=false):
         step(period(cap)),enabled(x2&&doubleRate(cap,hz)),adaptive(dynamic),
@@ -344,6 +346,7 @@ struct Plan {
     void reset(){
         phase={};recovery={};decision={};cadenceGuard={};mixedCadence={};spikeRecovery={};guardFloor=guardAdvance=balancedShift=0;last={};pending={};mid=creditMissing=afterMid=false;
         retry=cost=cool=sampleEnd=costAt=lastRealPresent=presentCost=presentAt=0;
+        priorSpan=midEnd=0;
         probeDelay=transientRetry;overBudget=recoveryProbe=false;
         healthyCost=sampleBudget=0;healthyRun=0;
         failures=backoff=0;midDelayed=false;
@@ -565,6 +568,16 @@ struct Plan {
         if(!stable)realDue=std::max(now,pending.source);
     }
     void grant(){creditMissing=false;}
+    // Only after a successful midpoint. Keep the admitted deadline for
+    // recovery accounting and leave the worker window completely intact.
+    Us realWake()const{
+        if(!a23||!rescueAfterMid||!afterMid||!priorSpan)return realDue;
+        const Us next=pending.arrival+priorSpan;
+        const Us wake=next-1000;
+        if(realDue<next||realDue-next>2000)return realDue;
+        if(wake<std::max({pending.source,midEnd+minMidGap,cutoff}))return realDue;
+        return wake;
+    }
     Kind action(Us now,Id completed,Id rejected=0){
         if(stopped||!pending.id)return Kind::wait;
         if(now>=expiry){if(a23)spikeRecovery.clear();phase.missed=true;pending={};mid=false;afterMid=false;retry=backoff=0;return Kind::expired;}
@@ -573,7 +586,7 @@ struct Plan {
         if(mid&&(now>=cutoff||rejected==pending.id))dropMid(now);
         if(creditMissing||now<retry)return Kind::wait;
         if(mid)return now>=midDue && completed==pending.id?Kind::mid:Kind::wait;
-        return now>=realDue?Kind::real:Kind::wait;
+        return now>=realWake()?Kind::real:Kind::wait;
     }
     Us sleep(Us now,Id ready=0)const{
         Us until=now+8000;
@@ -581,7 +594,7 @@ struct Plan {
             until=std::min(until,expiry);
             if(mid)until=std::min(until,cutoff);
             if(!creditMissing){
-                Us due=std::max(retry,mid?midDue:realDue);
+                Us due=std::max(retry,mid?midDue:realWake());
                 if(due>now)until=std::min(until,due);
                 else if(!mid||pending.id==ready)until=now;
                 // If due but the worker has not finished, its event wakes us.
@@ -605,6 +618,7 @@ struct Plan {
         }
         if(k==Kind::mid){
             mid=false;afterMid=true;
+            if(a23&&rescueAfterMid)midEnd=now;
             // A slow native Present must not slide the real deadline.
             // A new grant is still required for the real.
         }else{
@@ -615,6 +629,13 @@ struct Plan {
                 else if(recovery.peak)recovery.goodReals=std::min(2u,recovery.goodReals+1);
             }
             if(a23)spikeRecovery.real(!phase.missed);
+            if(a23&&rescueAfterMid){
+                // One preceding successful pair with agreeing clocks.
+                const Us span=pending.source-last.source;
+                const Us host=pending.arrival-last.arrival;
+                priorSpan=afterMid&&!phase.missed&&
+                    span-host<=1000&&host-span<=1000?span:0;
+            }
             last=pending; lastRealPresent=now;pending={};afterMid=false;
         }
     }

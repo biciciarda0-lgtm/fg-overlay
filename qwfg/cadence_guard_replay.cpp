@@ -32,8 +32,9 @@ struct Stats {
 // before admitting the next source. Model independent worker completion,
 // deadline/arrival race and finite host drawing; no physical scanout claims.
 Stats replay(const std::vector<Input>& inputs,bool guarded,bool spikes=false,
-             Us draw=500,unsigned hz=144,bool balanced=false,bool stutter=false,int pattern=0){
+             Us draw=500,unsigned hz=144,bool balanced=false,bool stutter=false,int pattern=0,bool rescue=false){
     Plan p(autoCap(hz),hz,true,true,false,true,guarded,balanced,stutter);
+    p.rescueAfterMid=rescue;
     Stats s;
     Us now=0,workerEnd=0,workerCost=0,workerBudget=0;
     Id workerId=0,ready=0,lastToken=0;
@@ -62,7 +63,7 @@ Stats replay(const std::vector<Input>& inputs,bool guarded,bool spikes=false,
             Us wake=next;
             if(workerEnd>now)wake=std::min(wake,workerEnd);
             if(p.pending.id){
-                Us due=p.mid?(ready==p.pending.id?p.midDue:p.cutoff):p.realDue;
+                Us due=p.mid?(ready==p.pending.id?p.midDue:p.cutoff):p.realWake();
                 if(due>now)wake=std::min(wake,due);
                 if(p.expiry>now)wake=std::min(wake,p.expiry);
             }
@@ -153,7 +154,53 @@ void stutterCompare(const char* name,const std::vector<Input>& data,int pattern,
         CHECK(patch.spikeProbes<=1&&patch.late<old.late+3);
     else CHECK(patch.fg>=old.fg);
 }
+void postMidCases(){
+    auto run=[](const std::vector<Input>& v,bool rescue){
+        return replay(v,false,false,500,144,true,true,0,rescue);
+    };
+    for(Us span:{20833,33333}){
+        auto v=inputs({span});
+        auto a=run(v,false),b=run(v,true);
+        CHECK(a.gaps==b.gaps&&a.real==b.real&&a.fg==b.fg&&a.budget==b.budget);
+    }
+    auto v=inputs({20000,20000,28000,20000},4);
+    auto a=run(v,false),b=run(v,true);
+    a.print("a23/near_collision");b.print("alpha3/near_collision");
+    CHECK(a.replaced==1&&b.replaced==0&&b.real==4&&b.fg==a.fg+1);
+
+    Plan p(72,144,true,true,false,false,false,false,true);
+    p.rescueAfterMid=true;
+    CHECK(p.take({1,1000000,1000000},1000000,true)==Admission::seed);
+    p.result(Kind::real,Draw::ok,1000500);
+    CHECK(p.take({2,1020000,1020000},1020000,true)==Admission::generate);
+    p.result(Kind::mid,Draw::ok,p.midDue+500);
+    p.result(Kind::real,Draw::ok,p.realDue+500);
+    auto far=p;
+    CHECK(far.take({3,1052000,1052000},1052000,true)==Admission::generate);
+    far.result(Kind::mid,Draw::ok,far.midDue+500);
+    CHECK(far.realWake()==far.realDue);
+    CHECK(p.take({3,1048000,1048000},1048000,true)==Admission::generate);
+    CHECK(p.realWake()==p.realDue&&p.action(p.midDue,3)==Kind::mid);
+    auto slow=p;
+    slow.result(Kind::mid,Draw::ok,1067001-minPresentGap(144));
+    CHECK(slow.realWake()==slow.realDue);
+    p.result(Kind::mid,Draw::ok,p.midDue+500);
+    CHECK(p.realDue==1069000&&p.realWake()==1067000&&p.sleep(1066000)==1000);
+    CHECK(p.action(1066999,0)==Kind::wait&&p.action(1067000,0)==Kind::real);
+    auto canceled=p;
+    canceled.reset();
+    CHECK(!canceled.priorSpan&&canceled.action(1067000,0)==Kind::wait);
+    p.result(Kind::real,Draw::credit,1067000);
+    CHECK(p.action(1068000,0)==Kind::wait);
+    auto expired=p;
+    CHECK(expired.action(expired.expiry,0)==Kind::expired);
+    CHECK(p.take({4,1068000,1068000},1068000,true)==Admission::pressure);
+    CHECK(p.skip==Skip::replace);
+    p.grant();
+    CHECK(p.action(1069000,0)==Kind::real&&p.pending.id==4);
+}
 int main(int argc,char** argv){
+    postMidCases();
     // Local-only replay of normalized capture/admission records: no raw
     // user trace is shipped. A separate model of cost, not observed FPS.
     if(argc==2){
@@ -170,7 +217,9 @@ int main(int argc,char** argv){
         auto patch=replay(data,false,false,500,144,true);
         patch.print("a22/recorded-cadence");
         auto stutter=replay(data,false,false,500,144,true,true,0);
-        stutter.print("a23/recorded-cadence");return 0;
+        stutter.print("a23/recorded-cadence");
+        auto rescue=replay(data,false,false,500,144,true,true,0,true);
+        rescue.print("alpha3/recorded-cadence");return 0;
     }
     pair("144hz_30_quantized",inputs({41667,41667,20833,41667,20833}),true);
     pair("144hz_48_uniform",inputs({20833}));
