@@ -196,6 +196,32 @@ struct BudgetDecision {
     const char* reason="not_evaluated";
 };
 
+// A2.1 observes the input stream, independently of the last displayed real.
+// A long previous interval is NOT a prediction of the next arrival. A
+// bounded lower envelope prevents e.g. a 41.7 -> 20.8 ms cadence from
+// scheduling the current real after the already-arriving next source.
+struct CadenceGuard {
+    static constexpr unsigned history=8;
+    Frame previous{};
+    Us samples[history]{};
+    unsigned count=0,cursor=0;
+    Us observe(Frame f,Us minimum,Us maxSkew){
+        const Frame old=previous;
+        previous=f;
+        const Us source=f.source-old.source,host=f.arrival-old.arrival;
+        const Us span=std::min(source,host);
+        if(!old.id||!old.trusted||!f.trusted||f.id!=old.id+1||
+           span<minimum||std::max(source,host)>adaptiveMaxSpan||
+           std::max(source,host)-span>maxSkew){
+            count=cursor=0;return 0;
+        }
+        samples[cursor]=span;cursor=(cursor+1)%history;
+        count=std::min(history,count+1);
+        Us floor=samples[0];
+        for(unsigned i=1;i<count;++i)floor=std::min(floor,samples[i]);
+        return floor;
+    }
+};
 // Exactly one ordered output ticket. The worker's result is identified by B.
 // A worker completion cannot itself advance the presentation cursor.
 struct Plan {
@@ -214,12 +240,14 @@ struct Plan {
     RealPhase phase{};
     BudgetRecovery recovery{};
     BudgetDecision decision{};
-    bool stable,a2;
-    explicit Plan(unsigned cap,unsigned hz,bool x2,bool dynamic=false,bool a1=false,bool fast=false):
+    bool stable,a2,a21;
+    CadenceGuard cadenceGuard{};
+    Us guardFloor=0,guardAdvance=0;
+    explicit Plan(unsigned cap,unsigned hz,bool x2,bool dynamic=false,bool a1=false,bool fast=false,bool guarded=false):
         step(period(cap)),enabled(x2&&doubleRate(cap,hz)),adaptive(dynamic),
-        refreshSpan(hz?period(hz)*2:step),minMidGap(minPresentGap(hz)),stable(a1&&enabled&&dynamic),a2(fast&&!stable&&enabled&&dynamic){}
+        refreshSpan(hz?period(hz)*2:step),minMidGap(minPresentGap(hz)),stable(a1&&enabled&&dynamic),a2((fast||guarded)&&!stable&&enabled&&dynamic),a21(guarded&&a2){}
     void reset(){
-        phase={};recovery={};decision={};last={};pending={};mid=creditMissing=afterMid=false;
+        phase={};recovery={};decision={};cadenceGuard={};guardFloor=guardAdvance=0;last={};pending={};mid=creditMissing=afterMid=false;
         retry=cost=cool=sampleEnd=costAt=lastRealPresent=presentCost=presentAt=0;
         probeDelay=transientRetry;overBudget=recoveryProbe=false;
         healthyCost=sampleBudget=0;healthyRun=0;
@@ -275,6 +303,8 @@ struct Plan {
            f.id<=std::max(last.id,pending.id)||f.source<=std::max(last.source,pending.source))
             return Admission::stale;
         decision={};
+        guardAdvance=0;
+        if(a21)guardFloor=cadenceGuard.observe(f,std::max(step*2/3,refreshSpan*9/10),maxLead(step));
         skip=Skip::none;midDelayed=recoveryProbe=false;
         bool replacing=pending.id!=0;
         // A drawing retry belongs to a ticket, not the next real after
@@ -325,7 +355,21 @@ struct Plan {
         Us anchor=std::min(f.arrival,f.source+step/2);
         midDue=anchor+span/4;
         cutoff=midDue+span/5;
-        const Us targetReal=stable?realDue:std::max(f.source,midDue+span/2);
+        Us targetReal=stable?realDue:std::max(f.source,midDue+span/2);
+        if(a21&&guardFloor>0){
+            // Reserve time for dispatch/Present before the earliest recently
+            // observed next callback. Use only fresh Present costs. Never
+            // extend a deadline or hold a source frame before its timestamp.
+            const Us draw=presentAt&&now-presentAt<presentHistoryAge?presentCost:0;
+            const Us reserve=std::clamp(draw+1250,Us(2000),Us(6000));
+            const Us guardedReal=std::max({f.source,now,f.arrival+guardFloor-reserve});
+            if(guardedReal<targetReal){
+                guardAdvance=targetReal-guardedReal;
+                targetReal=guardedReal;
+                cutoff=std::min(cutoff,targetReal-minMidGap);
+                if(midDue>=cutoff){skip=Skip::pacing;return Admission::pressure;}
+            }
+        }
         if(stable){
             // Aim between real slots, never later than the old mid target.
             // Completion and spacing still gate actual submission.
