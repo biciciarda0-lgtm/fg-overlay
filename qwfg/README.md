@@ -1,5 +1,16 @@
 # QWFG 1.1.0 Alpha 2.7 · experimental Windows x64 prototype
 
+## Downloads / İndirmeler
+
+| Version | Status / Durum | Download / İndir |
+|---|---|---|
+| Alpha 2.3 | Prime reference / Referans sürüm | [Release archive](https://github.com/biciciarda0-lgtm/fg-overlay/releases) |
+| Alpha 2.7 | Experimental / Deneysel | [Verified Windows build](https://github.com/biciciarda0-lgtm/fg-overlay/actions/runs/49641226333/artifacts/16926418286) |
+
+Alpha 2.7 passed Windows build, automated tests and Microsoft Defender scanning. The Actions artifact requires GitHub sign-in and expires on 2026-12-29. Real-game performance is still being evaluated.
+
+Alpha 2.7 Windows derlemesi, otomatik testler ve Microsoft Defender taramasından geçti. Actions paketi GitHub oturumu gerektirir ve 29 Aralık 2026 tarihinde sona erer. Gerçek oyun performansı henüz değerlendirme aşamasındadır.
+
 ## Alpha 2.7 — bounded recovery, interop batching and adaptive FG
 
 Based on the tested Alpha 2.6 restart branch. **X2 recovery / Alpha 2.7** is
