@@ -1,3 +1,4 @@
+#include <string>
 // SPDX-License-Identifier: MIT
 // Virtual timing: optional work only. No GPU throughput claims.
 #include "pacing.h"
