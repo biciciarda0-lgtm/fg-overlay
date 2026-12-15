@@ -4,6 +4,7 @@
 #include <pacing.h>
 #include <iostream>
 #include <stdexcept>
+#include <string>
 using namespace qw;
 #define CHECK(x) do { if(!(x)) throw std::runtime_error(std::to_string(__LINE__)+" " #x); } while(0)
 struct Stats { unsigned real=0,fg=0,budget=0,requested=0; Us windows=0,age=0; };
