@@ -774,7 +774,7 @@ void endSessionLog(bool trace,bool saved){
 int command(int argc,char** argv){
     try {
         if(argc==2 && argv[1]=="--help"sv){
-            report("QWFG 1.1.0 Alpha 2.3 | --list-adapters | --self-test | --warp-test | --benchmark [--adapter N] [--720p | --1080p] [--smoke] [--software] [--reduced]");
+            report("QWFG 1.1.0 Alpha 2.4 | --list-adapters | --self-test | --warp-test | --benchmark [--adapter N] [--720p | --1080p] [--smoke] [--software] [--reduced]");
             return 0;
         }
         if(argc==2 && argv[1]=="--self-test"sv){selfTest();return 0;}
@@ -787,7 +787,7 @@ int command(int argc,char** argv){
         Options o=bench?parse(argc-1,argv+1):parse(argc,argv);
         require(!bench||!o.list,"Unexpected list flag");
         openLog("qwfg-benchmark.log");
-        report("QWFG 1.1.0 Alpha 2.3 offline | ReallyZero 1.3.0 + cleanup barrier | privacy_log=1");
+        report("QWFG 1.1.0 Alpha 2.4 offline | ReallyZero 1.3.0 + cleanup barrier | privacy_log=1");
         Bench test;
         test.open();
         if(test.select(o)){test.prepare(o);test.run(o.smoke);}

@@ -32,8 +32,8 @@ struct Stats {
 // before admitting the next source. Model independent worker completion,
 // deadline/arrival race and finite host drawing; no physical scanout claims.
 Stats replay(const std::vector<Input>& inputs,bool guarded,bool spikes=false,
-             Us draw=500,unsigned hz=144,bool balanced=false,bool stutter=false,int pattern=0){
-    Plan p(autoCap(hz),hz,true,true,false,true,guarded,balanced,stutter);
+             Us draw=500,unsigned hz=144,bool balanced=false,bool stutter=false,int pattern=0,bool a24=false){
+    Plan p(autoCap(hz),hz,true,true,false,true,guarded,balanced,stutter,a24);
     Stats s;
     Us now=0,workerEnd=0,workerCost=0,workerBudget=0;
     Id workerId=0,ready=0,lastToken=0;
@@ -170,7 +170,7 @@ int main(int argc,char** argv){
         auto patch=replay(data,false,false,500,144,true);
         patch.print("a22/recorded-cadence");
         auto stutter=replay(data,false,false,500,144,true,true,0);
-        stutter.print("a23/recorded-cadence");return 0;
+        stutter.print("a23/recorded-cadence"); replay(data,false,false,500,144,true,true,0,true).print("a24/recorded-cadence");return 0;
     }
     pair("144hz_30_quantized",inputs({41667,41667,20833,41667,20833}),true);
     pair("144hz_48_uniform",inputs({20833}));
@@ -209,6 +209,16 @@ int main(int argc,char** argv){
     stutterCompare("cluster17",inputs({20833}),6);
     stutterCompare("repeat_spikes",inputs({20833}),7);
     stutterCompare("persistent_after_cheap",inputs({20833}),8);
+    unsigned scenario=0;
+    for(auto spans : {std::vector<Us>{20833}, {41667,41667,20833,41667,20833}, {20833,20833,20833,13889,27778,20833,20833,20833,20833,20833,41667,20833,20833}, {13889,13889,27778,13889,13889,27778}}){
+        auto data=inputs(spans);
+        auto old=replay(data,false,false,500,144,true,true,0,false);
+        auto patch=replay(data,false,false,500,144,true,true,0,true);
+        old.print("a23/new"); patch.print("a24/new");
+        if(scenario<2)CHECK(old.real==patch.real&&old.fg==patch.fg&&old.gaps==patch.gaps);
+        else CHECK(patch.real>old.real&&patch.fg>old.fg&&patch.replaced<old.replaced&&patch.p95()<old.p95());
+        ++scenario;
+    }
     SpikeRecovery spike;
     for(Us t=100000;t<=160000;t+=20000)spike.observe(2000,9000,t,true);
     spike.observe(12000,9000,180000,false);

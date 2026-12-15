@@ -1,4 +1,34 @@
-# QWFG 1.1.0 Alpha 2.3 · validation
+# QWFG 1.1.0 Alpha 2.4 · validation
+
+## Alpha 2.4 deadline protection (experimental)
+
+A2.3 hardware traces show 174 real-ticket replacements across two sessions;
+source stalls also remain. Keep the A2.3 engine, capture mode and recovery.
+Only on the new selector, when mixed cadence is not confirmed, require a
+full eight-sample continuous cadence history with repeated short intervals.
+If the current interval is at least 1.5 times the second shortest, bound the
+real target using the existing deadline guard. Reuse the same cutoff and
+midpoint headroom constraints. No extra GPU dispatch mechanisms.
+
+| Virtual 600-input workload | Real A2.3 → A2.4 | FG | Replacements |
+|---|---:|---:|---:|
+| Uniform 48 FPS | 600 → 600 | 599 → 599 | 0 → 0 |
+| Mixed 30 FPS | 598 → 598 | 597 → 597 | 2 → 2 |
+| Irregular 48 FPS | 497 → 543 | 496 → 542 | 103 → 57 |
+| Repeated 13.9/27.8 ms | 401 → 598 | 400 → 597 | 199 → 2 |
+
+The last synthetic workload produces more sub-8-ms gaps (200 → 791),
+partly because 72 FPS source intervals need about 6.94 ms X2 gaps; increased
+submission count alone is not proof of better pacing. In the irregular 48
+case gap p95 is 31.048 → 28.284 ms, short gaps 35 → 45.
+
+Local replay using 29 independent five-second windows and 4972 normalized
+input records from A2.3 hardware logs, with modeled fixed 0.5 ms draw and
+observed worker elapsed cost when present (window median otherwise):
+4768 → 4797 real, 4515 → 4544 FG, 204 → 175 replacements. Short gaps
+237 → 241. These are simulated counts, not measured hardware gains.
+No private raw logs are committed. Real GPU contention and scanout are
+not reconstructed. The new selector is optional; retest on hardware.
 
 ## Alpha 2.3 bounded worker recovery
 

@@ -416,3 +416,12 @@ attribution aids rather than causal proof; discarded samples are still
 counted in existing summary fields and do not get phase rows. No new
 CSV, worker, queue, lock or GPU dispatch is introduced. The interpolation
 engine and sampler keep their existing behavior.
+
+## Alpha 2.4 (experimental): repeated-short-arrival deadline guard
+
+A2.4 preserves A2.3, including its worker recovery, capture path and
+privacy controls. It observes a separate contiguous eight-sample input
+history. When mixed cadence is not confirmed, two low observations plus
+four near-low observations and a current long interval qualify the existing
+real deadline guard. Any discontinuity resets this evidence. The guard never
+extends a deadline, forces a midpoint or bypasses worker or credit checks.

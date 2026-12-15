@@ -333,14 +333,14 @@ struct Plan {
     RealPhase phase{};
     BudgetRecovery recovery{};
     BudgetDecision decision{};
-    bool stable,a2,a21,a22,a23;
+    bool stable,a2,a21,a22,a23,a24;
     CadenceGuard cadenceGuard{};
     MixedCadence mixedCadence{};
     SpikeRecovery spikeRecovery{};
     Us guardFloor=0,guardAdvance=0,balancedShift=0;
-    explicit Plan(unsigned cap,unsigned hz,bool x2,bool dynamic=false,bool a1=false,bool fast=false,bool guarded=false,bool balanced=false,bool stutter=false):
+    explicit Plan(unsigned cap,unsigned hz,bool x2,bool dynamic=false,bool a1=false,bool fast=false,bool guarded=false,bool balanced=false,bool stutter=false,bool deadlineGuard=false):
         step(period(cap)),enabled(x2&&doubleRate(cap,hz)),adaptive(dynamic),
-        refreshSpan(hz?period(hz)*2:step),minMidGap(minPresentGap(hz)),stable(a1&&enabled&&dynamic),a2((fast||guarded||balanced||stutter)&&!stable&&enabled&&dynamic),a21(guarded&&a2),a22((balanced||stutter)&&a2),a23(stutter&&a2){}
+        refreshSpan(hz?period(hz)*2:step),minMidGap(minPresentGap(hz)),stable(a1&&enabled&&dynamic),a2((fast||guarded||balanced||stutter||deadlineGuard)&&!stable&&enabled&&dynamic),a21(guarded&&a2),a22((balanced||stutter||deadlineGuard)&&a2),a23((stutter||deadlineGuard)&&a2),a24(deadlineGuard&&a2){}
     void reset(){
         phase={};recovery={};decision={};cadenceGuard={};mixedCadence={};spikeRecovery={};guardFloor=guardAdvance=balancedShift=0;last={};pending={};mid=creditMissing=afterMid=false;
         retry=cost=cool=sampleEnd=costAt=lastRealPresent=presentCost=presentAt=0;
@@ -402,6 +402,21 @@ struct Plan {
         guardAdvance=balancedShift=0;
         if(a22)guardFloor=mixedCadence.observe(f,std::max(step*2/3,refreshSpan*9/10),maxLead(step),refreshSpan);
         else if(a21)guardFloor=cadenceGuard.observe(f,std::max(step*2/3,refreshSpan*9/10),maxLead(step));
+        // A2.4: protect a long ticket against repeated short arrivals even
+        // when the A2.2 low-FPS mixed classification is not confirmed.
+        // Require two short observations in a full, contiguous history.
+        // Never extrapolate past a gap, and never extend a cutoff.
+        if(a24){
+            cadenceGuard.observe(f,std::max(step*2/3,refreshSpan*9/10),maxLead(step));
+            if(!guardFloor&&cadenceGuard.count==CadenceGuard::history&&last.id&&f.id==last.id+1){
+                Us ordered[CadenceGuard::history];
+                std::copy_n(cadenceGuard.samples,CadenceGuard::history,ordered);
+                std::sort(ordered,ordered+CadenceGuard::history);
+                const Us shortSpan=ordered[1],current=std::min(f.source-last.source,f.arrival-last.arrival);
+                if(current*2>=shortSpan*3 && ordered[3]*4<=shortSpan*5)
+                    guardFloor=shortSpan;
+            }
+        }
         skip=Skip::none;midDelayed=recoveryProbe=false;
         bool replacing=pending.id!=0;
         // A drawing retry belongs to a ticket, not the next real after
