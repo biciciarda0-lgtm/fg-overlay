@@ -25,7 +25,7 @@ struct PhaseTrace {
         unsigned cadenceRun=0;
         BudgetDecision budget{};
         WorkerSample job{};
-        Us guardFloor=0,guardAdvance=0;
+        Us guardFloor=0,guardAdvance=0,balancedShift=0,mixedMean=0;
     };
     static constexpr size_t limit=8192;
     std::vector<Row> rows;
@@ -57,6 +57,7 @@ struct PhaseTrace {
         row.cadenceRun=p.phase.cadenceRun;row.window=std::max<Us>(0,p.cutoff-now);
         row.budget=p.decision;
         row.guardFloor=p.guardFloor;row.guardAdvance=p.guardAdvance;
+        row.balancedShift=p.balancedShift;row.mixedMean=p.a22?p.mixedCadence.average:0;
         row.cost=p.cost;row.probeDelay=p.probeDelay;
         active=true;
     }
@@ -98,7 +99,7 @@ struct PhaseTrace {
              "hold_plan_us,source_wait_us,phase,prev_fg,fg,real,mid_submit_us,mid_error_us,"
              "real_submit_us,real_error_us,real_end_us,credit_misses,retries,held_us,credit_wait_us,other_wait_us,confirmed_span_us,candidate_span_us,cadence_run,admit_window_us,last_cost_us,probe_delay_us,"
              "estimate_age_us,estimate_us,admit_slack_us,present_cost_us,budget_reason,"
-             "worker_state,request_us,request_budget_us,worker_slack_us,worker_end_us,cadence_floor_us,deadline_advance_us\n";
+             "worker_state,request_us,request_budget_us,worker_slack_us,worker_end_us,cadence_floor_us,deadline_advance_us,balanced_mid_shift_us,mixed_cadence_mean_us\n";
         for(auto& r:rows){
             Us source=r.frame.source;
             out<<chain<<','<<r.frame.id<<','<<source<<','<<r.frame.arrival<<','<<r.admitted<<','
@@ -120,7 +121,7 @@ struct PhaseTrace {
             if(w.id)out<<(!w.submitted?"censored":w.published?"published":"drained")<<','
                        <<w.duration<<','<<w.budget<<','<<w.budget-w.duration<<','<<w.finished;
             else out<<"unobserved,,,,";
-            out<<','<<r.guardFloor<<','<<r.guardAdvance<<'\n';
+            out<<','<<r.guardFloor<<','<<r.guardAdvance<<','<<r.balancedShift<<','<<r.mixedMean<<'\n';
         }
     }
 };
