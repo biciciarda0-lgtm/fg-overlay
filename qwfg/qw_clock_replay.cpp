@@ -6,11 +6,22 @@ using namespace qw;
 #define CHECK(x) do{if(!(x))throw std::runtime_error(#x);}while(0)
 int main(){
     Source old(72,true),recovered(72,true,true);
-    Plan plan(72,144,true,true,false,false,false,false,true,true);
-    unsigned oldCount=0,newCount=0,extra=0,generated=0;
+    Plan plan(72,144,true,true,false,false,false,false,true,true), oldPlan(72,144,true,true,false,false,false,false,true);
+    unsigned oldCount=0,newCount=0,extra=0,generated=0,oldGenerated=0;
     for(unsigned i=0;i<120;++i){
         const Us raw=1000000+i*33333,lead=i>=10&&i%12>=5&&i%12<=8?8500:4500,arrival=raw-lead;
-        oldCount+=old.accept(raw,arrival)==Source::Take::frame;
+        if(old.accept(raw,arrival)==Source::Take::frame){
+            ++oldCount;
+            auto oldAdmission=oldPlan.take({old.serial,raw,arrival,old.trusted},arrival,true);
+            CHECK(oldAdmission!=Admission::stale);
+            if(oldAdmission==Admission::generate){
+                CHECK(oldPlan.action(oldPlan.midDue,old.serial)==Kind::mid);
+                oldPlan.result(Kind::mid,Draw::ok,oldPlan.midDue);
+                ++oldGenerated;
+            }
+            CHECK(oldPlan.action(oldPlan.realDue,old.serial)==Kind::real);
+            oldPlan.result(Kind::real,Draw::ok,oldPlan.realDue);
+        }
         CHECK(recovered.accept(raw,arrival)==Source::Take::frame);
         ++newCount;
         Frame f{recovered.serial,raw,arrival,recovered.trusted,{},recovered.earlyClock};
@@ -76,5 +87,5 @@ int main(){
     CHECK(gaps.total()==100&&gaps.percentileUpper(95)==7000&&gaps.percentileUpper(99)==34000&&
           gaps.percentileUpper(100)==251000&&gaps.worst==251000&&gaps.over100()==1);
     std::cout<<"baseline accepted="<<oldCount<<", QW accepted="<<newCount<<", early real-only="<<extra
-             <<", generated="<<generated<<" (synthetic, not hardware FPS)\n";
+             <<", baseline generated="<<oldGenerated<<", QW generated="<<generated<<" (synthetic, not hardware FPS)\n";
 }

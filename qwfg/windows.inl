@@ -47,7 +47,7 @@ struct Config {
     LUID luid;
     std::wstring adapter;
     bool reduced=false,paced=false,trace=false,stable=false,fastBudget=false,guardedCadence=false,balancedCadence=false,stutterRecovery=false;
-    bool clockRecovery=false,marker=false;
+    bool clockRecovery=false,marker=false,edgeGuard=false;
 };
 struct Average {
     uint64_t n=0;
@@ -88,7 +88,7 @@ struct Metrics {
     uint64_t noCredit=0,drawing=0,cached=0,paused=0;
     uint64_t workerPreSubmitAbort=0,workerNoResult=0,earlyMidReject=0;
     uint64_t paceDelayed=0,shortToMid=0,shortToReal=0;
-    uint64_t budgetProbes=0;
+    uint64_t budgetProbes=0,edgeSubmitted=0,edgeDeferred=0;
     uint64_t frameBytes=0,inputCopies=0,inputAvoided=0,inputAbortBeforeCopy=0;
     uint64_t cachedAfterCancel=0,cacheReuseAfterCancel=0,backAvoided=0;
     uint64_t noCreditMid=0,noCreditReal=0,creditProbe=0,creditCanceled=0,midLostCredit=0;
@@ -107,6 +107,7 @@ struct Metrics {
 struct ImageSlot {
     com_ptr<ID3D11Texture2D> tex;
     Frame frame; // immutable for this lease
+    com_ptr<ID3D11ShaderResourceView> edgeView;
 };
 using Real=std::shared_ptr<ImageSlot>;
 struct Session {
@@ -159,6 +160,7 @@ void summary(Session& s,Us start,const char* label){
         " seeds=",m.seeds," expired_real=",m.expiredReal,
         " jobs=",m.jobs," completed=",m.completed," submitted_cost_samples=",m.submittedCost," worker_pre_submit_abort=",m.workerPreSubmitAbort," worker_no_result=",m.workerNoResult," early_mid_reject=",m.earlyMidReject," cached_A=",m.cached,
         " real_present=",m.real," generated_present=",m.mid," late_mid=",m.late,
+        " edge_pass_submitted=",m.edgeSubmitted," edge_pass_deferred=",m.edgeDeferred,
         " capture_copies=",copies.capture," input_copies=",copies.input," result_copies=",copies.result," back_copies=",copies.back,
         " logical_copy_mib_s=",copies.logicalMiBs(m.frameBytes,seconds),
         " input_copies_avoided=",m.inputAvoided," input_abort_before_copy=",m.inputAbortBeforeCopy,
@@ -286,11 +288,16 @@ com_ptr<IDXGIFactory2> dxFactory(){
     hr(CreateDXGIFactory1(__uuidof(IDXGIFactory2),f.put_void()),"DXGI factory");
     return f;
 }
+struct CapturePool;
 struct Graphics {
+    ~Graphics();
     unsigned w=0,h=0;
     com_ptr<IDXGIFactory2> factory;
     com_ptr<ID3D11Device> dev;
     com_ptr<ID3D11DeviceContext> ctx;
+    // Prepared before thread launch only if the whole edge pass succeeds.
+    // Like the ordinary pool, this is used exclusively by the producer.
+    std::unique_ptr<CapturePool> edgePool;
     void open(const Config& c){
         factory=dxFactory();
         com_ptr<IDXGIAdapter1> adapter;
@@ -311,10 +318,11 @@ struct Graphics {
         mt->SetMultithreadProtected(TRUE);
         require(mt->GetMultithreadProtected(),"Shared context protection unavailable");
     }
-    com_ptr<ID3D11Texture2D> texture(){
+    com_ptr<ID3D11Texture2D> texture(UINT bindFlags=0){
         D3D11_TEXTURE2D_DESC d{};
         d.Width=w;d.Height=h;d.ArraySize=d.MipLevels=d.SampleDesc.Count=1;
         d.Format=DXGI_FORMAT_B8G8R8A8_UNORM;d.Usage=D3D11_USAGE_DEFAULT;
+        d.BindFlags=bindFlags;
         com_ptr<ID3D11Texture2D> t;
         hr(dev->CreateTexture2D(&d,nullptr,t.put()),"Create frame");
         return t;
@@ -348,15 +356,17 @@ struct CapturePool {
     struct Storage {
         std::weak_ptr<ImageSlot> lease;
         com_ptr<ID3D11Texture2D> tex;
+        com_ptr<ID3D11ShaderResourceView> edgeView;
         com_ptr<ID3D11Query> copied;
         bool pending=false;
     };
     std::array<Storage,6> slots;
     Graphics& g;
     com_ptr<ID3D11Multithread> mt;
-    explicit CapturePool(Graphics& gfx):g(gfx),mt(g.ctx.as<ID3D11Multithread>()){
+    explicit CapturePool(Graphics& gfx,bool edge=false):g(gfx),mt(g.ctx.as<ID3D11Multithread>()){
         for(auto& p:slots){
-            p.tex=g.texture();
+            p.tex=g.texture(edge?D3D11_BIND_SHADER_RESOURCE:0);
+            if(edge)hr(g.dev->CreateShaderResourceView(p.tex.get(),nullptr,p.edgeView.put()),"Edge input SRV");
             D3D11_QUERY_DESC q{D3D11_QUERY_EVENT,0};
             hr(g.dev->CreateQuery(&q,p.copied.put()),"Copy completion");
         }
@@ -379,7 +389,7 @@ struct CapturePool {
                 cost.copy=nowUs()-guard.entered;
             }
             slot.pending=true;
-            auto lease=std::make_shared<ImageSlot>(ImageSlot{slot.tex,frame});
+            auto lease=std::make_shared<ImageSlot>(ImageSlot{slot.tex,frame,slot.edgeView});
             slot.lease=lease;
             return lease;
         }
@@ -426,9 +436,11 @@ struct IntervalProbe {
             " config_hr=",int32_t(error)," readback_hr=",api?std::to_string(int32_t(read)):"NA");
     }
 };
+inline Graphics::~Graphics()=default;
 struct Notices : Event {std::atomic<uint64_t> count{0};};
 void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
-    CapturePool owned(g);
+    std::optional<CapturePool> local;
+    CapturePool& owned=g.edgePool?*g.edgePool:local.emplace(g);
     auto dx=g.dev.as<IDXGIDevice>();
     com_ptr<IInspectable> inspectable;
     hr(CreateDirect3D11DeviceFromDXGIDevice(dx.get(),inspectable.put()),"WinRT D3D11");

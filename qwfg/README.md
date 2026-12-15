@@ -8,6 +8,7 @@ it is not a claim of stable production quality.
 |---|---|
 | X2 reference / 2.3 | Original 2.3 scheduling and rejection policy (default) |
 | X2 QW / Clock | 2.3 scheduling with a bounded coherent WGC clock allowance |
+| X2 QW / Clock + Edge | Clock recovery plus an optional bounded peripheral correction |
 | Older timing selectors | Historical controls, unchanged |
 
 QW Clock requires three coherent input samples before permitting a modest
@@ -18,8 +19,18 @@ backwards, implausibly early, and stale frames stay rejected. Focus and
 capture gaps withdraw the extra allowance. The normal clock-valid path is
 unchanged. This is not a prediction of improved hardware FPS.
 
+The optional Edge mode shades only the outer 1/24 of each dimension.
+A disagreement heuristic blends at most 25% toward the latest real frame,
+with a taper and no change to the center. It needs supported D3D11
+resources and the Windows system shader compiler; initialization failure
+falls back to the ordinary Clock path. It skips the pass when less than
+700 us of host deadline headroom remains. That margin does not guarantee
+GPU completion. This is not optical-flow occlusion reconstruction.
+Logs distinguish the requested and active edge path, submitted/deferred
+passes (not confirmed displayed frames), and host costs.
+
 For a controlled A/B, select **X2 / Game overlay / Native**, **Auto**,
-**System WGC + trace** (no visible marker). Compare the reference and QW
+**System WGC + trace** (no visible marker). Compare the reference, QW Clock and QW Clock + Edge
 modes at the same location and in-game FPS limit (30, then uncapped) for
 50–60 seconds each. Stop capture between runs. The existing optional
 marker modes remain available for external optical analysis. The new

@@ -95,24 +95,31 @@ struct SharedImage {
     }
     void unlock(uint64_t key){hr(mutex->ReleaseSync(key),"DXGI shared release");}
 };
+struct Job {Real a,b;Us deadline;Us enqueued=0;};
+#include "edge_guard.inl"
+
 // All accesses to a shared texture are bracketed by the keyed mutex.
 // Flush submits the read on the D3D queue. The keyed handoff, not Flush,
 // orders the next writer. Only the worker may execute this transaction.
-Us consumeOutput(ID3D11DeviceContext* ctx,ID3D11Texture2D* dst,ID3D11Texture2D* shared,IDXGIKeyedMutex* mutex){
+Us consumeOutput(ID3D11DeviceContext* ctx,ID3D11Texture2D* dst,ID3D11Texture2D* shared,
+                 IDXGIKeyedMutex* mutex,const Job& job={},const EdgeGuard* edge=nullptr,bool* edgeSubmitted=nullptr){
     Us cost=-1;
     if(dst){
         ctx->CopyResource(dst,shared);
+        // Key 1 still held. Unbind the shared SRV and private RTV before
+        // the existing Flush. No context guard spans Flush or ReleaseSync.
+        if(edge){bool drew=edge->draw(job);if(edgeSubmitted)*edgeSubmitted=drew;}
         Us t=nowUs();ctx->Flush();cost=nowUs()-t;
     }
     hr(mutex->ReleaseSync(0),"Output key release");
     return cost;
 }
-struct Job {Real a,b;Us deadline;Us enqueued=0;};
 struct Interop {
     Bench vk;
     SharedImage input[2]{{vk},{vk}};
     SharedImage output{vk};
     com_ptr<ID3D11Texture2D> result;
+    std::unique_ptr<EdgeGuard> edge;
     InputCache cache;
     com_ptr<ID3D11Multithread> mt;
     void open(Graphics& g,const Config& cfg){
@@ -135,7 +142,24 @@ struct Interop {
         for(auto& i:input)i.create(g.dev.get(),VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT|
             (vk.reduced?VK_IMAGE_USAGE_TRANSFER_SRC_BIT:0));
         output.create(g.dev.get(),VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
-        result=g.texture();
+        if(cfg.edgeGuard){
+            // Commit the optional resources together before producer startup.
+            // Any failure leaves the ordinary result and capture path available.
+            try{
+                auto pass=std::make_unique<EdgeGuard>();
+                auto dst=g.texture(D3D11_BIND_RENDER_TARGET);
+                pass->prepare(g,output.tex.get(),dst.get());
+                g.edgePool=std::make_unique<CapturePool>(g,true);
+                result=std::move(dst);
+                edge=std::move(pass);
+            }catch(const winrt::hresult_error& e){
+                report("edge_guard_init_hresult=",int32_t(e.code()));
+            }catch(const std::exception&){
+                report("edge_guard_init_failed=1");
+            }
+        }
+        if(!result)result=g.texture();
+        report("edge_guard_enabled=",bool(edge));
         mt=g.ctx.as<ID3D11Multithread>();
         vk.prepareEngine();
         report("Vulkan=",vk.gpu.prop.deviceName," driver_raw=",vk.gpu.prop.driverVersion,
@@ -226,9 +250,11 @@ struct Interop {
         // Only expose a normal D3D texture. The presenter never waits on
         // an external mutex and never holds one while calling DXGI.
         bool timely=fresh(0);
-        Us outputUs=consumeOutput(g.ctx.get(),timely?result.get():nullptr,output.tex.get(),output.mutex.get());
+        bool edgeSubmitted=false;
+        Us outputUs=consumeOutput(g.ctx.get(),timely?result.get():nullptr,output.tex.get(),output.mutex.get(),job,edge.get(),&edgeSubmitted);
         Us released=nowUs();
         s.count([&](Metrics& m){
+            if(edge&&timely){m.edgeSubmitted+=edgeSubmitted;m.edgeDeferred+=!edgeSubmitted;}
             m.keyOut.add((acquired-keyStart)/1e3);
             m.resultHost.add((released-acquired)/1e3);
             m.queue.add(vk.queueMs);m.fence.add(vk.fenceMs);

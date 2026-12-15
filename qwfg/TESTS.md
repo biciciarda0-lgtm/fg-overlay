@@ -1,13 +1,26 @@
 # QWFG 1.2.0 · validation
 
-## 1.2.0: isolated clock and diagnostic changes
+## 1.2.0: isolated clock, diagnostics and optional edge pass
+
+- Edge mode uses six private capture textures with SRVs, and a private
+  RTV result. Four disjoint tapered border strips run while output key 1
+  is held; all shared bindings are removed before the existing Flush and
+  key release. Context state is restored; no additional queue or GPU
+  readback in normal capture. System32 compiler is optional. Fallback
+  remains the Clock path, not a different worker scheduling policy.
+- Portable geometry and weighting tests plus offline WARP shader readback
+  check taper, unchanged interior/static inputs, and expired jobs.
+  The 700 us headroom gate does not promise actual GPU execution time.
+  Compare host p99/worst gap, generated output and visible artifacts on
+  identical gameplay before endorsing the edge pass.
 
 - QW Clock changes only the opt-in source/admission clock gate; all 2.3
   worker budget, fence, keyed-mutex, credit, cadence and expiry mechanics
   remain intact. Early accepted frames preserve the original WGC timestamp
   and are marked untrusted; interpolation is not permitted on either pair.
 - `qw_clock_replay` tests coherent recovery, cold/invalid/reset rejection,
-  real deadlines and untrusted neighbors; it also checks the histogram
+  real deadlines and untrusted neighbors; clean sequences must retain identical
+  admissions and planned deadlines in both modes. It also checks the histogram
   percentile and >100 ms accounting. Synthetic replays are not real FPS.
 - Successful Present completion gaps exclude reset-to-first-frame pauses.
   p95/p99 values are upper bounds from fixed bins in microseconds, and

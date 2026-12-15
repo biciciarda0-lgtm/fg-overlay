@@ -474,7 +474,7 @@ void runSession(Session& s){
         " frame_payload_bytes=",uint64_t(g.w)*g.h*4," cap=",s.cfg.cap," automatic=",automatic," hz=",hz," mode=",s.cfg.mode==Mode::x2?"X2":s.cfg.mode==Mode::preview?"preview":
         s.cfg.mode==Mode::real?"real_only":"capture_only"," qpc_hz=",qpcFrequency()," wgc_tick_ns=100");
     logRefresh(mon);
-    report("trace_requested=",s.cfg.trace," marker_requested=",s.cfg.marker," clock_recovery=",s.cfg.clockRecovery," game_fps=unknown scanout=unknown");
+    report("trace_requested=",s.cfg.trace," marker_requested=",s.cfg.marker," clock_recovery=",s.cfg.clockRecovery," edge_guard_requested=",s.cfg.edgeGuard," game_fps=unknown scanout=unknown");
     Worker worker(s,g);
     if((s.cfg.mode==Mode::x2||s.cfg.mode==Mode::preview)&&doubleRate(s.cfg.cap,hz)){
         worker.gpu=std::make_unique<Interop>();
@@ -558,6 +558,62 @@ void warpTest(unsigned width,unsigned height){
         pattern.data()+y*g.w,4*g.w);
     g.ctx->Unmap(staging.get(),0);
     require(same,"Capture copy mismatch");
+    // Verify the actual D3D11 shader, in addition to the portable math
+    // tests. This is offline-only readback of synthetic color surfaces.
+    {
+        CapturePool edgePool(g,true);
+        auto generated=g.texture(D3D11_BIND_SHADER_RESOURCE);
+        auto corrected=g.texture(D3D11_BIND_RENDER_TARGET);
+        EdgeGuard guard;
+        guard.prepare(g,generated.get(),corrected.get());
+        std::vector<uint32_t> pixels(g.w*g.h);
+        auto upload=[&](ID3D11Texture2D* tex,uint32_t color){
+            std::fill(pixels.begin(),pixels.end(),color);
+            g.ctx->UpdateSubresource(tex,0,nullptr,pixels.data(),g.w*4,0);
+        };
+        auto first=g.texture(),second=g.texture();
+        upload(first.get(),0xff000000u);
+        upload(second.get(),0xffffffffu);
+        CopyTiming t;
+        auto aa=edgePool.publish(first.get(),{1,100,100},t,INT64_MAX);
+        auto bb=edgePool.publish(second.get(),{2,200,200},t,INT64_MAX);
+        require(aa&&bb&&aa->edgeView&&bb->edgeView,"WARP edge leases");
+        upload(generated.get(),0xff808080u);
+        const qw::edge::Band band(int(g.w),int(g.h));
+        auto verifyEdge=[&](bool changed){
+            g.ctx->CopyResource(staging.get(),corrected.get());
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            hr(g.ctx->Map(staging.get(),0,D3D11_MAP_READ,0,&mapped),"WARP edge readback");
+            bool ok=true;
+            for(unsigned y=0;y<g.h;++y){
+                auto* row=reinterpret_cast<const uint32_t*>(static_cast<const char*>(mapped.pData)+mapped.RowPitch*y);
+                for(unsigned x=0;x<g.w;++x){
+                    auto dx=std::min(x,g.w-1-x),dy=std::min(y,g.h-1-y);
+                    float depth=std::min(float(dx)/band.x,float(dy)/band.y);
+                    int expected=128;
+                    if(changed&&depth<1.f)expected=int(std::lround(128.f+127.f*.25f*(1.f-depth)));
+                    uint32_t rgba=row[x];
+                    if(!changed||depth>=1.f)ok&=rgba==0xff808080u;
+                    else ok&=(rgba>>24)==255&&
+                        std::abs(int(rgba&255)-expected)<=1&&
+                        std::abs(int((rgba>>8)&255)-expected)<=1&&
+                        std::abs(int((rgba>>16)&255)-expected)<=1;
+                }
+            }
+            g.ctx->Unmap(staging.get(),0);
+            require(ok,"WARP edge shader output mismatch");
+        };
+        g.ctx->CopyResource(corrected.get(),generated.get());
+        require(guard.draw(Job{aa,bb,nowUs()+5'000'000}),"WARP edge pass submitted");
+        verifyEdge(true);
+        g.ctx->CopyResource(corrected.get(),generated.get());
+        require(guard.draw(Job{aa,aa,nowUs()+5'000'000}),"WARP static pass submitted");
+        verifyEdge(false);
+        g.ctx->CopyResource(corrected.get(),generated.get());
+        require(!guard.draw(Job{aa,bb,nowUs()-1}),"WARP expired pass submitted");
+        verifyEdge(false);
+        report("WARP edge shader verified: tapered strips, unchanged center/static/expired");
+    }
     Trace trace;
     auto marked=g.texture();
     for(Id token:{Id(31),Id(32)}){

@@ -5,6 +5,8 @@
 #define VK_USE_PLATFORM_WIN32_KHR
 #include <d3d11.h>
 #include <d3d11_4.h>
+#include <d3dcompiler.h>
+#include "edge_guard.h"
 #include <dxgi1_3.h>
 #include <dcomp.h>
 #include <dwmapi.h>
