@@ -144,7 +144,7 @@ struct Interop {
         for(auto& i:self.input)i.barrier(false,false);
         self.output.barrier(false,true);
     }
-    bool generate(Session& s,Graphics& g,const Job& job,const Publication& pub){
+    bool generate(Session& s,Graphics& g,const Job& job,const Publication& pub,bool& submitted){
         auto fresh=[&](Us margin){
             return pub.accepts(job.b->frame.id)&&s.running()&&focused(s.cfg.target)&&
                    !s.newer()&&nowUs()+margin<job.deadline;
@@ -176,6 +176,7 @@ struct Interop {
         VkWin32KeyedMutexAcquireReleaseInfoKHR k{VK_STRUCTURE_TYPE_WIN32_KEYED_MUTEX_ACQUIRE_RELEASE_INFO_KHR};
         k.acquireCount=k.releaseCount=3;k.pAcquireSyncs=k.pReleaseSyncs=mem;
         k.pAcquireKeys=keys.acquire;k.pReleaseKeys=keys.release;k.pAcquireTimeouts=timeout;
+        submitted=true;
         auto duration=vk.execute(a.desc,b.desc,output.desc,true,&k,release,this);
         front^=1;cachedId=job.b->frame.id;
         output.lock(1);
@@ -214,9 +215,13 @@ struct Worker {
             (void)gpu.release();
         }
     }
-    bool available(){std::lock_guard guard(lock);return gpu&&!busy;}
+    bool available(Plan& plan,Us now){
+        std::lock_guard guard(lock);
+        if(cost){plan.sample(cost,now);cost=0;}
+        return gpu&&!busy;
+    }
     void cancel(){
-        std::lock_guard guard(lock);pub.cancel();cost=0;
+        std::lock_guard guard(lock);pub.cancel(); // Keep the cost of submitted work, even if publication was cancelled.
     }
     Id poll(Plan& plan,Us now){
         std::lock_guard guard(lock);
@@ -237,13 +242,15 @@ struct Worker {
             Job j;
             {std::lock_guard guard(lock);j=std::move(*job);job.reset();}
             auto t=nowUs();
-            bool ok=gpu->generate(s,g,j,pub);
+            bool submitted=false;
+            bool ok=gpu->generate(s,g,j,pub,submitted);
             Us took=nowUs()-t;
             {
                 std::lock_guard guard(lock);busy=false;
-                if(pub.finish(j.b->frame.id,ok))cost=took;
+                pub.finish(j.b->frame.id,ok);
+                if(submitted)cost=took;
             }
-            s.count([&](Metrics& m){m.worker.add(took/1000.);});
+            s.count([&](Metrics& m){m.worker.add(took/1000.);m.submittedCost+=submitted;});
             s.wake.set();
         }
     }

@@ -1,19 +1,36 @@
-# QWFG 1.0.2 · Windows x64 validation candidate
+# QWFG 1.0.3 · Windows x64 validation candidate
 
 External X2 interpolation for one selected SDR window. The goal is an ordered stream of real frames with a generated midpoint between adjacent frames. **Game testing is still required.** Successful overlay Presents can include identical images. Neither their count nor a compute benchmark measures game FPS or scanout.
 
-## What changed in 1.0.2
+## What changed in 1.0.3
 
-Small, consistent WGC timestamp leads can now qualify for X2. Raw timestamps are unchanged. A real frame always waits for its source time. Both preview and overlay keep one pending application ticket and a maximum DXGI frame latency of one. The owner checks for a simultaneous presentation grant after a producer wake. Replacing a real-only ticket no longer adds a failed interpolation.
+The 1.0.2 game reports showed sustained GPU contention (roughly 13–18 ms
+mean interpolation in several full-overlay sessions), repeated late work,
+and roughly 16–18 ms real-frame credit waits. The interpolation algorithm
+and GPU-only image path are unchanged.
 
-To check this change, run preview and full overlay separately at the same source cap, refresh and resolution. Compare equal in-focus intervals. A smooth preview alone does not establish that interpolation ran. Check the differences in `jobs`, `completed` and `generated_present`, then compare `skip_clock`, credit waits and gaps. Physical testing is still required.
+- **Dynamic X2:** Auto (default) caps accepted frames at about half the monitor
+  refresh (up to 144 FPS), but schedules each eligible pair from the measured
+  source and arrival intervals, not a fixed 30/60/72 FPS cadence. Manual
+  caps remain available. Very slow, discontinuous or mismatched pairs fall back.
+- **Real priority:** The presenter acquires a native credit before launching
+  optional GPU work. Submitted jobs retain their timing even if their midpoint
+  expires. A measured over-budget job suppresses similar work for up to one
+  second before a new probe. Missing credits and late jobs promote the real.
+- **Presentation trial:** Both output modes use three buffers and maximum DXGI
+  frame latency two, instead of one. This can reduce credit stalls but may
+  increase queueing latency. It is not a proven physical performance improvement.
+- **Diagnostics:** Ctrl+Shift+F10 cycles off, compact and detailed HUD (off by
+  default). It shows 250 ms interval capture/present rates and phase means,
+  not game-engine FPS. Logs record the same definitions over 5 s windows
+  and a cumulative session summary at stop. GPU utilization is not measured.
 
 ## First run
 
 1. Use Windows 11 x64 with a current graphics driver, a locally connected display and a windowed or borderless game. Windows 10 2004+ may work but has not been qualified. Avoid HDR, exclusive fullscreen, protected content and multi-monitor spans. Check that the game permits external capture and overlays.
 2. Extract all files into a writable folder. Run **QWFG.exe**. No installer, administrator privileges, model, Vulkan SDK or network access is required. The C++ runtime is linked statically. Windows supplies the system DLLs and the graphics driver supplies Vulkan.
 3. Choose the visible game window and adapter. Press **Refresh** after changing devices or reopening the game. The initial adapter is the one reporting most dedicated video memory. For a hybrid laptop, select the GPU running the game first. Matching the D3D11 and Vulkan devices does not control routing inside the desktop compositor.
-4. Use **Capture only**, **Real only**, **X2 / Corner preview**, then **X2 / Game overlay**. Set the game's own FPS limiter and the QWFG source cap to the same rate. Try 60 on a 120 or 144 Hz desktop. The selector limits accepted source frames. It does not change the game or monitor settings.
+4. Use **Capture only**, **Real only**, **X2 / Corner preview**, then **X2 / Game overlay**. Start with Auto. For a controlled A/B comparison, set the game limiter and QWFG source cap to the same rate (e.g. 60 on 144 Hz). The selector limits accepted source frames. It does not change the game or monitor settings.
 5. Click **Start capture** and return focus to the game. The green session indicator and Stop control remain in QWFG. Windows manages the capture border. Preview draws a small, non-interactive X2 view in the top right. Overlay covers the selected window. Both are click-through. The first real seeds history. Interpolation requires the next real and adds delay. A busy GPU or output can reduce generated coverage.
 6. Press **Ctrl+Shift+F11** at any time or return to QWFG and click **Stop**. The app refuses to start if the stop shortcut is unavailable. Focus loss hides the overlay and discards inputs while the capture session remains open. Stop ends capture. Resize, minimize, a different display, device errors or source closure end the session. Restore the game and restart capture. On a reported GPU fence timeout close QWFG and restart.
 
@@ -23,11 +40,11 @@ To check this change, run preview and full overlay separately at the same source
 | Real only | Capture plus paced DXGI real-frame output |
 | X2 preview or overlay | Real output plus ReallyZero / Compat, phase 0.5, if refresh permits |
 
-QWFG reads the configured Windows display frequency, allowing 1 Hz for fractional modes. A 30 cap targets 60, a 60 cap targets 120 and a 72 cap targets 144. If the frequency is unknown or too low for the chosen X2 target, the app reports real-only output. Lower the source cap if appropriate. An actual X2 session requires Vulkan 1.3, synchronization2, maintenance4, extended storage formats, BGRA sampling/blits and Win32 keyed external memory on the selected physical GPU. A failed import stops the session. There is no CPU image fallback.
+QWFG reads the configured Windows display frequency, allowing 1 Hz for fractional modes. Auto chooses approximately half of this frequency; X2 uses actual eligible source cadence below that maximum. Manual 30/60/72 caps permit up to 60/120/144 output presents/s. If the frequency is unknown or too low for the chosen X2 target, the app reports real-only output. Lower the source cap if appropriate. An actual X2 session requires Vulkan 1.3, synchronization2, maintenance4, extended storage formats, BGRA sampling/blits and Win32 keyed external memory on the selected physical GPU. A failed import stops the session. There is no CPU image fallback.
 
 ## Read the results
 
-The panel shows cumulative capture and successful Present counts with session mean durations. A dash means no sample. The local **qwfg.log** records aggregate totals approximately every ten seconds and on orderly stop. Use differences of consecutive counts over elapsed time. Do not sum cumulative totals. Idle and paused time count. Timing triples are count / mean / peak in milliseconds. A missing duration is -1. Signed clock ranges are count / minimum / mean / maximum, with a dash for empty ranges. Logs restart at about 2 MB. No window titles, pixels or telemetry are recorded.
+The panel shows cumulative capture and successful Present counts with session mean durations. A dash means no sample. The local **qwfg.log** records five-second interval rates, timing means and skip counts, plus cumulative session totals on orderly stop. HUD uses the same definitions over 250 ms windows; short windows can fluctuate. Idle and paused time count in log windows. Missing interval means are -1. Do not sum cumulative totals. Timing triples are count / mean / peak in milliseconds. A missing duration is -1. Signed clock ranges are count / minimum / mean / maximum, with a dash for empty ranges. Logs restart at about 2 MB. No window titles, pixels or telemetry are recorded.
 
 - WGC counts dequeued frames. Accepted counts follow timestamp, focus, source cap and pool checks. Mailbox replacements and abandoned real tickets are separate.
 - Jobs, completed GPU calls and successful generated Presents are different counts. A generated slot may show an endpoint on static content, cuts or motion failures. Late, skipped and expired work never increments successful Presents.
@@ -36,7 +53,7 @@ The panel shows cumulative capture and successful Present counts with session me
 
 ## Diagnose a burst or freeze
 
-Start with the same cap and resolution in Capture only, Real only, then X2. Keep focus on the game. Inspect the final session line in **qwfg.log** for each mode. A successful capture-only run has zero Presents and jobs. Real-only has zero generated Presents and jobs. In X2, the clock warning means real-only fallback until a trusted pair is available.
+Start with the same cap and resolution in Capture only, Real only, then X2. Keep focus on the game. Inspect the interval and final session lines in **qwfg.log** for each mode. A successful capture-only run has zero Presents and jobs. Real-only has zero generated Presents and jobs. In X2, the clock warning means real-only fallback until a trusted pair is available.
 
 - `WGC = drained_extra + focus_discard + evaluated`. Only the newest frame in each batch is evaluated in focus. `invalid_stamp` separates zero/nonpositive, duplicate, backward, future and old in that order. A repeated old timestamp counts once per evaluation as a duplicate. `raw_age` is host minus WGC time for positive evaluated stamps. Negative values mean the stamp leads. Compare `raw_delta` with local `arrival_delta` for successive focused evaluations. No offset is applied.
 - `limited` records cap drops. `pool_busy`, `copy_expired` and `copy_focus_lost` separate ownership failures. `accepted` counts distinct timestamps published to the mailbox. Different timestamps can still have identical pixels. `lead_over_1ms` and `clock_real_only` describe subsets of accepted frames.

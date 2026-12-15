@@ -121,7 +121,7 @@ struct Output {
         sd.Flags=DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
         hr(g.factory->CreateSwapChainForComposition(g.dev.get(),&sd,nullptr,chain.put()),"Composition swap chain");
         auto c=chain.as<IDXGISwapChain2>();
-        hr(c->SetMaximumFrameLatency(1),"Set latency");
+        hr(c->SetMaximumFrameLatency(2),"Set latency");
         UINT configured=0;
         hr(c->GetMaximumFrameLatency(&configured),"Read latency");
         s.count([&](Metrics& m){m.latency=configured;});
@@ -169,17 +169,77 @@ struct Output {
     }
 };
 
+// Optional diagnostics use a separate low-rate, click-through window. No
+// image readback, no capture of the game's pixels, no additional GPU copy.
+LRESULT CALLBACK hudProc(HWND h,UINT msg,WPARAM w,LPARAM l){
+    if(msg==WM_PAINT){
+        PAINTSTRUCT ps{};auto dc=BeginPaint(h,&ps);
+        RECT r{};GetClientRect(h,&r);
+        FillRect(dc,&r,reinterpret_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+        SetBkMode(dc,TRANSPARENT);SetTextColor(dc,RGB(160,240,218));
+        auto old=SelectObject(dc,GetStockObject(DEFAULT_GUI_FONT));
+        wchar_t value[1024]{};GetWindowTextW(h,value,1024);
+        InflateRect(&r,-9,-6);DrawTextW(dc,value,-1,&r,DT_LEFT|DT_TOP|DT_NOPREFIX);
+        SelectObject(dc,old);EndPaint(h,&ps);return 0;
+    }
+    return overlayProc(h,msg,w,l);
+}
+struct Hud {
+    HWND window{};
+    ~Hud(){if(window)DestroyWindow(window);}
+    void hide(){if(window)ShowWindow(window,SW_HIDE);}
+    void update(Session& s,const Output& out,const Sample& sample,unsigned requested){
+        if(!requested){hide();return;}
+        if(!window){
+            WNDCLASSW wc{};wc.lpfnWndProc=hudProc;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"QWFG.Metrics.1";
+            if(!RegisterClassW(&wc)&&GetLastError()!=ERROR_CLASS_ALREADY_EXISTS)return;
+            window=CreateWindowExW(WS_EX_LAYERED|WS_EX_TRANSPARENT|WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW|WS_EX_TOPMOST,
+                wc.lpszClassName,L"",WS_POPUP,0,0,1,1,nullptr,nullptr,wc.hInstance,nullptr);
+            if(!window)return;
+            if(!SetLayeredWindowAttributes(window,0,230,LWA_ALPHA)){
+                DestroyWindow(window);window=nullptr;return;
+            }
+            SetWindowDisplayAffinity(window,WDA_EXCLUDEFROMCAPTURE);
+        }
+        auto fmt=[](double v){
+            if(v<0)return std::wstring(L"N/A");
+            std::wostringstream o;o<<std::fixed<<std::setprecision(1)<<v;return o.str();
+        };
+        std::wostringstream value;
+        value<<L"QWFG  |  Output "<<fmt(sample.real+sample.mid)<<L" presents/s\n"
+             <<L"Real "<<fmt(sample.real)<<L"  +  FG "<<fmt(sample.mid)<<L"\n"
+             <<L"Capture "<<fmt(sample.accepted)<<L"  |  GPU "<<fmt(sample.gpu)<<L" ms";
+        if(requested==2)value<<L"\nWorker "<<fmt(sample.worker)<<L" ms   Copy "<<fmt(sample.copy)
+            <<L" ms\nPresent "<<fmt(sample.present)<<L" ms   Credit "<<fmt(sample.credit)
+            <<L" ms\nPresent gap "<<fmt(sample.gap)<<L" ms\nJobs "<<sample.jobs<<L"  Late "<<sample.late
+            <<L"  Replace "<<sample.replace<<L"\nBudget skips "<<sample.budget<<L"  No credit "<<sample.noCredit
+            <<L"\nRates are not game FPS  |  HUD: Ctrl+Shift+F10";
+        RECT r{};
+        if(FAILED(DwmGetWindowAttribute(s.cfg.target.hwnd,DWMWA_EXTENDED_FRAME_BOUNDS,&r,sizeof(r)))&&
+           !GetWindowRect(s.cfg.target.hwnd,&r))return;
+        int width=std::min<int>(340,r.right-r.left),height=requested==2?180:65;
+        if(width<=0)return;
+        int y=r.top+12;
+        if(s.cfg.mode==Mode::preview)y=out.rect.bottom+8;
+        SetWindowTextW(window,value.str().c_str());
+        SetWindowPos(window,HWND_TOPMOST,r.right-width-8,y,width,height,SWP_NOACTIVATE|SWP_NOOWNERZORDER|SWP_SHOWWINDOW);
+        InvalidateRect(window,nullptr,FALSE);
+    }
+};
 void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
     bool show=s.cfg.mode!=Mode::captureOnly;
-    Plan p(s.cfg.cap,hz,worker.gpu!=nullptr);
+    Plan p(s.cfg.cap,hz,worker.gpu!=nullptr,true);
     Real previous,current;
     winrt::handle timer(CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS));
-    Us start=nowUs(),lastReport=start,lastSuccess=0,nextCheck=0;
+    Us start=nowUs(),lastReport=start,lastSuccess=0,nextCheck=0,lastHud=start;
+    Metrics lastReportMetrics=s.snapshot(),lastHudMetrics=lastReportMetrics;
+    Hud hud;
+    unsigned hudMode=0;
     bool active=false;
     Us validFrom=0;
     auto resetFocus=[&](){
         display.grant.cancelWait(s);
-        worker.cancel();validFrom=nowUs();display.hide();p.reset();previous.reset();current.reset();s.take();
+        worker.cancel();validFrom=nowUs();display.hide();hud.hide();p.reset();previous.reset();current.reset();s.take();
         lastSuccess=0;
         s.count([](Metrics& m){m.last=0;++m.paused;++m.focusReset;});
     };
@@ -191,7 +251,11 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
         }
         if(!s.running())break;
         Us now=nowUs();
-        if(now-lastReport>=10000000){summary(s,start,"totals");lastReport=now;}
+        if(now-lastReport>=5000000){
+            auto m=s.snapshot();
+            intervalLog(Sample(m,lastReportMetrics,now-lastReport),s.hud.load());
+            lastReportMetrics=m;lastReport=now;
+        }
         if(now>=nextCheck){
             nextCheck=now+100000;
             require(exists(s.cfg.target),"Source closed or minimized. Restart capture");
@@ -206,7 +270,16 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
             s.state(L"Paused  /  focus the selected window");
             display.grant.wait(s,p,nullptr,timer.get());continue;
         }
-        if(!active){active=true;validFrom=nowUs();s.state(L"Active  /  waiting for source");}
+        if(!active){active=true;validFrom=nowUs();lastHud=now;lastHudMetrics=s.snapshot();s.state(L"Active  /  waiting for source");}
+        unsigned requested=s.hud.load();
+        if(requested!=hudMode){
+            hudMode=requested;hud.hide();lastHudMetrics=s.snapshot();lastHud=now;
+        }
+        if(hudMode&&now-lastHud>=250000){
+            auto m=s.snapshot();
+            hud.update(s,display,Sample(m,lastHudMetrics,now-lastHud),hudMode);
+            lastHudMetrics=m;lastHud=now;
+        }
         now=nowUs();
         // Hiding a stalled surface is not a focus epoch change. In particular,
         // never throw away the first fresh lease waiting after a long stall.
@@ -224,12 +297,17 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
             s.state(L"Capture only  /  no presentation");continue;
         }
         if(next){
-            bool free=worker.available();
+            bool free=worker.available(p,nowUs());
             Us admission=nowUs();
             bool replacing=p.pending.id!=0;
             bool expired=admission>=p.expiry,missing=p.creditMissing;
             bool hadMid=p.mid,sentMid=p.afterMid;
             auto decision=p.take(next->frame,admission,free);
+            if(decision==Admission::generate&&!display.grant.acquire(display.latency.get())){
+                p.deferForCredit(nowUs());
+                display.grant.miss(s,false);
+                decision=Admission::pressure;
+            }
             if(decision!=Admission::stale){
                 if(replacing)worker.cancel();
                 current=next;
@@ -279,7 +357,9 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                     bool clockFallback=!current->frame.trusted||p.skip==Skip::clock;
                     if(!mid)previous=std::move(current);
                     s.state(p.enabled&&clockFallback?L"Real only  /  checking capture clock":
-                        p.enabled?L"Active  /  X2 interpolation":
+                        p.enabled&&p.skip==Skip::budget?L"Real priority  /  GPU budget":
+                        p.enabled&&p.skip==Skip::credit?L"Real priority  /  output busy":
+                        p.enabled?L"Active  /  adaptive X2":
                         s.cfg.mode==Mode::real?L"Active  /  real only":L"Real only  /  refresh below X2 target");
                 }else if(result==Draw::late){
                     s.count([&](Metrics& m){if(mid)++m.late;else ++m.stale;});
@@ -290,7 +370,9 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
         }
         display.grant.wait(s,p,display.latency.get(),timer.get(),ready);
     }
-    display.grant.cancelWait(s);worker.cancel();p.stop();display.hide();
+    display.grant.cancelWait(s);worker.cancel();p.stop();display.hide();hud.hide();
+    auto end=nowUs();
+    if(end>lastReport)intervalLog(Sample(s.snapshot(),lastReportMetrics,end-lastReport),s.hud.load());
 }
 
 void runSession(Session& s){
@@ -307,10 +389,12 @@ void runSession(Session& s){
     g.w=size.Width;g.h=size.Height;g.open(s.cfg);
     HMONITOR mon=MonitorFromWindow(s.cfg.target.hwnd,MONITOR_DEFAULTTONEAREST);
     unsigned hz=refresh(mon);
+    bool automatic=s.cfg.cap==0;
+    if(automatic)s.cfg.cap=autoCap(hz?hz:120);
     s.count([&](Metrics& m){m.hz=hz;});
-    report("QWFG 1.0.2 start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
+    report("QWFG 1.0.3 start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
         " adapter=",winrt::to_string(s.cfg.adapter)," dimensions=",g.w,"x",g.h,
-        " cap=",s.cfg.cap," hz=",hz," mode=",s.cfg.mode==Mode::x2?"X2":s.cfg.mode==Mode::preview?"preview":
+        " cap=",s.cfg.cap," automatic=",automatic," hz=",hz," mode=",s.cfg.mode==Mode::x2?"X2":s.cfg.mode==Mode::preview?"preview":
         s.cfg.mode==Mode::real?"real_only":"capture_only"," qpc_hz=",qpcFrequency()," wgc_tick_ns=100");
     Worker worker(s,g);
     if((s.cfg.mode==Mode::x2||s.cfg.mode==Mode::preview)&&doubleRate(s.cfg.cap,hz)){
@@ -337,6 +421,12 @@ void runSession(Session& s){
 }
 
 void warpTest(){
+    Metrics a,b;
+    b.real=8;b.mid=4;b.captured=12;b.accepted=10;b.flow.add(4);
+    a=b;a.real+=60;a.mid+=30;a.captured+=68;a.accepted+=65;a.flow.add(2);
+    Sample interval(a,b,1000000);
+    require(interval.real==60&&interval.mid==30&&interval.capture==68&&interval.accepted==65&&
+            interval.coverage==50&&interval.gpu==2&&interval.worker==-1,"Interval delta failed");
     Graphics g;g.w=128;g.h=96;
     hr(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,
         nullptr,0,D3D11_SDK_VERSION,g.dev.put(),nullptr,g.ctx.put()),"WARP device");

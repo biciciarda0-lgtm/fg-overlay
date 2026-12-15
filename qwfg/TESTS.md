@@ -1,4 +1,23 @@
-# QWFG 1.0.2 validation
+# QWFG 1.0.3 validation
+
+## 1.0.3 targeted regression
+
+The production adaptive flags are exercised in a 150-frame simulation
+of 72/48/36/60/72 Hz on 144 Hz: 150 real, 149 generated tickets, with
+no invented sequence gaps or real frames before their source stamp.
+A separate 480-frame trace simulates 35 ms submitted work for the first
+half (including cancelled tickets), followed by 2 ms work. The local
+policy test yielded 480 real, five overload probes, 229 recovered
+midpoints and 224 budget skips. A preflight credit denial also verifies
+no optional work or midpoint failure is charged. These tests have no
+Windows compositor or physical GPU and are not game FPS measurements.
+
+Compare 1.0.2 and 1.0.3 at the same manual cap and resolution, HUD off.
+Record baseline game FPS, overlay real Present rate, generated rate,
+credit mean, GPU mean, late jobs and replacements. Then try Auto and
+repeat HUD compact/detailed/off separately. Verify focus loss hides
+both windows and Ctrl+Shift+F10 reliably cycles the modes. If the HUD
+hotkey is already taken, it is unavailable for that session.
 
 ## Automated checks
 

@@ -43,6 +43,9 @@ inline Us qpcUs(Us ticks,Us freq){
 }
 inline Us wgcUs(Us ticks){return ticks/10;}
 inline Us maxAge(Us step){return std::max<Us>(50000,2*step);}
+constexpr Us adaptiveMaxSpan=50000; // no interpolation across stalls below 20 Hz
+constexpr Us adaptiveRetry=1000000; // at most one overload probe per second
+inline unsigned autoCap(unsigned hz){return std::clamp((hz+1)/2,20u,144u);}
 inline Us maxLead(Us step){return std::min<Us>(8000,step/2);}
 inline bool inFocusEpoch(const Frame& f,Us since){return f.source>=since && f.arrival>=since;}
 inline bool hideIdle(Us last,Us now){return last && now-last>=250000;}
@@ -50,11 +53,12 @@ struct Source {
     Us interval,last=0,target=0,accepted=0;
     Id serial=0;
     bool interrupted=false,trusted=true,jumped=false;
+    bool adaptive;
     enum class Take {frame,invalid,limited};
     enum class Reject {none,zero,duplicate,backward,future,old};
     Reject reason=Reject::none;
     unsigned bad=0;
-    explicit Source(unsigned cap):interval(period(cap)){}
+    explicit Source(unsigned cap,bool dynamic=false):interval(period(cap)),adaptive(dynamic){}
     void gap(){interrupted=true;target=0;}
     Take reject(Reject why){
         reason=why;
@@ -73,7 +77,7 @@ struct Source {
         if(target && stamp+interval/12<target)return Take::limited;
         // Only a confirmed break in accepted timestamps or a lost lease/focus
         // creates a sequence hole. Never replay old frames after a clock jump.
-        jumped=accepted && stamp-accepted>interval*3/2;
+        jumped=accepted && stamp-accepted>(adaptive?adaptiveMaxSpan:interval*3/2);
         if(jumped)target=0;
         if(serial && (jumped||interrupted))++serial;
         interrupted=false;
@@ -97,8 +101,10 @@ struct Plan {
     Frame last{}, pending{};
     Skip skip=Skip::none;
     bool mid=false,creditMissing=false,enabled,stopped=false,afterMid=false;
-    explicit Plan(unsigned cap,unsigned hz,bool x2):
-        step(period(cap)),enabled(x2&&doubleRate(cap,hz)){}
+    bool adaptive; Us refreshSpan;
+    explicit Plan(unsigned cap,unsigned hz,bool x2,bool dynamic=false):
+        step(period(cap)),enabled(x2&&doubleRate(cap,hz)),adaptive(dynamic),
+        refreshSpan(hz?period(hz)*2:step){}
     void reset(){
         last={};pending={};mid=creditMissing=afterMid=false;
         retry=cost=cool=costAt=0; failures=backoff=0;
@@ -106,7 +112,11 @@ struct Plan {
     void stop(){reset();stopped=true;}
     void sample(Us duration,Us now){
         if(duration<=0)return;
-        cost=std::max(duration,cost*3/4);costAt=now;
+        // The actual submitted job is measured even when its ticket was cancelled.
+        // After a controlled probe, replace a stale estimate rather than dragging
+        // an old overload forward forever.
+        cost=adaptive&&now-costAt>=adaptiveRetry?duration:std::max(duration,cost*3/4);
+        costAt=now;
     }
     void pressure(Us now){
         if(++failures>=2)cool=now+std::max<Us>(100000,step*4);
@@ -136,10 +146,10 @@ struct Plan {
         Us host=f.arrival-last.arrival;
         if(!f.trusted||!last.trusted)skip=Skip::clock;
         else if(f.id!=last.id+1)skip=Skip::sequence;
-        else if(delta<step*2/3)skip=Skip::sourceFast;
-        else if(delta>step*3/2)skip=Skip::sourceSlow;
-        else if(host<step/2)skip=Skip::hostFast;
-        else if(host>step*7/4)skip=Skip::hostSlow;
+        else if(delta<(adaptive?std::max(step*2/3,refreshSpan*9/10):step*2/3))skip=Skip::sourceFast;
+        else if(delta>(adaptive?adaptiveMaxSpan:step*3/2))skip=Skip::sourceSlow;
+        else if(host<(adaptive?delta*2/3:step/2))skip=Skip::hostFast;
+        else if(host>(adaptive?delta*3/2:step*7/4))skip=Skip::hostSlow;
         // If either stamp leads, also require source and arrival intervals
         // to agree within the existing skew budget. Large swings reseed.
         else if((f.source>f.arrival || last.source>last.arrival) &&
@@ -147,15 +157,22 @@ struct Plan {
         if(skip!=Skip::none)return Admission::cadence;
         // Base pacing on the source interval. Bound host lag and compressed
         // callbacks. Leave room for real even on a late or jittery tick.
-        Us span=std::min({step,delta,host});
+        Us span=adaptive?std::min(delta,host):std::min({step,delta,host});
         Us anchor=std::min(f.arrival,f.source+step/2);
         midDue=anchor+span/4;
         cutoff=midDue+span/5;
-        Us estimate=now-costAt<350000 ? cost : 0;
+        Us estimate=now-costAt<(adaptive?adaptiveRetry:350000) ? cost : 0;
         if(now+std::max<Us>(800,estimate+350)>=cutoff){skip=Skip::budget;return Admission::budget;}
         realDue=std::max(f.source,midDue+span/2);
         mid=true;
         return Admission::generate;
+    }
+    // Output must own an actual credit before launching optional GPU work.
+    // A missing credit is not an interpolation failure.
+    void deferForCredit(Us now){
+        mid=false;afterMid=false;retry=backoff=0;
+        realDue=std::max(now,pending.source);
+        creditMissing=true;skip=Skip::credit;
     }
     void dropMid(Us now){
         if(mid){pressure(now);mid=false;retry=backoff=0;realDue=std::max(now,pending.source);}

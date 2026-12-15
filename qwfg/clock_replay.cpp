@@ -49,7 +49,7 @@ int main(){
 #else
     constexpr bool baseline=false;
 #endif
-    std::cout<<(baseline?"1.0.1":"1.0.2")<<" simulated 48 Hz cap=60 display=144 lead_us=3000..6000"
+    std::cout<<(baseline?"1.0.1":"current")<<" simulated 48 Hz cap=60 display=144 lead_us=3000..6000"
              <<" real="<<real<<" jobs="<<jobs<<" mid="<<mid<<" skip_clock="<<clockSkips<<std::endl;
     VERIFY(real==120 && jobs==mid && mid==(baseline?0:119) && clockSkips==(baseline?119:0));
 }

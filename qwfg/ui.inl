@@ -17,7 +17,7 @@ struct App {
     std::thread thread;
     std::wstring status=L"Choose a window, start, then return to the game.";
     Metrics last;
-    bool closing=false,disabled=false,bad=false;
+    bool closing=false,disabled=false,bad=false,hudKey=false;
     ~App(){
         if(session)session->stop.set();
         if(thread.joinable())thread.join();
@@ -92,8 +92,8 @@ struct App {
         rates=control(5,442,288,226,40);
         toggle=control(6,32,601,636,51,true);
         for(auto name:{L"X2   /   Game overlay",L"X2   /   Corner preview",L"Real only   /   Game overlay",L"Capture only   /   No output"})add(modes,name);
-        for(auto name:{L"30   →   60 Hz",L"60   →   120 Hz",L"72   →   144 Hz"})add(rates,name);
-        SendMessageW(modes,CB_SETCURSEL,0,0);SendMessageW(rates,CB_SETCURSEL,1,0);
+        for(auto name:{L"Auto   /   Dynamic X2",L"30 FPS max",L"60 FPS max",L"72 FPS max"})add(rates,name);
+        SendMessageW(modes,CB_SETCURSEL,0,0);SendMessageW(rates,CB_SETCURSEL,0,0);
         SetWindowTextW(toggle,L"Start capture");SetWindowTextW(reload,L"Refresh");
         refreshList();
         require(SetTimer(window,1,350,nullptr)!=0,"UI timer");
@@ -111,19 +111,21 @@ struct App {
         if(session||disabled)return;
         int src=selected(targets)-1,dev=selected(devices),mode=selected(modes),rate=selected(rates);
         require(src>=0&&size_t(src)<choices.size()&&exists(choices[src]),"Select a visible game window. Refresh if it changed.");
-        require(dev>=0&&size_t(dev)<adapters.size()&&mode>=0&&mode<4&&rate>=0&&rate<3,"Select an adapter, mode and cap");
-        static constexpr unsigned caps[]={30,60,72};
+        require(dev>=0&&size_t(dev)<adapters.size()&&mode>=0&&mode<4&&rate>=0&&rate<4,"Select an adapter, mode and cap");
+        static constexpr unsigned caps[]={0,30,60,72};
         auto selectedDevice=adapters[dev];
         auto run=std::make_shared<Session>(Config{choices[src],Mode(mode),caps[rate],selectedDevice.luid,selectedDevice.name});
         require(RegisterHotKey(window,11,MOD_CONTROL|MOD_SHIFT|MOD_NOREPEAT,VK_F11)!=0,
                 "Ctrl + Shift + F11 is already in use. Capture did not start.");
+        hudKey=RegisterHotKey(window,10,MOD_CONTROL|MOD_SHIFT|MOD_NOREPEAT,VK_F10)!=0;
+        if(!hudKey)report("hud_hotkey_unavailable=1");
         try{
             thread=std::thread([run]{
                 run->protect([&]{runSession(*run);});
                 if(!run->error.empty())report("stop_error=",run->error);
                 run->done=true;
             });
-        }catch(...){UnregisterHotKey(window,11);throw;}
+        }catch(...){UnregisterHotKey(window,11);if(hudKey)UnregisterHotKey(window,10);throw;}
         last={};bad=false;session=run;controls(false);
     }
     void tick(){
@@ -134,7 +136,7 @@ struct App {
             status=session->running()?session->status:L"Stopping...";
         }
         if(session->done){
-            thread.join();UnregisterHotKey(window,11);
+            thread.join();UnregisterHotKey(window,11);if(hudKey)UnregisterHotKey(window,10);hudKey=false;
             bad=!session->error.empty();
             status=bad?std::wstring(winrt::to_hstring(session->error)):L"Stopped   /   session totals retained";
             disabled=session->quarantined;
@@ -177,13 +179,13 @@ struct App {
         fill(dc,r,bg);
         for(int i=0;i<3;i++)fill(dc,box(32+i*10,29+i*4,6,30-i*4),i==1?blue:mint);
         text(dc,box(75,16,160,54),L"QWFG",large,ink);
-        text(dc,box(234,25,220,36),L"1.0.2   /   VALIDATION",bold,muted);
+        text(dc,box(234,25,220,36),L"1.0.3   /   VALIDATION",bold,muted);
         text(dc,box(449,25,219,36),session?L"●   SESSION ON":L"○   IDLE",bold,session?mint:muted,DT_RIGHT);
         fill(dc,box(32,80,636,1),edge);
         text(dc,box(32,97,636,23),L"Source window",bold,muted);
         text(dc,box(32,178,636,23),L"Graphics adapter   /   same-device capture and compute",bold,muted);
         text(dc,box(32,258,388,23),L"Output mode",bold,muted);
-        text(dc,box(442,258,226,23),L"Source cap   →   X2 target",bold,muted);
+        text(dc,box(442,258,226,23),L"Source maximum   /   FPS",bold,muted);
         text(dc,box(32,341,636,28),L"SDR   ·   ReallyZero / Compat   ·   Interpolation adds delay",normal,muted);
         fill(dc,box(32,385,636,142),panel);
         auto cell=[&](int col,int y,const wchar_t* name,std::wstring value,COLORREF c){
@@ -203,7 +205,7 @@ struct App {
         text(dc,box(32,536,636,25),status,bold,bad?amber:mint);
         std::wstring display=last.hz?std::to_wstring(last.hz)+L" Hz   /   ":L"";
         text(dc,box(32,563,636,24),display+L"Session counts and means   ·   Presents may include identical images",normal,muted);
-        text(dc,box(32,662,636,29),L"Window capture with system border   ·   Local metrics only   ·   Ctrl + Shift + F11",normal,muted,DT_CENTER);
+        text(dc,box(32,662,636,29),L"Ctrl+Shift+F10: HUD   ·   Ctrl+Shift+F11: Stop   ·   Local metrics",normal,muted,DT_CENTER);
         BitBlt(dest,0,0,r.right,r.bottom,dc,0,0,SRCCOPY);
         SelectObject(dc,old);DeleteObject(image);DeleteDC(dc);EndPaint(window,&ps);
     }
@@ -226,7 +228,14 @@ struct App {
                 if(LOWORD(w)==2&&!a->session)a->refreshList();
                 InvalidateRect(hwnd,nullptr,FALSE);return 0;
             case WM_TIMER:a->tick();return 0;
-            case WM_HOTKEY:a->stop();return 0;
+            case WM_HOTKEY:
+                if(w==11)a->stop();
+                else if(w==10&&a->session){
+                    auto mode=(a->session->hud.load()+1)%3;
+                    a->session->hud.store(mode);a->session->wake.set();
+                    report("hud_mode=",mode);
+                }
+                return 0;
             case WM_CLOSE:
                 if(a->session){a->closing=true;a->stop();}else DestroyWindow(hwnd);
                 return 0;
@@ -256,13 +265,13 @@ int gui(bool test=false){
         RECT r=app.box(0,0,700,708);
         DWORD style=WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX;
         AdjustWindowRectExForDpi(&r,style,FALSE,0,app.dpi);
-        auto h=CreateWindowExW(0,wc.lpszClassName,L"QWFG 1.0.2   /   External frame generation",
+        auto h=CreateWindowExW(0,wc.lpszClassName,L"QWFG 1.0.3   /   External frame generation",
             style,CW_USEDEFAULT,CW_USEDEFAULT,r.right-r.left,r.bottom-r.top,nullptr,nullptr,wc.hInstance,&app);
         require(h!=nullptr,"Cannot open control panel");
         app.init();
         if(test){
             bool defaults=App::selected(app.targets)==0&&App::selected(app.modes)==0&&
-                App::selected(app.rates)==1&&SendMessageW(app.modes,CB_GETCOUNT,0,0)==4&&!app.session;
+                App::selected(app.rates)==0&&SendMessageW(app.modes,CB_GETCOUNT,0,0)==4&&!app.session;
             DestroyWindow(h);
             report("Hidden UI startup test, source unselected, no capture");
             return defaults?0:1;

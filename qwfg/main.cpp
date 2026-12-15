@@ -10,7 +10,6 @@
 #include <dwmapi.h>
 #include <shellapi.h>
 #include <atomic>
-#include <mutex>
 #include <thread>
 #include <iomanip>
 #include <functional>
@@ -27,6 +26,7 @@
 #include <dlfcn.h>
 #endif
 #include <algorithm>
+#include <mutex>
 #include <array>
 #include <charconv>
 #include <chrono>
@@ -52,12 +52,14 @@ constexpr VkImageSubresourceRange color{VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
 constexpr int phases[] = {0,1,2,3,4,3,2,1};
 constexpr unsigned ring = 8;
 std::ofstream file;
+std::mutex logMutex;
 std::filesystem::path activeLog;
 constexpr size_t logLimit=2'000'000;
 
 template<class... T> void report(const T&... fields) {
     std::ostringstream line;
     (line << ... << fields);
+    std::lock_guard guard(logMutex);
     std::cout << line.str() << std::endl;
     if(file.is_open()){
         auto bytes=line.str();
@@ -244,7 +246,7 @@ struct Bench {
         require(api.vkEnumerateInstanceVersion && api.vkEnumerateInstanceVersion(&version)==VK_SUCCESS &&
                 version>=VK_API_VERSION_1_3,"Vulkan 1.3 loader required");
         VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
-        app.pApplicationName="QWFG"; app.applicationVersion=VK_MAKE_API_VERSION(0,1,0,2); app.apiVersion=VK_API_VERSION_1_3;
+        app.pApplicationName="QWFG"; app.applicationVersion=VK_MAKE_API_VERSION(0,1,0,3); app.apiVersion=VK_API_VERSION_1_3;
         VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
         ci.pApplicationInfo=&app;
         check(api.vkCreateInstance(&ci,nullptr,&instance),"CreateInstance");
@@ -616,7 +618,7 @@ void openLog(const char* name){
 int command(int argc,char** argv){
     try {
         if(argc==2 && argv[1]=="--help"sv){
-            report("QWFG 1.0.2 | --list-adapters | --self-test | --warp-test | --benchmark [--adapter N] [--720p | --1080p] [--smoke] [--software]");
+            report("QWFG 1.0.3 | --list-adapters | --self-test | --warp-test | --benchmark [--adapter N] [--720p | --1080p] [--smoke] [--software]");
             return 0;
         }
         if(argc==2 && argv[1]=="--self-test"sv){selfTest();return 0;}
@@ -629,7 +631,7 @@ int command(int argc,char** argv){
         Options o=bench?parse(argc-1,argv+1):parse(argc,argv);
         require(!bench||!o.list,"Unexpected list flag");
         openLog("qwfg-benchmark.log");
-        report("QWFG 1.0.2 offline | ReallyZero 1.3.0 + cleanup barrier | unix_s=",
+        report("QWFG 1.0.3 offline | ReallyZero 1.3.0 + cleanup barrier | unix_s=",
                std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()));
         Bench test;
         test.open();

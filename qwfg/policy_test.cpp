@@ -186,7 +186,85 @@ void leadBoundary(){
     p.dropMid(t-4000);
     VERIFY(p.action(t-1,0)==Kind::wait&&p.action(t,0)==Kind::real);
 }
+// Use the production adaptive flags and a 144 Hz display. These are policy
+// replays, not measurements of Windows or the GPU.
+void adaptiveReplay(){
+    VERIFY(autoCap(144)==72&&autoCap(143)==72&&autoCap(60)==30&&autoCap(120)==60);
+    Source s(72,true);Plan p(72,144,true,true);
+    Us raw=start;
+    unsigned generated=0;
+    for(unsigned i=0;i<150;++i){
+        // 72 -> 48 -> 36 -> 60 -> 72, measured source and host intervals.
+        constexpr Us intervals[]={13889,20833,27778,16667,13889};
+        raw+=intervals[i/30];
+        Us arrival=raw-4000;
+        VERIFY(s.accept(raw,arrival)==Source::Take::frame);
+        auto a=p.take({s.serial,raw,arrival,s.trusted},arrival+300,true);
+        VERIFY(!s.jumped&&s.serial==i+1);
+        if(i){
+            VERIFY(a==Admission::generate);
+            VERIFY(p.cutoff-p.midDue==intervals[i/30]/5);
+            VERIFY(p.action(p.midDue,s.serial)==Kind::mid);
+            p.result(Kind::mid,Draw::ok,p.midDue);
+            ++generated;
+        }else VERIFY(a==Admission::seed);
+        VERIFY(p.realDue>=raw&&p.action(p.realDue,s.serial)==Kind::real);
+        p.result(Kind::real,Draw::ok,p.realDue);
+    }
+    VERIFY(generated==149);
+    raw+=100000;
+    VERIFY(s.accept(raw,raw-2000)==Source::Take::frame&&s.jumped);
+    VERIFY(p.take({s.serial,raw,raw-2000},raw-1800,true)==Admission::cadence&&p.skip==Skip::sequence);
+    p.result(Kind::real,Draw::ok,p.realDue);
+    // Missing preflight credit never launches, never counts a midpoint failure;
+    // a subsequent grant authorizes only the latest real.
+    raw+=20833;
+    VERIFY(s.accept(raw,raw-2000)==Source::Take::frame);
+    VERIFY(p.take({s.serial,raw,raw-2000},raw-1800,true)==Admission::generate);
+    p.deferForCredit(raw-1800);
+    VERIFY(p.skip==Skip::credit&&!p.mid&&!p.failures&&p.creditMissing);
+    VERIFY(p.action(raw,s.serial)==Kind::wait);
+    p.grant();
+    VERIFY(p.action(raw,s.serial)==Kind::real);
+    p.result(Kind::real,Draw::ok,raw);
+    std::cout<<"Adaptive 72/48/36/60 Hz: 150 real, 149 midpoint; discontinuity and preflight credit passed\n";
+}
+
+void overloadReplay(){
+    Plan p(72,144,true,true);
+    constexpr Us span=20833;
+    Id gpuId=0;Us gpuDone=0;unsigned jobs=0,mids=0,reals=0,overloadJobs=0,skips=0;
+    for(Id i=1;i<=480;++i){
+        Us t=start+Us(i)*span;
+        // Simulate a submitted job draining after its presentation ticket
+        // expired. The worker keeps that measured cost even if cancelled.
+        if(gpuId&&t>=gpuDone){p.sample(35000,gpuDone);gpuId=0;}
+        auto a=p.take({i,t,t},t,!gpuId);
+        if(a==Admission::generate){
+            ++jobs;
+            if(i<=240){
+                ++overloadJobs;gpuId=i;gpuDone=t+35000;
+                VERIFY(p.action(p.cutoff,0)==Kind::real);
+                p.result(Kind::real,Draw::ok,p.cutoff);
+                ++reals;continue;
+            }
+            p.sample(2000,t+2000);
+            VERIFY(p.action(p.midDue,i)==Kind::mid);
+            p.result(Kind::mid,Draw::ok,p.midDue);
+            ++mids;
+        }else skips+=a==Admission::budget;
+        VERIFY(p.action(p.realDue,0)==Kind::real);
+        p.result(Kind::real,Draw::ok,p.realDue);
+        ++reals;
+    }
+    VERIFY(reals==480&&overloadJobs<=6&&skips>=200&&mids>=190&&jobs==overloadJobs+mids);
+    std::cout<<"Overload/recovery: real="<<reals<<" overload_probes="<<overloadJobs
+             <<" recovered_mids="<<mids<<" budget_skips="<<skips<<"\n";
+}
+
 int main(){
+    adaptiveReplay();
+    overloadReplay();
     pressureReplay();
     leadBoundary();
     VERIFY(wgcUs(10000019)==1000001);

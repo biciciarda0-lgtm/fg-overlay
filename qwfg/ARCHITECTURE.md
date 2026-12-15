@@ -1,4 +1,4 @@
-# QWFG 1.0.2 engineering review
+# QWFG 1.0.3 engineering review
 
 ## What carried over
 
@@ -15,7 +15,7 @@ Camera ghosting remains a risk. External frames supply no depth, engine motion v
 1. The UI requires an explicit target and a registered stop shortcut. It passes HWND and PID only. The free-threaded WGC pool targets the game HWND with the default border. Callbacks own only wake events. `captureLoop` drains up to three frames per wake, retaining the newest. It checks size, focus and [SystemRelativeTime](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.direct3d11captureframe.systemrelativetime) in the QPC domain, converting 100 ns ticks to microseconds. `Source` rejects invalid, nonmonotonic, old or excessively future samples and limits cadence. A gap advances the sequence. IDs never restart within a session.
 2. The producer copies a BGRA region while the WGC frame is valid. Six reusable private textures have immutable shared leases. Recycling requires released consumers and a completed D3D event, queried without flushing. Reads and subsequent writes use the same multithread-protected immediate context in command order. A full pool drops the capture. Only the newest lease occupies the mailbox. Capture-only batches a Flush every four submitted copies and pool pressure can kick submission at most once per 50 ms. Submission costs are logged.
 3. `pump` owns the only output ticket and the last successfully presented real A. A fresh B can replace pending work. A midpoint requires consecutive IDs, sane source and arrival spacing, available worker and refresh headroom. A single worker has at most one job including work awaiting pickup. There is no backlog. Worker waits do not hold the session mutex. Capture and output perform no keyed wait or CPU pixel map.
-4. A DirectComposition visual shows the flip-sequential chain in a topmost layered, nonactivating, click-through window. Capturing a specific other HWND is primary isolation. Display affinity exclusion is best effort. The same path serves corner preview. The chain uses three buffers, maximum latency one and a [waitable credit](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_3/nf-dxgi1_3-idxgiswapchain2-getframelatencywaitableobject). The owner waits on stop, producer/worker wake, missing credit, timer and messages. Present uses sync interval 1 with DO_NOT_WAIT. A busy retry retains the credit and prepared token with 1/2/4/8 ms backoff. A different token must copy anew. Driver calls can still stall or contend on the shared context.
+4. A DirectComposition visual shows the flip-sequential chain in a topmost layered, nonactivating, click-through window. Capturing a specific other HWND is primary isolation. Display affinity exclusion is best effort. The same path serves corner preview. The chain uses three buffers, maximum latency two (experimental) and a [waitable credit](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_3/nf-dxgi1_3-idxgiswapchain2-getframelatencywaitableobject). The owner waits on stop, producer/worker wake, missing credit, timer and messages. Present uses sync interval 1 with DO_NOT_WAIT. A busy retry retains the credit and prepared token with 1/2/4/8 ms backoff. A different token must copy anew. Driver calls can still stall or contend on the shared context.
 
 ## Interop audit
 
@@ -34,7 +34,7 @@ Camera ghosting remains a risk. External frames supply no depth, engine motion v
 
 ## Order, cancellation and failure
 
-A seed is due as soon as its timestamp permits. With period T, span is the minimum of T, source delta and host delta. The anchor is the earlier of arrival B and source B + T/2. Target AB at anchor + 0.25 span, discard it by +0.45, target B at +0.75. This defers B for interpolation. Missing the midpoint deadline promotes B immediately. An old real expires after max(50 ms, 2T). A decaying recent worker peak and guard margin reject jobs unlikely to fit. Two missed midpoints trigger a cooldown of at least 100 ms. Estimates expire after 350 ms. Falling below target refresh selects real only.
+A seed is due as soon as its timestamp permits. In live sessions, span is the minimum of source delta and host delta, after display, configured cap and pair-coherence checks. The previous fixed-period policy remains in legacy replay tests. The anchor is the earlier of arrival B and source B + T/2. Target AB at anchor + 0.25 span, discard it by +0.45, target B at +0.75. This defers B for interpolation. Missing the midpoint deadline promotes B immediately. An old real expires after max(50 ms, 2T). A decaying recent worker peak and guard margin reject jobs unlikely to fit. Two missed midpoints trigger a cooldown of at least 100 ms. Live estimates expire after one second to permit controlled recovery probes. Submitted cancelled jobs report their actual wall time; pre-submit cancellations do not replace that estimate. Falling below target refresh selects real only.
 
 Tokens 2B−1 and 2B identify midpoint and real. Worker completion never advances this cursor. Cancellation disarms publication under the same lock as completion. A late worker cannot republish an old ID. The worker rechecks freshness after the output handoff. The presenter checks focus, stop, mailbox and deadline again before Present. Focus reset hides output, clears prepared, pending and ready state, drops leases and rejects captures older than the new epoch. A fresh real must seed again. A Present already accepted by the OS cannot be withdrawn. Focus checks are sampled and an extremely brief focus change may go unobserved.
 
@@ -58,4 +58,36 @@ Only the presenter waits for a DXGI grant. The stop event has the first index. I
 
 A newer real supersedes an older real without adding an interpolation failure, including after a missed midpoint was already charged. Superseding an outstanding midpoint still records one loss. Replacing a ticket always prioritizes the new real. No second application ticket is created.
 
-Both surfaces retain three buffers and maximum frame latency one. Previous miss counts alone cannot isolate sustained compositor pressure from a simultaneous wake or a long Present call. Increasing latency to two could queue another stale frame and add a refresh of delay. Measure the new wait breakdown first. This release makes no claim about physical DXGI scheduling.
+In 1.0.2 both surfaces retained three buffers and maximum frame latency one. Previous miss counts alone cannot isolate sustained compositor pressure from a simultaneous wake or a long Present call. Increasing latency to two could queue another stale frame and add a refresh of delay. Measure the new wait breakdown first. This release makes no claim about physical DXGI scheduling.
+
+
+## 1.0.3 adaptive live policy
+
+The capture limiter in Auto resolves to approximately display Hz / 2 at
+session start. The manually chosen caps retain their ceiling. A valid
+pair has adjacent IDs, bounded source and host spans and matching clocks,
+with a maximum dynamic source interval of 50 ms at the usual caps.
+No source timestamps are rewritten. The output still has one CPU-side
+ticket, one worker, one mailbox and six capture textures.
+
+Before starting an optional interpolation, the output thread acquires
+the existing native credit without blocking. If there is no credit, the
+real becomes due without charging a midpoint failure. A reserved credit
+remains chain-owned. Maximum frame latency two is an explicit A/B trial
+for the prior credit starvation, not a guarantee of lower latency.
+Never bypass the waitable object or use a stale midpoint to increase counts.
+
+Measured submitted worker duration is delivered even when the result is
+cancelled, and checked under the worker mutex before the next admission.
+When that exceeds the pair's deadline, the budget gate suppresses similar
+work until one second has elapsed. Focus reset cancels tickets, not GPU
+work already submitted. The next sufficiently cheap probe can recover.
+A GPU already busy with a job cannot be forcibly preempted by this policy.
+
+The optional diagnostics window is independent of the frame path,
+click-through, off by default and updated at 4 Hz. It does not read image
+pixels. Capture exclusion is best effort. Metrics are counter deltas and
+mean-duration deltas; these do not measure actual game FPS, scanout,
+GPU utilization or end-to-end latency. Five-second log windows and
+250 ms HUD windows use the same definitions. The final summary preserves
+cumulative diagnostic counts and duration peaks.
