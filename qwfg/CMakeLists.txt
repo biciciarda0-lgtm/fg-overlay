@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(qwfg VERSION 1.1.0 LANGUAGES CXX) # Alpha 3.0
+project(qwfg VERSION 1.1.0 LANGUAGES CXX) # Alpha 3.1
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "64-bit build required")
 endif()
@@ -102,6 +102,10 @@ add_executable(budget_replay budget_replay.cpp)
 target_compile_features(budget_replay PRIVATE cxx_std_20)
 target_include_directories(budget_replay PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 add_test(NAME adaptive_budget COMMAND budget_replay)
+add_executable(load_replay load_replay.cpp)
+target_compile_features(load_replay PRIVATE cxx_std_20)
+add_test(NAME bounded_load_recovery COMMAND load_replay)
+set_tests_properties(bounded_load_recovery PROPERTIES TIMEOUT 15)
 if(WIN32)
   set_target_properties(QWFG PROPERTIES WIN32_EXECUTABLE TRUE)
   target_compile_definitions(QWFG PRIVATE UNICODE _UNICODE)
