@@ -1,6 +1,27 @@
-# QWFG 1.1.0 Alpha 2.6 · validation
+# QWFG 1.1.0 Alpha 2.7 · validation
 
-## Deterministic checks
+## Alpha 2.7 candidate gates
+`alpha27_replay` exercises isolated/outlasting/repeated GPU overruns under
+fixed virtual cadence, probe rate limits, no late real hold, slow Present
+and mixed clock rejection, and scale-change invalidation. The extended
+`cadence_guard` fixture checks Alpha 2.7 on 18 asynchronous workload/cadence
+combinations; clean 48 FPS and mixed 30 FPS remain identical to the control.
+These are CPU policy simulations. They do not model Vulkan driver scheduling.
+
+`adaptive_fg_load` tests non-consecutive GPU-pressure misses, sustained
+headroom loss, CPU-only misses, history expiration and ninety consecutive
+healthy completions before promotion. The Windows build, WARP and UI checks,
+Linux GPU smoke and independent Defender checks are required before treating
+an artifact as a build candidate. Live cross-API barrier batching still
+requires physical hardware validation.
+
+On the same game and scene, run 30 FPS and uncapped, comparing Alpha 2.6
+and Alpha 2.7 (System WGC, Auto, X2 recovery / Alpha 2.7, fixed Balanced then
+Adaptive FG). Record independent FG-off/FG-on game FPS, source/real/generated
+submit rates, budget skips per second, bounded probes, scale switches, fence
+time and frame-pacing gaps. Never publish synthetic rates as physical FPS.
+
+## Deterministic checks (Alpha 2.4 historical baseline)
 
 The reference is `f75a0e321ebf3a2bf6c6ae59a55015dd14fbdca1`.
 Run the portable fixture from the repository root, or use CTest

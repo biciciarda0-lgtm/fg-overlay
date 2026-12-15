@@ -1,23 +1,33 @@
-# QWFG 1.1.0 Alpha 2.6 · experimental Windows x64 prototype
+# QWFG 1.1.0 Alpha 2.7 · experimental Windows x64 prototype
 
-## Alpha 2.6 — GPU workload scaling
+## Alpha 2.7 — bounded recovery, interop batching and adaptive FG
 
-The original Native and Half FG output modes and Alpha 2.3 timing remain available.
-**Balanced 75%** runs interpolation at ceil(0.75 × width) by ceil(0.75 × height)
-(e.g. 1440×810 at 1080p); only generated images are upscaled. **Adaptive FG**
-starts at Balanced, with an independently allocated Half FG engine (960×540).
-It switches after three consecutive measured expensive Vulkan jobs and tries
-Balanced again after 90 consistently inexpensive, timely jobs. It ignores
-missing GPU measurements and does not downshift for fence pressure alone.
-Both engines retain separate image caches and resources; scale changes occur
-only after the previous fence. No new per-frame submission, CPU readback, or
-cross-API ownership change. Extra GPU memory is required in adaptive mode.
-Generated-frame sharpness can vary; use fixed Balanced or Native if distracting.
-Pixel savings are not equivalent to frame-rate gains. Compare real and generated
-submit rates, GPU timing, fence waits and visible pacing using the same scene.
-Logs include `adaptive_scale_switch`, `balanced_jobs`, `half_jobs` and
-`scale_switches`. For diagnosis use System WGC + trace, marker and worker phases.
+Based on the tested Alpha 2.6 restart branch. **X2 recovery / Alpha 2.7** is
+the default timing selection; the prior Alpha 2.3 scheduler is still
+selectable as a control. Both share the same unchanged real/midpoint timing
+rules, capture, ownership and credit gates.
 
+* Optional FG retries use recent measured cheap jobs, two timely real
+  presents and adequate deadline/Present headroom; the earliest guarded
+  retry is 40 ms after an isolated overrun. Repeated failures back off up
+  to 800 ms (ordinary fallback may wait 1 s). An unknown path is tried
+  more conservatively; the expensive sample is never erased just by probing.
+* Live Vulkan acquisition (three shared images plus private engine scratch
+  dependency) and release (three shared images) use two batched barrier calls
+  rather than seven. Original layout, access scopes, external queue family,
+  keyed mutex, Flush and fence completion safety remain intact.
+* **Balanced 75%** and **Adaptive FG** reuse the two independent working
+  extents from Alpha 2.6. Adaptive starts Balanced and changes to Half after
+  two GPU-pressure misses or six tight jobs in a rolling 16-completion
+  history. It uses actual request budget, fence waits and deadline outcomes,
+  not only kernel duration. CPU-only misses do not trigger a switch; ninety
+  consecutive timely, low-pressure jobs are required to return to Balanced.
+  Real images stay full resolution; adaptive mode uses extra GPU memory.
+
+Logs include `recovery27`, `a27_bounded_probes`, the scale-switch reason, and
+`fence_minus_measured_gpu_ms` (overlapping diagnostic residual, **not** a
+direct measure of queue latency). Frame generation and physical scanout
+performance remain unverified on real hardware. Compare matched scenes.
 
 Choose **System WGC**, **Auto**, **X2 / Game overlay / Native** and select one timing mode.
 
@@ -28,19 +38,20 @@ Choose **System WGC**, **Auto**, **X2 / Game overlay / Native** and select one t
 | X2 adaptive / Alpha 2 | Unchanged A2 control |
 | X2 cadence / Alpha 2.1 | A2 with a recent-arrival deadline guard |
 | X2 balanced / Alpha 2.2 | Mixed-cadence recognition and balanced midpoint scheduling |
-| X2 stutter / Alpha 2.3 | A2.2 timing + bounded worker-spike recovery |
+| X2 stutter / Alpha 2.3 | A2.2 timing + original worker-spike recovery |
+| X2 recovery / Alpha 2.7 | Same timing; bounded adaptive retry policy (default) |
 
 Alpha 2.4 adds an optional way to find where a slow worker request spent
 its time. Keep **X2 stutter / Alpha 2.3** selected to reproduce that policy.
-Startup still selects Legacy. Plain **System WGC** keeps tracing off.
+Startup selects Alpha 2.7 recovery in this candidate. Plain **System WGC** keeps tracing off.
 
 For a matched diagnostic comparison, switch only the WGC menu between
 **System WGC + trace and marker** and **System WGC + trace, marker and worker phases**.
 The latter appends per-job timings to `qwfg-phase.csv`. Look for
 `worker_phases_requested=1` in the local log. Stop between sessions.
-Both trace modes add work and mark the output. No timing policy, capture
-interval, synchronization, resolution or shader changed. No speedup has
-been measured. See [TESTS.md](TESTS.md) for the comparison procedure.
+Both trace modes add work and mark the output. Switching trace modes does
+not change timing, capture interval, synchronization, resolution or shader.
+No hardware speedup has been measured. See [TESTS.md](TESTS.md) for the comparison procedure.
 
 Stop between runs. F10 remains available. Half FG is a separate manual
 choice. Capture only, Real only and refresh fallback ignore X2 timing.

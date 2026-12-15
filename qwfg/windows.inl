@@ -49,6 +49,7 @@ struct Config {
     bool paced=false,trace=false,stable=false,fastBudget=false,guardedCadence=false,balancedCadence=false,stutterRecovery=false;
     bool workerPhases=false;
     Scale scale=Scale::native;
+    bool recovery27=false;
 };
 struct Average {
     uint64_t n=0;
@@ -98,7 +99,7 @@ struct Metrics {
     WorkSize work{};
     bool reduced=false,activeHalf=false;
     uint64_t downscales=0,upscales=0,balancedJobs=0,halfJobs=0,scaleSwitches=0;
-    Average down,engine,up;
+    Average down,engine,up,fenceResidual;
     Average creditMid,creditReal,inputContext,backContext;
     Average age,copy,flush,outputFlush,captureFlush,worker,workerSubmitted,flow,submit,backcopy,present,gap,realAge,midAge;
     Us last=0;
@@ -183,7 +184,7 @@ void summary(Session& s,Us start,const char* label){
         " [n/mean/peak_ms] drain=",m.drain," surface=",m.surface," context_enter=",m.waitContext,
         " capture_to_publish=",m.handoff," worker_dispatch=",m.dispatch,
         " worker_request_to_completion=",m.requestCost," worker_request_budget=",m.requestBudget," input_key=",m.keyIn,
-        " queue_submit=",m.queue," fence_wait=",m.fence," output_key=",m.keyOut," result_host=",m.resultHost,
+        " queue_submit=",m.queue," fence_wait=",m.fence," fence_minus_measured_gpu=",m.fenceResidual," output_key=",m.keyOut," result_host=",m.resultHost,
         " pool_query=",m.queryCall," copy_end=",m.copyCall," frame_close=",m.close," WGC_age=",m.age," capture_copy_host=",m.copy," shared_flush=",m.flush,
         " downscale_gpu=",m.down," engine_gpu=",m.engine," upscale_gpu=",m.up,
         " output_flush=",m.outputFlush," capture_flush=",m.captureFlush," worker=",m.worker," worker_submitted=",m.workerSubmitted," interpolate_gpu=",m.flow," submit_fence_host=",m.submit,
@@ -199,7 +200,7 @@ struct Sample {
     double handoff,dispatch,keyIn,keyOut,queue,fence,resultHost,close,flush,creditMid,context,requestCost,requestBudget;
     WorkSize work{};
     bool reduced=false,activeHalf=false;
-    double down=-1,engine=-1,up=-1;
+    double down=-1,engine=-1,up=-1,fenceResidual=-1;
     double seconds=0,capture=0,accepted=0,real=0,mid=0,coverage=0;
     double gpu=-1,worker=-1,submitted=-1,copy=-1,present=-1,credit=-1,gap=-1;
     uint64_t jobs=0,late=0,replace=0,budget=0,noCredit=0,earlyReject=0,preSubmitAbort=0,noResult=0;
@@ -227,6 +228,7 @@ struct Sample {
         close=mean(a.close,b.close);flush=mean(a.flush,b.flush);creditMid=mean(a.creditMid,b.creditMid);
         context=mean(a.waitContext,b.waitContext);
         work=a.work;reduced=a.reduced;activeHalf=a.activeHalf;
+        fenceResidual=mean(a.fenceResidual,b.fenceResidual);
         down=mean(a.down,b.down);engine=mean(a.engine,b.engine);up=mean(a.up,b.up);
         gpu=mean(a.flow,b.flow);worker=mean(a.worker,b.worker);submitted=mean(a.workerSubmitted,b.workerSubmitted);copy=mean(a.copy,b.copy);
         present=mean(a.present,b.present);credit=mean(a.creditReal,b.creditReal);gap=mean(a.gap,b.gap);
@@ -260,7 +262,7 @@ void intervalLog(const Sample& v,unsigned hud){
         " capture_to_publish_ms=",v.handoff," frame_close_ms=",v.close," capture_context_ms=",v.context,
         " worker_dispatch_ms=",v.dispatch," worker_request_ms=",v.requestCost," worker_budget_ms=",v.requestBudget,
         " input_key_ms=",v.keyIn," shared_flush_ms=",v.flush,
-        " queue_submit_ms=",v.queue," fence_wait_ms=",v.fence," output_key_ms=",v.keyOut,
+        " queue_submit_ms=",v.queue," fence_wait_ms=",v.fence," fence_minus_measured_gpu_ms=",v.fenceResidual," output_key_ms=",v.keyOut,
         " result_host_ms=",v.resultHost," mid_credit_ms=",v.creditMid,
         " real_credit_ms=",v.credit," present_gap_ms=",v.gap," jobs=",v.jobs," late=",v.late,
         " replaced_real=",v.replace," budget_skip=",v.budget," no_credit=",v.noCredit,

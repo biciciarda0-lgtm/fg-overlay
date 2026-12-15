@@ -1,6 +1,32 @@
-# QWFG 1.1.0 Alpha 2.6 · GPU workload scaling
+# QWFG 1.1.0 Alpha 2.7 · bounded recovery and interop
 
-## Why measure the handoff
+## Alpha 2.7 architecture
+The new recovery policy is enabled by the separate Alpha 2.7 timing option.
+It does not alter any calculated midpoint, cutoff or real presentation target.
+All existing worker, real-priority, presentation credit, trusted timestamp
+and sequence gates apply before optional work can launch. Late submissions
+must still drain; no second job is queued or forced through a pending fence.
+A scale change invalidates the cheap-history estimate, not the recorded
+cost, and requalifies at the existing gates.
+
+Batch the three independent image ownership transitions and the private
+scratch dependency into one acquisition barrier and the three releases into
+one release barrier. Retain ALL_COMMANDS and access scopes deliberately:
+optimistic narrowing or asynchronous reuse of imported resources requires
+separate cross-API validation. No Flush, keyed ownership or fence wait is
+removed. The fence minus measured GPU time is only an overlapping residual;
+it may include queueing, ownership, barriers, timestamp scopes and CPU wake.
+Fewer barrier calls do not imply a measured reduction in GPU wait.
+
+Adaptive FG now observes actual submitted request duration relative to
+the original job budget and the fence interval. A rolling 16-job history
+avoids reacting to one spike. Two GPU-related misses or six tight jobs
+downshift; sustained headroom (90 published samples) is required to upshift.
+Missing GPU measurements age the pressure history but never trigger a switch.
+Both engines and sequence-keyed caches are kept independent, and only swap
+after confirmed completion.
+
+## Why measure the handoff (Alpha 2.4 historical baseline)
 
 **Evidence.** In unmatched uncapped sessions, Alpha 2.3 reached 46.31 real
 and 43.65 generated submissions/s with 4.24% budget exclusions. A later

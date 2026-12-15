@@ -9,7 +9,7 @@ namespace qw {
 struct WorkerSample {
     Id id=0;
     Us duration=0,budget=0,finished=0;
-    bool submitted=false,published=false;
+    bool submitted=false,published=false,changedScale=false;
 };
 // Optional diagnostics only. A skipped stage stays -1, even on a partially
 // completed request. The GPU interval overlaps the host measurements.
@@ -96,7 +96,7 @@ public:
         row.budget=p.decision;
         row.guardFloor=p.guardFloor;row.guardAdvance=p.guardAdvance;
         row.balancedShift=p.balancedShift;row.mixedMean=p.a22?p.mixedCadence.average:0;
-        row.cost=p.cost;row.probeDelay=p.probeDelay;
+        row.cost=p.cost;row.probeDelay=p.a27?p.recovery27.delay(now):p.probeDelay;
         active=true;
         return a==Admission::generate&&!phases.empty()?&phases[rows.size()-1]:nullptr;
     }

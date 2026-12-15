@@ -32,8 +32,8 @@ struct Stats {
 // before admitting the next source. Model independent worker completion,
 // deadline/arrival race and finite host drawing; no physical scanout claims.
 Stats replay(const std::vector<Input>& inputs,bool guarded,bool spikes=false,
-             Us draw=500,unsigned hz=144,bool balanced=false,bool stutter=false,int pattern=0){
-    Plan p(autoCap(hz),hz,true,true,false,true,guarded,balanced,stutter);
+             Us draw=500,unsigned hz=144,bool balanced=false,bool stutter=false,int pattern=0,bool a27=false){
+    Plan p(autoCap(hz),hz,true,true,false,true,guarded,balanced,stutter,a27);
     Stats s;
     Us now=0,workerEnd=0,workerCost=0,workerBudget=0;
     Id workerId=0,ready=0,lastToken=0;
@@ -209,6 +209,21 @@ int main(int argc,char** argv){
     stutterCompare("cluster17",inputs({20833}),6);
     stutterCompare("repeat_spikes",inputs({20833}),7);
     stutterCompare("persistent_after_cheap",inputs({20833}),8);
+    // A2.7 runs the existing asynchronous event model, including mixed
+    // WGC cadence, busy worker, slow Present, and sustained spikes.
+    for(int pattern=0;pattern<=8;++pattern){
+        for(bool mixed:{false,true}){
+            auto data=mixed?inputs({41667,41667,20833,41667,20833}):inputs({20833});
+            auto before=replay(data,false,false,500,144,true,true,pattern);
+            auto after=replay(data,false,false,500,144,true,true,pattern,true);
+            CHECK(after.real+2>=before.real);
+            if(!pattern)CHECK(after.fg==before.fg&&after.gaps==before.gaps);
+            after.print("a27/"+std::to_string(pattern)+(mixed?"/mixed30":"/48"));
+        }
+    }
+    auto slowOld=replay(inputs({20833}),false,false,4400,144,true,true,1);
+    auto slowNew=replay(inputs({20833}),false,false,4400,144,true,true,1,true);
+    CHECK(slowNew.real>=slowOld.real&&slowNew.late<=slowOld.late);
     SpikeRecovery spike;
     for(Us t=100000;t<=160000;t+=20000)spike.observe(2000,9000,t,true);
     spike.observe(12000,9000,180000,false);
