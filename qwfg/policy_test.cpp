@@ -329,7 +329,36 @@ void retiredRetryRegression(){
     VERIFY(s.accept(start,start+maxAge(s.interval))==Source::Take::invalid&&s.reason==Source::Reject::old);
     std::cout<<"Expired retry retirement, stale skip preservation and exact age boundary passed\n";
 }
+void copyPolicyRegression(){
+    InputCache cache;
+    VERIFY(!cache.hit(0)&&!cache.hit(1)&&cache.front==0);
+    // A completed Vulkan pair returns B on key 0.
+    cache.publishB(2,false);
+    VERIFY(cache.hit(2)&&cache.front==1&&!cache.fromCanceled&&Keys(cache.hit(2)).acquire[0]==0);
+    // Cancellation while waiting for locks or before writing does not
+    // publish anything: the previous valid cache remains untouched.
+    VERIFY(!copyBudget(start+950,start+1000,500));
+    VERIFY(cache.hit(2)&&!cache.hit(3)&&cache.front==1);
+    // Cancellation after copy/flush/release: exact B can be the next A.
+    cache.publishB(3,true);
+    VERIFY(cache.hit(3)&&!cache.hit(2)&&cache.front==0&&cache.fromCanceled);
+    unsigned oldCopies=2,patchedCopies=cache.hit(3)?1:2;
+    VERIFY(patchedCopies==1&&Keys(cache.hit(3)).acquire[0]==0);
+    // A later real or focus discontinuity has a different ID: never reuse
+    // an unrelated image just because it occupies the previous slot.
+    VERIFY(!cache.hit(5)&&Keys(cache.hit(5)).acquire[0]==1);
+    cache.publishB(6,false);
+    VERIFY(cache.front==1&&cache.hit(6)&&!cache.fromCanceled);
+    VERIFY(copyBudget(start,start+501,500)&&!copyBudget(start,start+500,500));
+    VERIFY(!copyBudget(start,start)&&!copyBudget(start+1,start));
+    CopyCounts counts{2,3,1,4};
+    VERIFY(counts.total()==10&&counts.logicalMiBs(1048576,2.)==5.);
+    VERIFY(counts.logicalMiBs(1048576,0.)==0.);
+    std::cout<<"Cancelled-input reuse: "<<oldCopies<<" -> "<<patchedCopies
+             <<" copies in matching pair; stale ID, deadline and payload accounting passed\n";
+}
 int main(){
+    copyPolicyRegression();
     rejectedWorkerRegression();
     retiredRetryRegression();
     adaptiveReplay();

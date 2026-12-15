@@ -1,6 +1,22 @@
-# QWFG 1.0.3.1 · Windows x64 validation candidate
+# QWFG 1.0.3.2 · Windows x64 validation candidate
 
 External X2 interpolation for one selected SDR window. The goal is an ordered stream of real frames with a generated midpoint between adjacent frames. **Game testing is still required.** Successful overlay Presents can include identical images. Neither their count nor a compute benchmark measures game FPS or scanout.
+
+## Patch 1.0.3.2
+
+This limited patch retains the existing interpolation algorithm, frame
+pacing and presentation settings. Recheck the deadline after shared
+texture acquisition and immediate-context contention, skipping obsolete
+copies. If a cancelled input transaction already flushed B and returned
+its key to zero, reuse those exact pixels as the next A when IDs match.
+No CPU image readback is added to the live path.
+
+The interval and session log count capture, shared input, private result
+and back-buffer copies separately. The logical_copy_mib_s field counts
+one BGRA frame payload per copy, not measured VRAM bandwidth, and excludes
+internal shader traffic. Session totals distinguish input copies avoided
+after acquisition, cancelled inputs retained/reused, and back-buffer
+copies skipped at freshness checks. Real game FPS impact remains unknown.
 
 ## Patch 1.0.3.1
 

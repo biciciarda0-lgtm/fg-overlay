@@ -1,4 +1,16 @@
-# QWFG 1.0.3.1 validation
+# QWFG 1.0.3.2 validation
+
+## 1.0.3.2 copy regression
+
+The policy test verifies exact-ID reuse of a cancelled input (two copies
+become one when the next A matches B), stale ID rejection, deadline gates,
+and copy-byte accounting. The WARP two-device test writes a distinct
+pattern, flushes and releases key zero without interpolation, then
+acquires key zero on the other device and compares the reused bytes.
+This tests the D3D11 key-zero handoff, not actual Vulkan hardware import.
+Check the 5 s copy counts and logical payload rate against 1.0.3.1 in
+the same scene and cap; actual VRAM bandwidth, game FPS, and real-world
+cancellation frequency require a physical A/B run.
 
 ## 1.0.3.1 ticket regression
 

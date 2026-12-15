@@ -63,6 +63,7 @@ struct Output {
     HMONITOR monitor{};
     RECT rect{};
     com_ptr<IDXGISwapChain1> chain;
+    com_ptr<ID3D11Multithread> mt;
     com_ptr<IDCompositionDevice> composition;
     com_ptr<IDCompositionTarget> root;
     com_ptr<IDCompositionVisual> visual;
@@ -105,6 +106,7 @@ struct Output {
     }
     void open(HMONITOR mon){
         monitor=mon;
+        mt=g.ctx.as<ID3D11Multithread>();
         WNDCLASSW wc{};wc.lpfnWndProc=overlayProc;wc.hInstance=GetModuleHandleW(nullptr);
         wc.lpszClassName=L"QWFG.Output.1";
         require(RegisterClassW(&wc)||GetLastError()==ERROR_CLASS_ALREADY_EXISTS,"Overlay class");
@@ -139,19 +141,40 @@ struct Output {
         place();
     }
     Draw draw(ID3D11Texture2D* src,Id token,Us deadline){
+        auto fresh=[&]{return s.running()&&focused(s.cfg.target)&&!s.newer()&&copyBudget(nowUs(),deadline);};
+        auto abandonBeforeCopy=[&]{
+            if(prepared!=token)s.count([](Metrics& m){++m.backAvoided;});
+            return Draw::late;
+        };
+        if(!fresh())return abandonBeforeCopy();
         if(!grant.acquire(latency.get())){
             grant.miss(s,(token&1)!=0);return Draw::credit;
         }
-        if(nowUs()>=deadline)return Draw::late;
         if(prepared!=token){
             Us t=nowUs();
             com_ptr<ID3D11Texture2D> back;
             hr(chain->GetBuffer(0,__uuidof(ID3D11Texture2D),back.put_void()),"Swap buffer");
-            g.ctx->CopyResource(back.get(),src);
+            if(!fresh())return abandonBeforeCopy();
+            CopyTiming copyTiming;
+            bool copied=false;
+            {
+                ContextGuard guard(mt.get(),copyTiming);
+                if(copyBudget(guard.entered,deadline)&&s.running()){
+                    g.ctx->CopyResource(back.get(),src);
+                    copied=true;
+                }
+            }
+            if(!copied){
+                s.count([&](Metrics& m){m.backContext.add(copyTiming.enter/1e3);});
+                return abandonBeforeCopy();
+            }
             prepared=token;
-            s.count([&](Metrics& m){m.backcopy.add((nowUs()-t)/1e3);});
+            s.count([&](Metrics& m){
+                m.backContext.add(copyTiming.enter/1e3);
+                m.backcopy.add((nowUs()-t)/1e3);
+            });
         }
-        if(!s.running()||!focused(s.cfg.target)||s.newer()||nowUs()>=deadline)return Draw::late;
+        if(!fresh())return Draw::late;
         auto t=nowUs();
         HRESULT rc=chain->Present(1,DXGI_PRESENT_DO_NOT_WAIT);
         auto end=nowUs();
@@ -398,10 +421,10 @@ void runSession(Session& s){
     unsigned hz=refresh(mon);
     bool automatic=s.cfg.cap==0;
     if(automatic)s.cfg.cap=autoCap(hz?hz:120);
-    s.count([&](Metrics& m){m.hz=hz;});
-    report("QWFG 1.0.3.1 start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
+    s.count([&](Metrics& m){m.hz=hz;m.frameBytes=uint64_t(g.w)*g.h*4;});
+    report("QWFG 1.0.3.2 start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
         " adapter=",winrt::to_string(s.cfg.adapter)," dimensions=",g.w,"x",g.h,
-        " cap=",s.cfg.cap," automatic=",automatic," hz=",hz," mode=",s.cfg.mode==Mode::x2?"X2":s.cfg.mode==Mode::preview?"preview":
+        " frame_payload_bytes=",uint64_t(g.w)*g.h*4," cap=",s.cfg.cap," automatic=",automatic," hz=",hz," mode=",s.cfg.mode==Mode::x2?"X2":s.cfg.mode==Mode::preview?"preview":
         s.cfg.mode==Mode::real?"real_only":"capture_only"," qpc_hz=",qpcFrequency()," wgc_tick_ns=100");
     Worker worker(s,g);
     if((s.cfg.mode==Mode::x2||s.cfg.mode==Mode::preview)&&doubleRate(s.cfg.cap,hz)){
@@ -432,10 +455,15 @@ void warpTest(){
     b.real=8;b.mid=4;b.captured=12;b.accepted=10;b.flow.add(4);
     a=b;a.real+=60;a.mid+=30;a.captured+=68;a.accepted+=65;a.flow.add(2);
     a.workerSubmitted.add(3);++a.earlyMidReject;++a.workerPreSubmitAbort;
+    a.frameBytes=1048576;
+    a.copyCall.add(1);a.inputCopies+=2;a.outputFlush.add(1);a.backcopy.add(1);
+    ++a.inputAvoided;++a.backAvoided;++a.cacheReuseAfterCancel;
     Sample interval(a,b,1000000);
     require(interval.real==60&&interval.mid==30&&interval.capture==68&&interval.accepted==65&&
             interval.coverage==50&&interval.gpu==2&&interval.worker==-1&&interval.submitted==3&&
-            interval.earlyReject==1&&interval.preSubmitAbort==1,"Interval delta failed");
+            interval.earlyReject==1&&interval.preSubmitAbort==1&&
+            interval.copies.total()==5&&interval.logicalCopyMiBs==5&&interval.avoided==2&&interval.reused==1,
+            "Interval delta failed");
     Graphics g;g.w=128;g.h=96;
     hr(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,
         nullptr,0,D3D11_SDK_VERSION,g.dev.put(),nullptr,g.ctx.put()),"WARP device");
@@ -507,6 +535,25 @@ void warpTest(){
     other->Unmap(verify.get(),0);
     require(same,"Keyed output stale or overwritten");
     report("WARP two-device keyed output and cancellation passed");
+    // A canceled input transaction has written B and returned key 0, but
+    // never submitted interpolation. The next reader acquires key 0 and
+    // sees those exact bytes without a second copy into the shared image.
+    auto changed=pattern;
+    for(auto& pixel:changed)pixel^=0x00ffffffu;
+    g.ctx->UpdateSubresource(src.get(),0,nullptr,changed.data(),g.w*4,0);
+    require(writer->AcquireSync(0,1000)==S_OK,"WARP cancelled input key 0");
+    g.ctx->CopyResource(shared.get(),src.get());g.ctx->Flush();
+    hr(writer->ReleaseSync(0),"WARP retain cancelled input");
+    require(reader->AcquireSync(0,1000)==S_OK,"WARP reuse cancelled input key 0");
+    require(consumeOutput(other.get(),destination.get(),remote.get(),reader.get())>=0,"WARP reuse copy");
+    other->CopyResource(verify.get(),destination.get());
+    hr(other->Map(verify.get(),0,D3D11_MAP_READ,0,&view),"WARP reused input map");
+    same=true;
+    for(unsigned y=0;y<g.h;++y)same&=!memcmp(static_cast<char*>(view.pData)+view.RowPitch*y,
+        changed.data()+y*g.w,4*g.w);
+    other->Unmap(verify.get(),0);
+    require(same,"Cancelled input contents not preserved");
+    report("WARP cancelled input key-0 reuse and payload deltas passed");
     Session session(Config{});
     Plan p(60,144,true);
     Event credit;

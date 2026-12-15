@@ -112,8 +112,8 @@ struct Interop {
     SharedImage input[2]{{vk},{vk}};
     SharedImage output{vk};
     com_ptr<ID3D11Texture2D> result;
-    Id cachedId=0;
-    int front=0;
+    InputCache cache;
+    com_ptr<ID3D11Multithread> mt;
     void open(Graphics& g,const Config& cfg){
         vk.open();
         Options options; options.list=true;
@@ -134,6 +134,7 @@ struct Interop {
         for(auto& i:input)i.create(g.dev.get(),VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT);
         output.create(g.dev.get(),VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
         result=g.texture();
+        mt=g.ctx.as<ID3D11Multithread>();
         vk.prepareEngine();
         report("Vulkan=",vk.gpu.prop.deviceName," driver_raw=",vk.gpu.prop.driverVersion,
             " queue=",vk.gpu.family," timestamp_bits=",vk.gpu.bits,
@@ -147,25 +148,60 @@ struct Interop {
     bool generate(Session& s,Graphics& g,const Job& job,const Publication& pub,bool& submitted){
         auto fresh=[&](Us margin){
             return pub.accepts(job.b->frame.id)&&s.running()&&focused(s.cfg.target)&&
-                   !s.newer()&&nowUs()+margin<job.deadline;
+                   !s.newer()&&copyBudget(nowUs(),job.deadline,margin);
         };
         if(!fresh(500))return false;
-        auto& a=input[front];auto& b=input[front^1];
-        bool cached=cachedId==job.a->frame.id;
+        auto& a=input[cache.front];auto& b=input[cache.front^1];
+        bool cached=cache.hit(job.a->frame.id);
+        bool reuseCanceled=cached&&cache.fromCanceled;
         // Copy only B on a consecutive pair. Key 0 returned by Vulkan
         // already permits the next acquire of cached A without D3D access.
         if(!cached)a.lock(0);
         try{b.lock(0);}catch(...){if(!cached)a.unlock(0);throw;}
-        if(!cached)g.ctx->CopyResource(a.tex.get(),job.a->tex.get());
-        g.ctx->CopyResource(b.tex.get(),job.b->tex.get());
+        // The keyed waits can consume the remaining budget. Never submit
+        // a pixel copy or flush if the ticket is already obsolete.
+        auto abandonUntouched=[&]{
+            if(!cached)a.unlock(0);
+            b.unlock(0);
+            s.count([&](Metrics& m){m.inputAvoided+=cached?1:2;++m.inputAbortBeforeCopy;});
+        };
+        if(!fresh(500)){abandonUntouched();return false;}
+        CopyTiming copyTiming;
+        bool copied=false;
+        {
+            ContextGuard guard(mt.get(),copyTiming);
+            // The context lock itself can stall behind capture or Present.
+            // Only check the clock, publication and stop here; never take a
+            // session mutex or wait for a keyed mutex/GPU while holding it.
+            if(copyBudget(guard.entered,job.deadline,500)&&pub.accepts(job.b->frame.id)&&s.running()){
+                if(!cached)g.ctx->CopyResource(a.tex.get(),job.a->tex.get());
+                g.ctx->CopyResource(b.tex.get(),job.b->tex.get());
+                copied=true;
+            }
+        }
+        if(!copied){
+            s.count([&](Metrics& m){m.inputContext.add(copyTiming.enter/1000.);});
+            abandonUntouched();return false;
+        }
         auto before=nowUs();
         g.ctx->Flush(); // publish shared writes together before cross-API release
         auto flushed=nowUs();
-        s.count([&](Metrics& m){m.flush.add((flushed-before)/1000.);});
+        s.count([&](Metrics& m){
+            m.flush.add((flushed-before)/1000.);
+            m.inputContext.add(copyTiming.enter/1000.);
+            m.inputCopies+=cached?1:2;
+            m.cacheReuseAfterCancel+=reuseCanceled;
+        });
         bool submit=fresh(300);
         if(!cached)a.unlock(submit?1:0);
         b.unlock(submit?1:0);
-        if(!submit){cachedId=0;return false;}
+        if(!submit){
+            // B is fully copied, flushed and released on key 0. If it is
+            // later the exact A of a new pair, keep it instead of reuploading.
+            cache.publishB(job.b->frame.id,true);
+            s.count([](Metrics& m){++m.cachedAfterCancel;});
+            return false;
+        }
         // From here the worker must drain key 1, even after cancellation.
         a.desc.sequence=job.a->frame.id;b.desc.sequence=job.b->frame.id;
         vk.begin();
@@ -178,7 +214,7 @@ struct Interop {
         k.pAcquireKeys=keys.acquire;k.pReleaseKeys=keys.release;k.pAcquireTimeouts=timeout;
         submitted=true;
         auto duration=vk.execute(a.desc,b.desc,output.desc,true,&k,release,this);
-        front^=1;cachedId=job.b->frame.id;
+        cache.publishB(job.b->frame.id,false);
         output.lock(1);
         // Only expose a normal D3D texture. The presenter never waits on
         // an external mutex and never holds one while calling DXGI.

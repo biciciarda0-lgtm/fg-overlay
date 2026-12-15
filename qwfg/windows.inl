@@ -78,11 +78,13 @@ struct Metrics {
     uint64_t jobs=0,completed=0,real=0,mid=0,late=0,skipped=0,stale=0,abandoned=0,submittedCost=0;
     uint64_t noCredit=0,drawing=0,cached=0,paused=0;
     uint64_t workerPreSubmitAbort=0,workerNoResult=0,earlyMidReject=0;
+    uint64_t frameBytes=0,inputCopies=0,inputAvoided=0,inputAbortBeforeCopy=0;
+    uint64_t cachedAfterCancel=0,cacheReuseAfterCancel=0,backAvoided=0;
     uint64_t noCreditMid=0,noCreditReal=0,creditProbe=0,creditCanceled=0,midLostCredit=0;
     uint64_t pendingSeen=0,pendingKept=0,replaceExpired=0,replaceMissing=0;
     uint64_t replaceMid=0,replaceAfter=0,replaceOnly=0;
     unsigned latency=0;
-    Average creditMid,creditReal;
+    Average creditMid,creditReal,inputContext,backContext;
     Average age,copy,flush,outputFlush,captureFlush,worker,workerSubmitted,flow,submit,backcopy,present,gap,realAge,midAge;
     Us last=0;
     unsigned hz=0;
@@ -122,7 +124,9 @@ struct Session {
 };
 void summary(Session& s,Us start,const char* label){
     auto m=s.snapshot();
-    report(std::fixed,std::setprecision(3),label," seconds=",(nowUs()-start)/1e6,
+    CopyCounts copies{m.copyCall.n,m.inputCopies,m.outputFlush.n,m.backcopy.n};
+    double seconds=(nowUs()-start)/1e6;
+    report(std::fixed,std::setprecision(3),label," seconds=",seconds,
         " hz=",m.hz," WGC=",m.captured," accepted=",m.accepted," limited=",m.limited,
         " invalid_stamp=",m.invalid," pool_busy=",m.busy," mailbox_replaced=",m.replaced,
         " drained_extra=",m.drained," evaluated=",m.evaluated," focus_discard=",m.unfocused,
@@ -133,6 +137,10 @@ void summary(Session& s,Us start,const char* label){
         " seeds=",m.seeds," expired_real=",m.expiredReal,
         " jobs=",m.jobs," completed=",m.completed," submitted_cost_samples=",m.submittedCost," worker_pre_submit_abort=",m.workerPreSubmitAbort," worker_no_result=",m.workerNoResult," early_mid_reject=",m.earlyMidReject," cached_A=",m.cached,
         " real_present=",m.real," generated_present=",m.mid," late_mid=",m.late,
+        " capture_copies=",copies.capture," input_copies=",copies.input," result_copies=",copies.result," back_copies=",copies.back,
+        " logical_copy_mib_s=",copies.logicalMiBs(m.frameBytes,seconds),
+        " input_copies_avoided=",m.inputAvoided," input_abort_before_copy=",m.inputAbortBeforeCopy,
+        " cached_after_cancel=",m.cachedAfterCancel," cache_reuse_after_cancel=",m.cacheReuseAfterCancel," back_copies_avoided=",m.backAvoided,
         " admission_skip=",m.skipped," stale=",m.stale," replaced_real=",m.abandoned,
         " pending_seen=",m.pendingSeen," pending_kept=",m.pendingKept,
         " replace_expired=",m.replaceExpired," replace_missing_credit=",m.replaceMissing,
@@ -150,7 +158,7 @@ void summary(Session& s,Us start,const char* label){
         " [n/mean/peak_ms] drain=",m.drain," surface=",m.surface," context_enter=",m.waitContext,
         " pool_query=",m.queryCall," copy_end=",m.copyCall," frame_close=",m.close," WGC_age=",m.age," capture_copy_host=",m.copy," shared_flush=",m.flush,
         " output_flush=",m.outputFlush," capture_flush=",m.captureFlush," worker=",m.worker," worker_submitted=",m.workerSubmitted," interpolate_gpu=",m.flow," submit_fence_host=",m.submit,
-        " back_copy_host=",m.backcopy," Present_host=",m.present," gap=",m.gap,
+        " input_context_enter=",m.inputContext," back_context_enter=",m.backContext," back_copy_host=",m.backcopy," Present_host=",m.present," gap=",m.gap,
         " credit_wait_mid=",m.creditMid," credit_wait_real=",m.creditReal,
         " real_age=",m.realAge," mid_age=",m.midAge);
 }
@@ -160,6 +168,9 @@ struct Sample {
     double seconds=0,capture=0,accepted=0,real=0,mid=0,coverage=0;
     double gpu=-1,worker=-1,submitted=-1,copy=-1,present=-1,credit=-1,gap=-1;
     uint64_t jobs=0,late=0,replace=0,budget=0,noCredit=0,earlyReject=0,preSubmitAbort=0,noResult=0;
+    CopyCounts copies{};
+    uint64_t avoided=0,reused=0;
+    double logicalCopyMiBs=0;
     static double mean(const Average& a,const Average& b){
         return a.n>b.n?(a.sum-b.sum)/(a.n-b.n):-1.;
     }
@@ -175,6 +186,11 @@ struct Sample {
         noCredit=a.noCredit-b.noCredit;
         earlyReject=a.earlyMidReject-b.earlyMidReject;preSubmitAbort=a.workerPreSubmitAbort-b.workerPreSubmitAbort;
         noResult=a.workerNoResult-b.workerNoResult;
+        copies={a.copyCall.n-b.copyCall.n,a.inputCopies-b.inputCopies,
+                a.outputFlush.n-b.outputFlush.n,a.backcopy.n-b.backcopy.n};
+        avoided=(a.inputAvoided-b.inputAvoided)+(a.backAvoided-b.backAvoided);
+        reused=a.cacheReuseAfterCancel-b.cacheReuseAfterCancel;
+        logicalCopyMiBs=copies.logicalMiBs(a.frameBytes,seconds);
     }
 };
 void intervalLog(const Sample& v,unsigned hud){
@@ -184,7 +200,9 @@ void intervalLog(const Sample& v,unsigned hud){
         " gpu_ms=",v.gpu," worker_ms=",v.worker," worker_submitted_ms=",v.submitted," capture_copy_ms=",v.copy," present_ms=",v.present,
         " real_credit_ms=",v.credit," present_gap_ms=",v.gap," jobs=",v.jobs," late=",v.late,
         " replaced_real=",v.replace," budget_skip=",v.budget," no_credit=",v.noCredit,
-        " early_mid_reject=",v.earlyReject," pre_submit_abort=",v.preSubmitAbort," worker_no_result=",v.noResult," hud=",hud);
+        " early_mid_reject=",v.earlyReject," pre_submit_abort=",v.preSubmitAbort," worker_no_result=",v.noResult,
+        " capture_copies=",v.copies.capture," input_copies=",v.copies.input," result_copies=",v.copies.result," back_copies=",v.copies.back,
+        " logical_copy_mib_s=",v.logicalCopyMiBs," stale_copies_avoided=",v.avoided," canceled_input_reused=",v.reused," hud=",hud);
 }
 unsigned refresh(HMONITOR monitor){
     MONITORINFOEXW m{};m.cbSize=sizeof(m);

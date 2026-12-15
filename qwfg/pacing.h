@@ -246,6 +246,29 @@ inline int memoryIndex(uint32_t image,uint32_t handle,uint32_t local){
     for(unsigned i=0;i<32;++i)if(mask&(1u<<i))return int(i);
     return -1;
 }
+// The worker owns the two shared input slots. A B image becomes reusable
+// only after all its D3D writes have been flushed and the key has returned
+// to 0 (either by an aborted D3D transaction or a completed Vulkan fence).
+// Frame serials do not repeat in a session, even across focus resets.
+struct InputCache {
+    unsigned front=0;
+    Id id=0;
+    bool fromCanceled=false;
+    bool hit(Id a)const{return id!=0&&id==a;}
+    void publishB(Id b,bool canceled){front^=1;id=b;fromCanceled=canceled;}
+};
+inline bool copyBudget(Us now,Us deadline,Us margin=0){
+    return deadline>now && deadline-now>margin;
+}
+// Counts only application-issued D3D11 image copies: not shader traffic,
+// compositor traffic, physical bus bandwidth or allocation size.
+struct CopyCounts {
+    uint64_t capture=0,input=0,result=0,back=0;
+    uint64_t total()const{return capture+input+result+back;}
+    double logicalMiBs(uint64_t frameBytes,double seconds)const{
+        return seconds>0?double(total())*double(frameBytes)/(1048576.*seconds):0.;
+    }
+};
 struct Keys {
     uint64_t acquire[3],release[3];
     explicit Keys(bool cached):acquire{cached?0u:1u,1,0},release{0,0,1}{}

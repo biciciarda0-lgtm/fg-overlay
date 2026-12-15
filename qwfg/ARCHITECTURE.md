@@ -1,4 +1,19 @@
-# QWFG 1.0.3.1 engineering review
+# QWFG 1.0.3.2 engineering review
+
+## 1.0.3.2 copy budget
+
+After acquiring the input keys, the worker checks freshness again. The
+short immediate-context lock groups input copies and rechecks the
+deadline and publication without waiting on GPU or session locks.
+If no write occurred, return both acquired keys to zero and leave the
+cache unchanged. If B was copied, flushed and released to zero before
+submission was cancelled, retain its exact frame ID in the cache; a
+subsequent matching A uses the same existing cached-input keyed protocol.
+The swap-chain path also rechecks freshness before the back-buffer copy
+and deadline after context entry. Native credits and final Present checks
+remain unchanged. No change to shader passes or external barriers.
+Copy payload counts and context-entry timings are diagnostic estimates,
+not measured transfer bandwidth or proof of game FPS improvement.
 
 ## What carried over
 
