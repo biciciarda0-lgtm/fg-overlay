@@ -1,4 +1,4 @@
-# QWFG 1.0.1 validation
+# QWFG 1.0.2 validation
 
 ## Automated checks
 
@@ -63,3 +63,14 @@ Linux CI compiles the same `replay_test.cpp` twice. The baseline includes the ac
 Both builds give the same respective rows at caps 30 and 72. The original gap on a rejected sample explains lost midpoints in this trace. It does not establish the distribution of rejection reasons on hardware.
 
 Additional tests cover conversion of 100 ns ticks and QPC frequencies, adjacent duplicates and reordering, large backwards steps, bounded positive lead, an old burst, cap phase, a lost focus epoch, return from prolonged stalls and clock fallback. A 144 Hz callback stream with arrival jitter simulates ten seconds of real-only output at each cap. It yields 300, 600 and 720 successful tickets. Retry tests require a busy midpoint to yield at its cutoff even if its retry time is later. WARP also rejects an expired capture before issuing a copy.
+
+## 1.0.2 clock and output regression
+
+Linux CI compiles the same `clock_replay.cpp` against the 1.0.1 production header at `1725842cee93aa08f663811230027ba786cacc7b` and the current header. Windows runs the current fixture as well. It supplies 120 synthetic source frames at approximately 48 Hz with small jitter, a cap of 60, a 144 Hz display setting, 3–6 ms WGC lead, a 0.3 ms ownership cost and a 1.9–2.1 ms simulated worker. The test checks unchanged timestamps, worker readiness, monotonic output identity and the earliest real presentation time. It assumes immediate presentation credit and successful Presents.
+
+| Production policy | Real tickets | Jobs | Midpoint tickets | Clock skips |
+| --- | ---: | ---: | ---: | ---: |
+| 1.0.1 | 120 | 0 | 0 | 119 |
+| 1.0.2 | 120 | 119 | 119 | 0 |
+
+These are deterministic policy counts, not hardware measurements or a replay of private logs. The duplicate, rejection, stall, WARP image and Vulkan image tests remain. Additional tests cover a 6.2 ms lead, the 8 ms boundary and its rejection one microsecond beyond, a sharp change in lead, 30 blocked real replacements, stale candidate retention, recovery and cooldown after actual midpoint losses. The Windows test simulates simultaneous producer, stop and credit events with the production wait helper. It does not create a physical swap chain.

@@ -77,6 +77,11 @@ struct Metrics {
     uint64_t captured=0,accepted=0,limited=0,invalid=0,busy=0,replaced=0;
     uint64_t jobs=0,completed=0,real=0,mid=0,late=0,skipped=0,stale=0,abandoned=0;
     uint64_t noCredit=0,drawing=0,cached=0,paused=0;
+    uint64_t noCreditMid=0,noCreditReal=0,creditProbe=0,creditCanceled=0,midLostCredit=0;
+    uint64_t pendingSeen=0,pendingKept=0,replaceExpired=0,replaceMissing=0;
+    uint64_t replaceMid=0,replaceAfter=0,replaceOnly=0;
+    unsigned latency=0;
+    Average creditMid,creditReal;
     Average age,copy,flush,outputFlush,captureFlush,worker,flow,submit,backcopy,present,gap,realAge,midAge;
     Us last=0;
     unsigned hz=0;
@@ -127,6 +132,11 @@ void summary(Session& s,Us start,const char* label){
         " jobs=",m.jobs," completed=",m.completed," cached_A=",m.cached,
         " real_present=",m.real," generated_present=",m.mid," late_mid=",m.late,
         " admission_skip=",m.skipped," stale=",m.stale," replaced_real=",m.abandoned,
+        " pending_seen=",m.pendingSeen," pending_kept=",m.pendingKept,
+        " replace_expired=",m.replaceExpired," replace_missing_credit=",m.replaceMissing,
+        " replace_mid_pending=",m.replaceMid," replace_after_mid=",m.replaceAfter," replace_real_only=",m.replaceOnly,
+        " max_frame_latency=",m.latency," no_credit_mid=",m.noCreditMid," no_credit_real=",m.noCreditReal,
+        " credit_probe_hit=",m.creditProbe," credit_cancel=",m.creditCanceled," mid_lost_credit=",m.midLostCredit,
         " no_credit=",m.noCredit," still_drawing=",m.drawing," pauses=",m.paused,
         " skip_replace=",m.skip[size_t(Skip::replace)]," skip_worker=",m.skip[size_t(Skip::worker)],
         " skip_credit=",m.skip[size_t(Skip::credit)]," skip_retry=",m.skip[size_t(Skip::retry)],
@@ -139,6 +149,7 @@ void summary(Session& s,Us start,const char* label){
         " pool_query=",m.queryCall," copy_end=",m.copyCall," frame_close=",m.close," WGC_age=",m.age," capture_copy_host=",m.copy," shared_flush=",m.flush,
         " output_flush=",m.outputFlush," capture_flush=",m.captureFlush," worker=",m.worker," interpolate_gpu=",m.flow," submit_fence_host=",m.submit,
         " back_copy_host=",m.backcopy," Present_host=",m.present," gap=",m.gap,
+        " credit_wait_mid=",m.creditMid," credit_wait_real=",m.creditReal,
         " real_age=",m.realAge," mid_age=",m.midAge);
 }
 unsigned refresh(HMONITOR monitor){

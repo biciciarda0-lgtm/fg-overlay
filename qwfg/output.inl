@@ -2,6 +2,19 @@
 // Only this thread owns the swap chain, latency handle and prepared ticket.
 struct Grant {
     bool held=false;
+    Us since=0;
+    bool waitingMid=false;
+    void miss(Session& s,bool mid){
+        since=nowUs();waitingMid=mid;
+        s.count([&](Metrics& m){
+            ++m.noCredit;
+            if(mid)++m.noCreditMid;else ++m.noCreditReal;
+        });
+    }
+    void cancelWait(Session& s){
+        if(since)s.count([](Metrics& m){++m.creditCanceled;});
+        since=0; // An already consumed grant belongs to the chain.
+    }
     bool acquire(HANDLE credit){
         if(held)return true;
         DWORD r=WaitForSingleObject(credit,0);
@@ -14,13 +27,26 @@ struct Grant {
         bool armed=timer&&SetWaitableTimer(timer,&due,0,nullptr,nullptr,FALSE);
         HANDLE handles[]={s.stop.h.get(),s.wake.h.get(),nullptr,nullptr};
         DWORD n=2;
-        bool useCredit=credit&&p.creditMissing&&p.pending.id&&!held;
+        bool useCredit=credit&&p.creditMissing&&!held;
         if(useCredit)handles[n++]=credit;
         if(armed)handles[n++]=timer;
         auto r=MsgWaitForMultipleObjectsEx(n,handles,armed?INFINITE:DWORD((us+999)/1000),
                                          QS_ALLINPUT,MWMO_INPUTAVAILABLE);
         require(r!=WAIT_FAILED,"Output wait failed");
-        if(useCredit&&r==WAIT_OBJECT_0+2){held=true;p.grant();}
+        if(!useCredit||r==WAIT_OBJECT_0)return; // stop wins even with simultaneous signals
+        // A producer wake has the lower index. Latch a simultaneous grant
+        // before admission sees stale creditMissing. A direct wait already
+        // consumed its grant and must never probe a second time.
+        bool direct=r==WAIT_OBJECT_0+2;
+        if(direct)held=true;
+        else if(!s.running()||!acquire(credit))return;
+        p.grant();
+        Us end=nowUs();
+        s.count([&](Metrics& m){
+            m.creditProbe+=!direct;
+            if(since)(waitingMid?m.creditMid:m.creditReal).add((end-since)/1e3);
+        });
+        since=0;
     }
 };
 LRESULT CALLBACK overlayProc(HWND h,UINT msg,WPARAM w,LPARAM l){
@@ -96,6 +122,10 @@ struct Output {
         hr(g.factory->CreateSwapChainForComposition(g.dev.get(),&sd,nullptr,chain.put()),"Composition swap chain");
         auto c=chain.as<IDXGISwapChain2>();
         hr(c->SetMaximumFrameLatency(1),"Set latency");
+        UINT configured=0;
+        hr(c->GetMaximumFrameLatency(&configured),"Read latency");
+        s.count([&](Metrics& m){m.latency=configured;});
+        report("swap_buffers=",sd.BufferCount," max_frame_latency=",configured);
         latency.attach(c->GetFrameLatencyWaitableObject());
         require(bool(latency),"Missing swap-chain credit");
         auto dx=g.dev.as<IDXGIDevice>();
@@ -110,7 +140,7 @@ struct Output {
     }
     Draw draw(ID3D11Texture2D* src,Id token,Us deadline){
         if(!grant.acquire(latency.get())){
-            s.count([](Metrics& m){++m.noCredit;});return Draw::credit;
+            grant.miss(s,(token&1)!=0);return Draw::credit;
         }
         if(nowUs()>=deadline)return Draw::late;
         if(prepared!=token){
@@ -148,6 +178,7 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
     bool active=false;
     Us validFrom=0;
     auto resetFocus=[&](){
+        display.grant.cancelWait(s);
         worker.cancel();validFrom=nowUs();display.hide();p.reset();previous.reset();current.reset();s.take();
         lastSuccess=0;
         s.count([](Metrics& m){m.last=0;++m.paused;++m.focusReset;});
@@ -193,8 +224,12 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
             s.state(L"Capture only  /  no presentation");continue;
         }
         if(next){
-            bool replacing=bool(current);
-            auto decision=p.take(next->frame,nowUs(),worker.available());
+            bool free=worker.available();
+            Us admission=nowUs();
+            bool replacing=p.pending.id!=0;
+            bool expired=admission>=p.expiry,missing=p.creditMissing;
+            bool hadMid=p.mid,sentMid=p.afterMid;
+            auto decision=p.take(next->frame,admission,free);
             if(decision!=Admission::stale){
                 if(replacing)worker.cancel();
                 current=next;
@@ -202,8 +237,16 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                     worker.start({previous,current,p.cutoff});
             }
             s.count([&](Metrics& m){
-                if(decision==Admission::stale){++m.stale;return;}
-                m.abandoned+=replacing;
+                m.pendingSeen+=replacing;
+                if(decision==Admission::stale){++m.stale;m.pendingKept+=replacing;return;}
+                if(replacing){
+                    ++m.abandoned;
+                    m.replaceExpired+=expired;
+                    m.replaceMissing+=missing;
+                    if(hadMid)++m.replaceMid;
+                    else if(sentMid)++m.replaceAfter;
+                    else ++m.replaceOnly;
+                }
                 if(decision==Admission::generate)++m.jobs;
                 else if(decision==Admission::seed)++m.seeds;
                 else if(p.skip!=Skip::none){++m.skipped;++m.skip[size_t(p.skip)];}
@@ -212,7 +255,10 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
         if(current&&!s.newer()){
             bool wasMid=p.mid;
             auto kind=p.action(nowUs(),ready);
-            if(wasMid&&!p.mid){worker.cancel();s.count([](Metrics& m){++m.late;});}
+            if(wasMid&&!p.mid){
+                worker.cancel();
+                s.count([&](Metrics& m){++m.late;m.midLostCredit+=p.creditMissing;});
+            }
             if(kind==Kind::expired){
                 s.count([](Metrics& m){++m.stale;++m.expiredReal;});current.reset();
             }else if(kind==Kind::mid||kind==Kind::real){
@@ -244,7 +290,7 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
         }
         display.grant.wait(s,p,display.latency.get(),timer.get(),ready);
     }
-    worker.cancel();p.stop();display.hide();
+    display.grant.cancelWait(s);worker.cancel();p.stop();display.hide();
 }
 
 void runSession(Session& s){
@@ -262,7 +308,7 @@ void runSession(Session& s){
     HMONITOR mon=MonitorFromWindow(s.cfg.target.hwnd,MONITOR_DEFAULTTONEAREST);
     unsigned hz=refresh(mon);
     s.count([&](Metrics& m){m.hz=hz;});
-    report("QWFG 1.0.1 start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
+    report("QWFG 1.0.2 start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
         " adapter=",winrt::to_string(s.cfg.adapter)," dimensions=",g.w,"x",g.h,
         " cap=",s.cfg.cap," hz=",hz," mode=",s.cfg.mode==Mode::x2?"X2":s.cfg.mode==Mode::preview?"preview":
         s.cfg.mode==Mode::real?"real_only":"capture_only"," qpc_hz=",qpcFrequency()," wgc_tick_ns=100");
@@ -366,11 +412,28 @@ void warpTest(){
     Plan p(60,144,true);
     Event credit;
     Grant grant;
-    p.pending.id=1;p.creditMissing=true;p.expiry=nowUs()+50000;
+    p.pending.id=1;p.expiry=nowUs()+50000;
+    p.result(Kind::real,Draw::credit,nowUs());grant.miss(session,false);
     credit.set();session.wake.set();
     grant.wait(session,p,credit.h.get(),nullptr);
-    require(!grant.held,"Producer lost priority");
+    require(grant.held&&!p.creditMissing&&!credit.signaled()&&!session.wake.signaled(),
+            "Simultaneous producer and grant not serviced");
+    // A retry with an existing credit must not consume another signal.
+    credit.set();
+    require(grant.acquire(credit.h.get())&&credit.signaled(),"Consumed grant twice");
+    grant.held=false;
+    p.result(Kind::mid,Draw::credit,nowUs());grant.miss(session,true);
+    session.wake.set();
     grant.wait(session,p,credit.h.get(),nullptr);
-    require(grant.held&&!credit.signaled()&&grant.acquire(credit.h.get()),"Consumed grant lost");
+    require(!grant.held&&p.creditMissing,"Fabricated credit");
+    credit.set();
+    grant.wait(session,p,credit.h.get(),nullptr);
+    auto m=session.snapshot();
+    require(grant.held&&!p.creditMissing&&!credit.signaled()&&m.creditProbe==1&&
+            m.creditReal.n==1&&m.creditMid.n==1&&m.noCredit==2,"Grant accounting failed");
+    grant.held=false;p.creditMissing=true;
+    session.stop.set();session.wake.set();credit.set();
+    grant.wait(session,p,credit.h.get(),nullptr);
+    require(!grant.held&&p.creditMissing&&credit.signaled(),"Stop lost priority");
     report("WARP copy, bounded pool and simulated credit passed");
 }

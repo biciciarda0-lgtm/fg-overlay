@@ -74,15 +74,18 @@ void capturePolicy(unsigned cap){
     p.reset();s.gap();s.gap();
     t+=step;
     Us early=t-3000;
-    VERIFY(s.accept(t,early)==T::frame&&!s.trusted&&s.serial==9);
+    VERIFY(s.accept(t,early)==T::frame&&s.trusted&&s.serial==9);
     VERIFY(admit(t,early)==Admission::seed);
     VERIFY(p.action(t-1,0)==Kind::wait&&p.action(t,0)==Kind::real);
     p.result(Kind::real,Draw::ok,t);
     t+=step;
     VERIFY(s.accept(t,t-500)==T::frame&&s.trusted);
-    VERIFY(admit(t,t-500)==Admission::cadence&&p.skip==Skip::clock);
-    VERIFY(p.action(t-1,0)==Kind::wait&&p.action(t,0)==Kind::real);
-    p.result(Kind::real,Draw::ok,t);
+    VERIFY(admit(t,t-500)==Admission::generate);
+    VERIFY(p.action(t-1,0)==Kind::wait&&p.action(t,0)==Kind::wait);
+    VERIFY(p.action(p.midDue,s.serial)==Kind::mid);
+    p.result(Kind::mid,Draw::ok,p.midDue);
+    VERIFY(p.action(p.realDue,0)==Kind::real);
+    p.result(Kind::real,Draw::ok,p.realDue);
     VERIFY(!inFocusEpoch({8,t,t-2000},t-1000));
     VERIFY(!inFocusEpoch({8,t-2000,t},t-1000));
     VERIFY(inFocusEpoch({8,t,t},t));
@@ -117,7 +120,75 @@ void capturePolicy(unsigned cap){
     }
     VERIFY(shown==cap*10&&stream.serial==shown);
 }
+void pressureReplay(){
+    Plan p(60,144,true);
+    auto at=[&](Id i){return start+Us(i)*p.step;};
+    auto take=[&](Id i){return p.take({i,at(i),at(i)},at(i),true);};
+    auto real=[&](Id i){
+        VERIFY(p.pending.id==i&&p.action(p.realDue,0)==Kind::real);
+        p.result(Kind::real,Draw::ok,p.realDue);
+    };
+    VERIFY(take(1)==Admission::seed);real(1);
+    VERIFY(take(2)==Admission::generate);
+    VERIFY(p.action(p.midDue,2)==Kind::mid);
+    p.result(Kind::mid,Draw::ok,p.midDue);
+    VERIFY(p.action(p.realDue,0)==Kind::real);
+    p.result(Kind::real,Draw::credit,p.realDue);
+    // One real after a midpoint, then a long run of blocked real-only
+    // replacements. Only the latest ID can use the eventual credit.
+    for(Id i=3;i<=32;++i){
+        VERIFY(take(i)==Admission::pressure && p.skip==Skip::replace);
+        VERIFY(p.pending.id==i&&p.action(at(i),2)==Kind::wait);
+        VERIFY(!p.mid&&!p.cool&&!p.failures);
+    }
+    VERIFY(take(31)==Admission::stale&&p.pending.id==32);
+    p.grant();real(32);
+    VERIFY(take(33)==Admission::generate);
+    // A lost midpoint counts once, even if the real is also replaced.
+    VERIFY(p.action(p.midDue,33)==Kind::mid);
+    p.result(Kind::mid,Draw::credit,p.midDue);
+    VERIFY(p.action(p.cutoff,33)==Kind::wait&&p.failures==1);
+    VERIFY(take(34)==Admission::pressure&&p.failures==1&&!p.cool);
+    p.grant();real(34);
+    VERIFY(take(35)==Admission::generate);
+    VERIFY(take(36)==Admission::pressure&&p.failures==2&&p.cool>at(36));
+    real(36);
+    VERIFY(take(37)==Admission::pressure&&p.skip==Skip::cooldown);real(37);
+    VERIFY(take(45)==Admission::cadence);real(45);
+    VERIFY(take(46)==Admission::generate);
+}
+void leadBoundary(){
+    Plan p(60,144,true);
+    Source s(60);
+    auto t=start;
+    auto accept=[&](Us arrival){
+        VERIFY(s.accept(t,arrival)==Source::Take::frame);
+        return p.take({s.serial,t,arrival,s.trusted},arrival,true);
+    };
+    VERIFY(accept(t-8000)==Admission::seed);
+    VERIFY(p.action(t-1,0)==Kind::wait&&p.action(t,0)==Kind::real);
+    p.result(Kind::real,Draw::ok,t);
+    t+=p.step;
+    // A sudden 9 ms age change passes the independent host/source
+    // interval checks, but cannot authorize a pair.
+    VERIFY(accept(t+1000)==Admission::cadence&&p.skip==Skip::clock);
+    p.result(Kind::real,Draw::ok,t+1000);
+    t+=p.step;
+    VERIFY(accept(t-6200)==Admission::generate);
+    VERIFY(p.realDue>=t&&p.action(p.midDue,s.serial)==Kind::mid);
+    p.result(Kind::mid,Draw::ok,p.midDue);
+    VERIFY(p.action(t-1,s.serial)==Kind::wait);
+    VERIFY(p.action(p.realDue,s.serial)==Kind::real);
+    p.result(Kind::real,Draw::ok,p.realDue);
+    t+=p.step;
+    VERIFY(s.accept(t,t-8001)==Source::Take::invalid&&s.reason==Source::Reject::future);
+    VERIFY(accept(t-8000)==Admission::generate);
+    p.dropMid(t-4000);
+    VERIFY(p.action(t-1,0)==Kind::wait&&p.action(t,0)==Kind::real);
+}
 int main(){
+    pressureReplay();
+    leadBoundary();
     VERIFY(wgcUs(10000019)==1000001);
     VERIFY(qpcUs(10000019,10000000)==wgcUs(10000019));
     VERIFY(qpcUs(24000000000012LL,24000000)==1000000000000LL);
@@ -142,7 +213,10 @@ int main(){
     VERIFY(p.action(p.realDue,2)==Kind::wait);
     p.grant();real();
     VERIFY(p.last.id==3);
-    VERIFY(take(4)==Admission::pressure);real();
+    VERIFY(p.failures==1 && p.cool==0);
+    VERIFY(take(4)==Admission::generate);
+    VERIFY(p.action(p.midDue,4)==Kind::mid);
+    p.result(Kind::mid,Draw::ok,p.midDue);real();
     VERIFY(take(12)==Admission::cadence);real();
     VERIFY(take(13,false)==Admission::pressure);real();
     VERIFY(take(14)==Admission::generate);

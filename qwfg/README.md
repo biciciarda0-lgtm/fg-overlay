@@ -1,6 +1,12 @@
-# QWFG 1.0.1 · Windows x64 validation candidate
+# QWFG 1.0.2 · Windows x64 validation candidate
 
 External X2 interpolation for one selected SDR window. The goal is an ordered stream of real frames with a generated midpoint between adjacent frames. **Game testing is still required.** Successful overlay Presents can include identical images. Neither their count nor a compute benchmark measures game FPS or scanout.
+
+## What changed in 1.0.2
+
+Small, consistent WGC timestamp leads can now qualify for X2. Raw timestamps are unchanged. A real frame always waits for its source time. Both preview and overlay keep one pending application ticket and a maximum DXGI frame latency of one. The owner checks for a simultaneous presentation grant after a producer wake. Replacing a real-only ticket no longer adds a failed interpolation.
+
+To check this change, run preview and full overlay separately at the same source cap, refresh and resolution. Compare equal in-focus intervals. A smooth preview alone does not establish that interpolation ran. Check the differences in `jobs`, `completed` and `generated_present`, then compare `skip_clock`, credit waits and gaps. Physical testing is still required.
 
 ## First run
 
@@ -36,5 +42,8 @@ Start with the same cap and resolution in Capture only, Real only, then X2. Keep
 - `limited` records cap drops. `pool_busy`, `copy_expired` and `copy_focus_lost` separate ownership failures. `accepted` counts distinct timestamps published to the mailbox. Different timestamps can still have identical pixels. `lead_over_1ms` and `clock_real_only` describe subsets of accepted frames.
 - `capture_copy_host` now covers attempted ownership copies, including failed attempts. Check `surface`, `context_enter`, `pool_query`, `copy_end` and `frame_close` for spikes. `drain` and `capture_flush` are separate. These are host durations. Context entry includes time waiting on the D3D11 runtime lock. The counters do not identify the cause of a driver stall.
 - `focus_reset` counts focus losses. `idle_hide` counts prolonged output gaps without clearing the mailbox. `source_gap` marks a large timestamp step. The `skip_*` counts partition admission skips by the first failing guard, including source/arrival cadence, sequence, clock, output pressure, worker availability and budget. A skipped job is distinct from a submitted job missing its deadline.
+- `lead_over_1ms` is now descriptive only. `clock_real_only` counts accepted frames marked untrusted after repeated anomalies. `skip_clock` also covers pairs with excessive change in clock lead.
+- `no_credit_mid` and `no_credit_real` split failed first credit checks. `credit_wait_mid` and `credit_wait_real` give completed waits by starting phase, in count / mean / peak ms. A wait can span multiple tickets. `credit_cancel` counts waits abandoned on focus reset or orderly stop. `credit_probe_hit` counts successful zero-time probes after another event wins. `mid_lost_credit` counts midpoint expirations seen by the scheduler while still missing a grant. These are host observations. `max_frame_latency` is the value read from DXGI, or zero without a swap chain.
+- `pending_seen` counts arrivals evaluated with a pending ticket. A stale candidate leaves it intact (`pending_kept`). Actual replacements (`replaced_real`) split into `replace_mid_pending`, `replace_after_mid` and `replace_real_only`. The overlapping subsets `replace_missing_credit` and `replace_expired` indicate missing permission or an already expired ticket. Mailbox replacements happen upstream.
 
 See [TESTS.md](TESTS.md) for the offline benchmark, manual A/B procedure and log sharing. [ARCHITECTURE.md](ARCHITECTURE.md) describes synchronization, limitations and the upstream fix. The wrapper and adapted LarpFG code are MIT licensed. ZeroFG and Vulkan headers use Apache-2.0. See LICENSE, NOTICE and licenses/.

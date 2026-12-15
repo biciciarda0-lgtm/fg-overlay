@@ -1,4 +1,4 @@
-name: QWFG 1.0.1 Windows x64
+name: QWFG 1.0.2 Windows x64
 on:
   push:
     branches: [qwfg]
@@ -14,20 +14,25 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Verify scope and replay the original QWFG 1.0.0 policy
+      - name: Verify scope and replay the original QWFG 1.0.0 and 1.0.1 policies
         shell: bash
         run: |
           set -euo pipefail
           test "$GITHUB_REF" = refs/heads/qwfg
-          base=f4131e2fb238828fbb44fb453a229281434455b4
-          test "$(git rev-parse refs/tags/qwfg-v1.0.0)" = "$base"
+          original=f4131e2fb238828fbb44fb453a229281434455b4
+          base=1725842cee93aa08f663811230027ba786cacc7b
+          test "$(git rev-parse refs/tags/qwfg-v1.0.0)" = "$original"
+          test "$(git rev-parse refs/tags/qwfg-v1.0.1)" = "$base"
           git merge-base --is-ancestor "$base" HEAD
           git diff --no-renames --name-status "$base" HEAD > "$RUNNER_TEMP/scope"
           cat "$RUNNER_TEMP/scope"
           awk -F '\t' '($1 != "A" && $1 != "M") || ($2 !~ /^qwfg\// && $2 != ".github/workflows/qwfg-windows.yml") {exit 1}' "$RUNNER_TEMP/scope"
-          git show "$base:qwfg/pacing.h" > "$RUNNER_TEMP/pacing.h"
+          git show "$original:qwfg/pacing.h" > "$RUNNER_TEMP/pacing.h"
           g++ -std=c++20 -DQWFG_BASELINE -I"$RUNNER_TEMP" qwfg/replay_test.cpp -o "$RUNNER_TEMP/replay-original"
           "$RUNNER_TEMP/replay-original"
+          git show "$base:qwfg/pacing.h" > "$RUNNER_TEMP/pacing.h"
+          g++ -std=c++20 -DQWFG_CLOCK_BASELINE -I"$RUNNER_TEMP" qwfg/clock_replay.cpp -o "$RUNNER_TEMP/replay-clock"
+          "$RUNNER_TEMP/replay-clock"
       - name: Linux software Vulkan with synchronization validation
         shell: bash
         run: |
@@ -56,7 +61,7 @@ jobs:
       - name: Check portable ZIP and extracted CLI without assuming a GPU
         shell: pwsh
         run: |
-          $zip = 'QWFG-v1.0.1-windows-x64.zip'
+          $zip = 'QWFG-v1.0.2-windows-x64.zip'
           Compress-Archive -Path package/* -DestinationPath $zip
           Expand-Archive $zip -DestinationPath verified
           $expected = 'QWFG.exe','README.md','ARCHITECTURE.md','TESTS.md','LICENSE','NOTICE','licenses/ZeroFG-Apache-2.0.txt','licenses/ZeroFG-ATTRIBUTION.md','licenses/Vulkan-Headers-LICENSE.md'
@@ -81,13 +86,13 @@ jobs:
           Invoke-QwfgCheck '--live' 1
           Invoke-QwfgCheck '--list-adapters' @(0,1)
           $log = Get-Content './verified/qwfg-benchmark.log' -Raw
-          if (!$log.Contains('QWFG 1.0.1 offline') -or $log -notmatch 'adapter=|ERROR ') { throw 'Missing enumeration report' }
+          if (!$log.Contains('QWFG 1.0.2 offline') -or $log -notmatch 'adapter=|ERROR ') { throw 'Missing enumeration report' }
           Write-Host 'Device enumeration is diagnostic only. No physical Windows GPU test.'
           Get-FileHash $zip -Algorithm SHA256 | Format-List
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: qwfg-tested-zip
-          path: QWFG-v1.0.1-windows-x64.zip
+          path: QWFG-v1.0.2-windows-x64.zip
           if-no-files-found: error
   publish:
     needs: [windows, software]
@@ -105,13 +110,13 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          tag=qwfg-v1.0.1
-          zip=QWFG-v1.0.1-windows-x64.zip
+          tag=qwfg-v1.0.2
+          zip=QWFG-v1.0.2-windows-x64.zip
           unzip -t "$zip"
           sha256sum "$zip"
           test "$(gh api "repos/$GH_REPO/branches/qwfg" --jq .commit.sha)" = "$GITHUB_SHA"
           tags=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$tag" --jq '.[].ref')
           test -z "$tags"
           gh release create "$tag" "$zip" --target "$GITHUB_SHA" --prerelease --latest=false \
-            --title 'QWFG 1.0.1 | Capture and pacing validation candidate' \
-            --notes 'Repeated WGC timestamps no longer break adjacent real pairs. Adds capture and skip diagnostics, bounded clock fallback and stall recovery. Live results require retesting. Extract the ZIP to a writable folder and run QWFG.exe. Choose an SDR window, adapter and matching source cap. Start with Capture only and Real only before X2. Ctrl+Shift+F11 stops capture. Includes the offline benchmark, architecture review, test checklist and licenses. Windows build, scheduler, WARP, hidden UI, extracted ZIP and Linux Lavapipe image checks passed. WGC, D3D11/Vulkan interop, presentation, latency and game performance still require physical Windows testing. Interpolation adds delay and can show artifacts or identical frames.'
+            --title 'QWFG 1.0.2 | Clock and overlay pacing validation candidate' \
+            --notes 'Accepts coherent bounded WGC timestamp leads for interpolation, retains simultaneous swap-chain grants and separates real replacements from midpoint losses. Includes per-phase credit diagnostics. Live results require retesting. Extract the ZIP to a writable folder and run QWFG.exe. Choose an SDR window, adapter and matching source cap. Start with Capture only and Real only before X2. Ctrl+Shift+F11 stops capture. Includes the offline benchmark, architecture review, test checklist and licenses. Windows build, scheduler, WARP, hidden UI, extracted ZIP and Linux Lavapipe image checks passed. WGC, D3D11/Vulkan interop, presentation, latency and game performance still require physical Windows testing. Interpolation adds delay and can show artifacts or identical frames.'

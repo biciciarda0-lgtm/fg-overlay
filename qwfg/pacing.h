@@ -77,7 +77,9 @@ struct Source {
         if(jumped)target=0;
         if(serial && (jumped||interrupted))++serial;
         interrupted=false;
-        trusted=stamp<=now+1000 && bad<3;
+        // A bounded lead is common on WGC. Plan checks the two clocks
+        // together once there is a pair. Never rewrite either timestamp.
+        trusted=bad<3;
         bad=0;accepted=stamp;
         if(!target || stamp-target>=interval/2)target=stamp;
         target+=interval;
@@ -116,10 +118,9 @@ struct Plan {
            f.id<=std::max(last.id,pending.id)||f.source<=std::max(last.source,pending.source))
             return Admission::stale;
         bool replacing=pending.id!=0;
-        if(replacing){
-            if(mid)retry=backoff=0; // a midpoint retry must not delay a new real
-            pressure(now);
-        }
+        // A real waiting for credit is not another failed interpolation.
+        // Only an outstanding midpoint can be lost here.
+        if(replacing && mid)dropMid(now);
         pending=f;mid=afterMid=false;
         expiry=f.source+maxAge(step);
         realDue=std::max(now,f.source);
@@ -139,6 +140,10 @@ struct Plan {
         else if(delta>step*3/2)skip=Skip::sourceSlow;
         else if(host<step/2)skip=Skip::hostFast;
         else if(host>step*7/4)skip=Skip::hostSlow;
+        // If either stamp leads, also require source and arrival intervals
+        // to agree within the existing skew budget. Large swings reseed.
+        else if((f.source>f.arrival || last.source>last.arrival) &&
+                (delta-host>maxLead(step) || host-delta>maxLead(step)))skip=Skip::clock;
         if(skip!=Skip::none)return Admission::cadence;
         // Base pacing on the source interval. Bound host lag and compressed
         // callbacks. Leave room for real even on a late or jittery tick.
@@ -148,7 +153,7 @@ struct Plan {
         cutoff=midDue+span/5;
         Us estimate=now-costAt<350000 ? cost : 0;
         if(now+std::max<Us>(800,estimate+350)>=cutoff){skip=Skip::budget;return Admission::budget;}
-        realDue=midDue+span/2;
+        realDue=std::max(f.source,midDue+span/2);
         mid=true;
         return Admission::generate;
     }

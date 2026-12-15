@@ -33,7 +33,7 @@ void replay(unsigned cap,unsigned duplicates){
 #else
     constexpr bool old=false;
 #endif
-    std::cout<<(old?"1.0.0":"1.0.1")<<" simulated cap="<<cap<<" hz=144 duplicates="<<duplicates
+    std::cout<<(old?"1.0.0":"1.0.2")<<" simulated cap="<<cap<<" hz=144 duplicates="<<duplicates
              <<" real="<<reals<<" mid="<<mids<<" rejects="<<rejected<<" serial="<<s.serial<<std::endl;
     check(reals==120 && rejected==120*duplicates && mids==(old&&duplicates?0:119));
     check(s.serial==120+(old?rejected:0));
