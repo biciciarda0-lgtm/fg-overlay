@@ -1,0 +1,18 @@
+name: QWFG Alpha 2 Windows tests
+on:
+  push:
+    branches: [qwfg-alpha2]
+    paths: ['qwfg/**', '.github/workflows/qwfg-alpha2-tests.yml']
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - run: cmake -S qwfg -B build -A "x64,version=10.0.26100.0" -DCMAKE_REQUIRE_FIND_PACKAGE_Python3=ON
+      - run: cmake --build build --config Release --parallel 2
+      - run: ctest --test-dir build -C Release --verbose --output-on-failure
