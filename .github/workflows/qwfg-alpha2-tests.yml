@@ -1,7 +1,7 @@
-name: QWFG Alpha 2.2 Windows tests
+name: QWFG Alpha 2.3 Windows tests
 on:
   push:
-    branches: [qwfg-alpha2-2]
+    branches: [qwfg-alpha2-3]
     paths: ['qwfg/**', '.github/workflows/qwfg-alpha2-tests.yml']
 permissions:
   contents: read
@@ -17,11 +17,11 @@ jobs:
       - run: cmake --build build --config Release --parallel 2
       - run: ctest --test-dir build -C Release --verbose --output-on-failure
 
-      - name: Package tested Alpha 2.2 build
+      - name: Package tested Alpha 2.3 build
         run: cmake --install build --config Release --prefix package
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: QWFG-1.1.0-Alpha2.2-win-x64
+          name: QWFG-1.1.0-Alpha2.3-win-x64
           path: package/
           if-no-files-found: error
           retention-days: 14
