@@ -5,6 +5,8 @@
 constexpr bool old=true;
 #else
 #include "diagnostics.h"
+#include "capture_path.h"
+#include <memory>
 constexpr bool old=false;
 #endif
 #include <iostream>
@@ -62,6 +64,116 @@ void replay(unsigned rate,bool slowClose,bool pressure,bool slowPresent=false){
 }
 
 #ifndef QWFG_CLOSE_FIRST
+struct FakeFrame {
+    struct State {Us& now;unsigned closes=0;bool fail=false;};
+    std::shared_ptr<State> state;
+    explicit operator bool()const{return bool(state);}
+    void Close(){
+        ++state->closes;
+        state->now+=70;
+        if(state->fail)throw std::runtime_error("synthetic Close failure");
+    }
+};
+
+void bufferedCapture(){
+    for(unsigned index=0;index<8;++index){
+        auto mode=wgcOption(index);
+        CHECK(mode.buffered==(index>=4)&&mode.paced==(index%2==1)&&mode.trace==(index%4>=2));
+        auto limit=wgcBuffers(mode.buffered);
+        CHECK(limit==(index>=4?4u:3u));
+        NoticeLatch latch;
+        CHECK(latch.notify(100,mode.buffered));
+        CHECK(latch.notify(120,mode.buffered)==!mode.buffered);
+        CHECK(latch.count==2&&latch.merged==1);
+        Us notice=latch.take();
+        CHECK(notice==100);
+        Us now=180;
+        auto clock=[&]{return now;};
+        std::array<std::shared_ptr<FakeFrame::State>,5> frames;
+        for(auto& f:frames)f=std::make_shared<FakeFrame::State>(FakeFrame::State{now});
+        unsigned polls=0;
+        CaptureFrame<FakeFrame> latest;
+        auto batch=drainLatest(latest,limit,notice,[&]{
+            now+=10;
+            if(!polls)CHECK(latch.notify(now,mode.buffered)); // races first poll
+            return FakeFrame{frames.at(polls++)};
+        },clock);
+        CHECK(polls==limit&&batch.count==limit&&latest.value.state==frames[limit-1]);
+        CHECK(batch.callbackDelay==90&&batch.discardClose==70*(limit-1));
+        CHECK(latch.take()==190&&latch.take()==-1);
+        for(unsigned i=0;i<frames.size();++i)CHECK(frames[i]->closes==unsigned(i+1<limit));
+        Us offer=0;
+        Retirement retired;
+        finishCopy([&]{offer=now;},[&]{
+            retired=retireCapture(latest,[&]{
+                CHECK(offer==now&&!frames[limit-1]->closes);
+                now+=42000;
+            },clock);
+        });
+        CHECK(!latest.value&&frames[limit-1]->closes==1);
+        CHECK(retired.release==42000&&retired.closeOnly==70&&retired.combined==42070);
+        CHECK(now-offer==42070);
+        auto empty=drainLatest(latest,limit,190,[]{return FakeFrame{};},clock);
+        CHECK(!empty.count&&empty.callbackDelay==-1&&!empty.discardClose&&!latest.value);
+    }
+
+    // Failed discard must release both the old and newly polled frame once,
+    // even when the secondary cleanup also fails.
+    Us now=0;
+    auto a=std::make_shared<FakeFrame::State>(FakeFrame::State{now,0,true});
+    auto b=std::make_shared<FakeFrame::State>(FakeFrame::State{now,0,true});
+    bool caught=false;
+    try{
+        CaptureFrame<FakeFrame> latest;
+        unsigned calls=0;
+        drainLatest(latest,4,-1,[&]{return FakeFrame{calls++?b:a};},[&]{return now;});
+    }catch(const std::runtime_error&){caught=true;}
+    CHECK(caught&&a->closes==1&&b->closes==1);
+}
+
+void deliveryHints(){
+    DeliveryHistory history;
+    CaptureEvidence c;
+    c.rawSpan=c.hostSpan=20000;c.batch=1;c.priorWork=400;
+    c.drain=100;c.callbackDelay=110;c.wait=19900;
+    for(int i=0;i<4;++i)CHECK(history.observe(c,true,120000,100000)==Delivery::normal);
+    auto classify=[history](CaptureEvidence sample,Us notice) {
+        auto copy=history;
+        return copy.observe(sample,true,notice,100000);
+    };
+    c.rawSpan=c.hostSpan=60000;c.wait=59000;
+    CHECK(classify(c,159000)==Delivery::lateNotice);
+    c.batch=2;CHECK(classify(c,159000)==Delivery::unclear);
+    c.batch=1;c.callbackDelay=-1;CHECK(classify(c,-1)==Delivery::unclear);
+    c.callbackDelay=12000;CHECK(classify(c,148000)==Delivery::unclear);
+    c.wait=10;c.priorWork=59990;
+    CHECK(classify(c,88100)==Delivery::producerBusy);
+    c.interrupted=true;
+    CHECK(history.observe(c,true,88100,100000)==Delivery::normal&&!history.samples);
+    c.interrupted=false;
+    CHECK(history.observe(c,false,88100,100000)==Delivery::normal&&!history.valid);
+
+    // A real gap must still break the sequence under both timing policies.
+    for(bool stutter:{false,true}){
+        Source source(72,true);
+        Plan plan(72,144,true,true,false,false,false,!stutter,stutter);
+        CHECK(source.accept(1000000,1000000)==Source::Take::frame);
+        CHECK(plan.take({source.serial,1000000,1000000},1000000,true)==Admission::seed);
+        CHECK(plan.action(1000000,0)==Kind::real);
+        plan.result(Kind::real,Draw::ok,1000100);
+        CHECK(source.accept(1060000,1060000)==Source::Take::frame&&source.jumped&&source.serial==3);
+        c.delivery=Delivery::lateNotice;
+        Frame after{source.serial,1060000,1060000,true,c};
+        CHECK(plan.take(after,1060000,true)==Admission::cadence&&plan.skip==Skip::sequence&&!plan.mid);
+        CHECK(plan.take(after,1060001,true)==Admission::stale);
+        CHECK(source.accept(1060000,1060001)==Source::Take::invalid);
+        source.gap();
+        CHECK(source.accept(1080000,1080000)==Source::Take::frame&&source.serial==5);
+        CHECK(!inFocusEpoch(after,1070000));
+        CHECK(plan.take({5,1080000,1080000},1130000,true)==Admission::stale);
+    }
+}
+
 void diagnostics(){
     CHECK(requestedTicks(72)==130000&&requestedTicks(60)==160000&&requestedTicks(30)==330000);
     CHECK(nextHudMode(0,true)==2&&nextHudMode(1,true)==2&&nextHudMode(2,true)==0);
@@ -111,6 +223,8 @@ void diagnostics(){
 int main(){
 #ifndef QWFG_CLOSE_FIRST
     diagnostics();
+    bufferedCapture();
+    deliveryHints();
 #endif
     replay(48,false,false);
     replay(48,true,false);

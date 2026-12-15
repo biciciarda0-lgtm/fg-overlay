@@ -1,4 +1,4 @@
-# QWFG 1.1.0 Alpha 2.3 · experimental Windows x64 prototype
+# QWFG 1.1.0 Alpha 3.0 · experimental Windows x64 prototype
 
 Choose **System WGC**, **Auto**, **X2 / Game overlay / Native** and select one timing mode.
 
@@ -11,16 +11,21 @@ Choose **System WGC**, **Auto**, **X2 / Game overlay / Native** and select one t
 | X2 balanced / Alpha 2.2 | Mixed-cadence recognition and balanced midpoint scheduling |
 | X2 stutter / Alpha 2.3 | A2.2 timing + bounded worker-spike recovery |
 
-For the new patch choose **X2 stutter / Alpha 2.3**. Compare with **X2 balanced / Alpha 2.2**. All older selectors remain available. Test in-game 30 FPS then uncapped at the same location, using
-System WGC + trace and Native first. Stop between runs; send each session ZIP.
-The new mode retains A2.2 timing. After a proven cheap worker history,
-one bounded recovery probe may resume optional work earlier after an
-isolated cost spike, without extending its deadline or bypassing credit,
-clock or sequence checks. Missing source frames cannot be reconstructed
-on time after a stall. The existing phase trace adds producer observations
-to help distinguish source delivery from producer processing. Physical
-scanout and game FPS remain unmeasured.
-No new capture API, engine, or log files were added.
+### Alpha 3.0 capture experiment
+
+Leave **System WGC** selected for the three-buffer control. Compare it with
+**Buffered System WGC** at the same timing setting, initially **X2 stutter /
+Alpha 2.3** or **X2 balanced / Alpha 2.2**. For a separate interval experiment,
+compare **Paced WGC** with **Buffered Paced WGC**. All four have a trace and
+marker variant. System, Legacy timing, Native and Auto remain the defaults.
+
+Buffered requests four capture buffers, drains at most four frames per wake
+and evaluates only the last one. It can absorb a short producer delay at the
+cost of an extra WGC buffer and potentially more discards, drain time or
+latency. It cannot restore missing deliveries. Frame Close still runs on the
+capture thread and may stall the next capture. Timing, worker budgets,
+interpolation and output settings are unchanged. No hardware benefit has
+been established. See [TESTS.md](TESTS.md) for matched comparisons.
 
 Stop between runs. F10 remains available. Half FG is a separate manual
 choice. Capture only, Real only and refresh fallback ignore X2 timing.
@@ -38,7 +43,7 @@ Neither the Half nor the trace-off comparison isolated a causal effect.
 Start capture from a writable directory. On stop, look beside the EXE
 under **logs/** for `QWFG-<Unix microseconds>-<PID>-<counter>.zip`.
 The app reserves a unique folder first. A session without output trace
-contains only `qwfg.log`. Choose **System WGC + trace and marker** with
+contains only `qwfg.log`. Choose any **+ trace and marker** variant with
 output for `qwfg-phase.csv`, `qwfg-trace.csv` and `qwfg-content.csv`
 in the same ZIP. The new fields and gates are in ARCHITECTURE.md.
 Old GUI logs and CSVs remain untouched. The offline benchmark retains
@@ -61,10 +66,10 @@ and Python available, run the following in PowerShell. CMake fetches the
 pinned dependencies. Keep the existing LICENSE, NOTICE and licenses.
 
 ```powershell
-cmake -S qwfg -B build-a2 -G "Visual Studio 17 2022" -A x64
-cmake --build build-a2 --config Release
-ctest --test-dir build-a2 -C Release --output-on-failure
-.\build-a2\Release\QWFG.exe
+cmake -S qwfg -B build-a3 -G "Visual Studio 17 2022" -A x64
+cmake --build build-a3 --config Release
+ctest --test-dir build-a3 -C Release --output-on-failure
+.\build-a3\Release\QWFG.exe
 ```
 
 The sections below document the earlier versions.
@@ -282,6 +287,7 @@ Start with the same cap and resolution in Capture only, Real only, then X2. Keep
 - `WGC = drained_extra + focus_discard + evaluated`. Only the newest frame in each batch is evaluated in focus. `invalid_stamp` separates zero/nonpositive, duplicate, backward, future and old in that order. A repeated old timestamp counts once per evaluation as a duplicate. `raw_age` is host minus WGC time for positive evaluated stamps. Negative values mean the stamp leads. Compare `raw_delta` with local `arrival_delta` for successive focused evaluations. No offset is applied.
 - `limited` records cap drops. `pool_busy`, `copy_expired` and `copy_focus_lost` separate ownership failures. `accepted` counts distinct timestamps published to the mailbox. Different timestamps can still have identical pixels. `lead_over_1ms` and `clock_real_only` describe subsets of accepted frames.
 - `capture_copy_host` now covers attempted ownership copies, including failed attempts. Check `surface`, `context_enter`, `pool_query`, `copy_end` and `frame_close` for spikes. `drain` and `capture_flush` are separate. These are host durations. Context entry includes time waiting on the D3D11 runtime lock. The counters do not identify the cause of a driver stall.
+- The `capture_summary` line splits `surface_release`, `close_only`, `discard_close` and `skipped_close`. Compare these with `producer_work`, `callback_to_dequeue`, `merged_notices` and `full_batches`. Only `drained_extra` counts known superseded frames. The `span_*` counts indicate timing patterns. See [ARCHITECTURE.md](ARCHITECTURE.md) for overlap and attribution limits.
 - `focus_reset` counts focus losses. `idle_hide` counts prolonged output gaps without clearing the mailbox. `source_gap` marks a large timestamp step. The `skip_*` counts partition admission skips by the first failing guard, including source/arrival cadence, sequence, clock, output pressure, worker availability and budget. A skipped job is distinct from a submitted job missing its deadline.
 - `lead_over_1ms` is now descriptive only. `clock_real_only` counts accepted frames marked untrusted after repeated anomalies. `skip_clock` also covers pairs with excessive change in clock lead.
 - `no_credit_mid` and `no_credit_real` split failed first credit checks. `credit_wait_mid` and `credit_wait_real` give completed waits by starting phase, in count / mean / peak ms. A wait can span multiple tickets. `credit_cancel` counts waits abandoned on focus reset or orderly stop. `credit_probe_hit` counts successful zero-time probes after another event wins. `mid_lost_credit` counts midpoint expirations seen by the scheduler while still missing a grant. These are host observations. `max_frame_latency` is the value read from DXGI, or zero without a swap chain.

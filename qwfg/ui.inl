@@ -92,7 +92,9 @@ struct App {
         rates=control(5,442,288,226,40);
         options=control(7,32,337,396,39);
         for(auto name:{L"System WGC",L"Paced WGC   /   experimental",
-                       L"System WGC + trace and marker",L"Paced WGC + trace and marker"})add(options,name);
+                       L"System WGC + trace and marker",L"Paced WGC + trace and marker",
+                       L"Buffered System WGC",L"Buffered Paced WGC",
+                       L"Buffered System WGC + trace and marker",L"Buffered Paced WGC + trace and marker"})add(options,name);
         SendMessageW(options,CB_SETCURSEL,0,0);
         timing=control(8,442,337,226,39);
         add(timing,L"X2 timing / Legacy");
@@ -130,10 +132,15 @@ struct App {
         require(src>=0&&size_t(src)<choices.size()&&exists(choices[src]),"Select a visible game window. Refresh if it changed.");
         require(dev>=0&&size_t(dev)<adapters.size()&&mode>=0&&mode<6&&rate>=0&&rate<4,"Select an adapter, mode and cap");
         int option=selected(options);
-        require(option>=0&&option<4,"Choose a WGC mode");
+        require(option>=0&&option<8,"Choose a WGC mode");
         static constexpr unsigned caps[]={0,30,60,72};
         auto selectedDevice=adapters[dev];
-        auto run=std::make_shared<Session>(Config{choices[src],outputMode(mode),caps[rate],selectedDevice.luid,selectedDevice.name,mode>=4,bool(option&1),option>=2,selected(timing)==1,selected(timing)==2,selected(timing)==3,selected(timing)==4,selected(timing)==5});
+        const auto captureMode=wgcOption(option);
+        const int policy=selected(timing);
+        Config config{choices[src],outputMode(mode),caps[rate],selectedDevice.luid,selectedDevice.name,
+            mode>=4,captureMode.paced,captureMode.trace,policy==1,policy==2,policy==3,policy==4,policy==5,
+            captureMode.buffered};
+        auto run=std::make_shared<Session>(std::move(config));
         require(RegisterHotKey(window,11,MOD_CONTROL|MOD_SHIFT|MOD_NOREPEAT,VK_F11)!=0,
                 "Ctrl + Shift + F11 is already in use. Capture did not start.");
         run->hudPlain=RegisterHotKey(window,10,MOD_NOREPEAT,VK_F10)!=0;
@@ -143,7 +150,7 @@ struct App {
             thread=std::thread([run,key=hudKey]{
                 run->protect([&]{
                     beginSessionLog(logPath("logs"));
-                    report("QWFG 1.1.0 Alpha 2.3 hud_hotkey=",run->hudPlain?"F10":key?"Ctrl+Shift+F10":"unavailable");
+                    report("QWFG 1.1.0 Alpha 3.0 hud_hotkey=",run->hudPlain?"F10":key?"Ctrl+Shift+F10":"unavailable");
                     runSession(*run);
                 });
                 if(!run->error.empty())report("stop_error=",run->error);
@@ -213,7 +220,7 @@ struct App {
         fill(dc,r,bg);
         for(int i=0;i<3;i++)fill(dc,box(32+i*10,29+i*4,6,30-i*4),i==1?blue:mint);
         text(dc,box(75,16,160,54),L"QWFG",large,ink);
-        text(dc,box(234,25,220,36),L"1.1.0 Alpha 2.3",bold,muted);
+        text(dc,box(234,25,220,36),L"1.1.0 Alpha 3.0",bold,muted);
         text(dc,box(449,25,219,36),session?L"●   SESSION ON":L"○   IDLE",bold,session?mint:muted,DT_RIGHT);
         fill(dc,box(32,80,636,1),edge);
         text(dc,box(32,97,636,23),L"Source window",bold,muted);
@@ -301,14 +308,14 @@ int gui(bool test=false){
         RECT r=app.box(0,0,700,708);
         DWORD style=WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX;
         AdjustWindowRectExForDpi(&r,style,FALSE,0,app.dpi);
-        auto h=CreateWindowExW(0,wc.lpszClassName,L"QWFG 1.1.0 Alpha 2.3   /   External frame generation",
+        auto h=CreateWindowExW(0,wc.lpszClassName,L"QWFG 1.1.0 Alpha 3.0   /   External frame generation",
             style,CW_USEDEFAULT,CW_USEDEFAULT,r.right-r.left,r.bottom-r.top,nullptr,nullptr,wc.hInstance,&app);
         require(h!=nullptr,"Cannot open control panel");
         app.init();
         if(test){
             bool defaults=App::selected(app.targets)==0&&App::selected(app.modes)==0&&
                 App::selected(app.timing)==0&&SendMessageW(app.timing,CB_GETCOUNT,0,0)==6&&
-                App::selected(app.options)==0&&SendMessageW(app.options,CB_GETCOUNT,0,0)==4&&
+                App::selected(app.options)==0&&SendMessageW(app.options,CB_GETCOUNT,0,0)==8&&
                 App::selected(app.rates)==0&&SendMessageW(app.modes,CB_GETCOUNT,0,0)==6&&!app.session&&
                 App::outputMode(0)==Mode::x2&&App::outputMode(4)==Mode::x2&&
                 App::outputMode(1)==Mode::preview&&App::outputMode(5)==Mode::preview;

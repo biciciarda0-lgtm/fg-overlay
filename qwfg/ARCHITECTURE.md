@@ -269,7 +269,7 @@ Camera ghosting remains a risk. External frames supply no depth, engine motion v
 
 ## Bounded live path
 
-1. The UI requires an explicit target and a registered stop shortcut. It passes HWND and PID only. The free-threaded WGC pool targets the game HWND with the default border. Callbacks own wake events and a notification counter. `captureLoop` drains up to three frames per wake, retaining the newest. It checks size, focus and [SystemRelativeTime](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.direct3d11captureframe.systemrelativetime) in the QPC domain, converting 100 ns ticks to microseconds. `Source` rejects invalid, nonmonotonic, old or excessively future samples and limits cadence. A gap advances the sequence. IDs never restart within a session.
+1. The UI requires an explicit target and a registered stop shortcut. It passes HWND and PID only. The free-threaded WGC pool targets the game HWND with the default border. Callbacks own wake events and a notification counter. `captureLoop` drains up to the pool depth per wake (three by default, four with Buffered), retaining the newest. It checks size, focus and [SystemRelativeTime](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.direct3d11captureframe.systemrelativetime) in the QPC domain, converting 100 ns ticks to microseconds. `Source` rejects invalid, nonmonotonic, old or excessively future samples and limits cadence. A gap advances the sequence. IDs never restart within a session.
 2. The producer copies a BGRA region while the WGC frame is valid. Six reusable private textures have immutable shared leases. Recycling requires released consumers and a completed D3D event, queried without flushing. Reads and subsequent writes use the same multithread-protected immediate context in command order. A full pool drops the capture. Only the newest lease occupies the mailbox. Capture-only batches a Flush every four submitted copies and pool pressure can kick submission at most once per 50 ms. Submission costs are logged.
 3. `pump` owns the only output ticket and the last successfully presented real A. A fresh B can replace pending work. A midpoint requires consecutive IDs, sane source and arrival spacing, available worker and refresh headroom. A single worker has at most one job including work awaiting pickup. There is no backlog. Worker waits do not hold the session mutex. Capture and output perform no keyed wait or CPU pixel map.
 4. A DirectComposition visual shows the flip-sequential chain in a topmost layered, nonactivating, click-through window. Capturing a specific other HWND is primary isolation. Display affinity exclusion is best effort. The same path serves corner preview. The chain uses three buffers, maximum latency two (experimental) and a [waitable credit](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_3/nf-dxgi1_3-idxgiswapchain2-getframelatencywaitableobject). The owner waits on stop, producer/worker wake, missing credit, timer and messages. Present uses sync interval 1 with DO_NOT_WAIT. A busy retry retains the credit and prepared token with 1/2/4/8 ms backoff. A different token must copy anew. Driver calls can still stall or contend on the shared context.
@@ -410,9 +410,83 @@ a23_spike_probes identify extra accepted probes.
 The capture thread attaches observations to its immutable frame lease:
 raw and host spans relative to the previous evaluated sample, latest
 event wait (not a physical capture clock), prior nonempty producer
-iteration duration and final Close duration, current drain cost and
+iteration duration and combined surface release and Close duration, current drain cost and
 batch count, source timestamp jump and previous interruption. These are
 attribution aids rather than causal proof; discarded samples are still
 counted in existing summary fields and do not get phase rows. No new
 CSV, worker, queue, lock or GPU dispatch is introduced. The interpolation
 engine and sampler keep their existing behavior.
+
+## Alpha 3.0 capture experiment
+
+The original four WGC selections keep their order and three-buffer pool.
+Buffered adds the same four System/Paced and trace combinations. The
+capture setting is independent of timing policy. One extra BGRA buffer
+gives WGC room during a short producer stall, at a nominal additional
+width × height × 4 bytes before padding and driver overhead. A prolonged
+stall can still fill any finite pool.
+
+- Callbacks share only the wake object and atomic counters/timestamp. The
+  first callback to claim the empty latch records its QPC time. Controls
+  still signal every time. Buffered signals once per outstanding latch.
+  The consumer clears it **before** polling. A callback during the drain
+  can signal the next wake even if its frame is taken in this drain.
+  Empty wakes preserve the last nonempty iteration. Stop and source
+  closure precede arrival in the wait set. Stop sets a one-way atomic
+  flag before signaling its manual-reset event, avoiding repeated handle
+  polls under the session and context locks in both paths.
+- The drain limit equals the requested buffer count. A successful poll
+  supersedes the previous frame, which closes immediately. At most two
+  WGC frames are checked out here. No surface access for discards. Only
+  the final frame reaches the existing source, focus and expiry checks.
+  A full batch is the newest observed within that bound. A concurrent
+  arrival can make it obsolete. Missing input never creates a ticket.
+- Buffered rotates the starting slot among six private textures and
+  combines a ready DONOTFLUSH query with copy submission in one protected
+  context entry. An outstanding lease or incomplete query still prevents
+  reuse. The expiry check follows query completion. Batch metrics share
+  the mailbox or completion lock. No lock spans a WGC close or GPU wait.
+- The producer offers the immutable private lease after Copy and End,
+  drops the texture and DXGI access interface, closes the frame and drops
+  its wrapper. Normal Close failures reach the session error handler.
+  An unwinding owner attempts cleanup once and contains secondary errors.
+  No retirement queue is used. End orders a query but cannot establish
+  immediate completion. Polling later for deferred Close could tie up
+  scarce WGC frames behind unsubmitted work, especially with capture-only
+  flush batching. Waiting or forcing submission would change the live
+  path. The private-slot query remains solely a reuse guard.
+
+### Reading the measurements
+
+Interval fields ending in `_ms` give means. The `capture_summary` line
+gives count/mean/peak in ms. The existing phase CSV appends microseconds
+and flags. Each row still describes an admitted ticket. Its `previous_*`
+fields describe the preceding **nonempty producer iteration**, including
+a cap, timestamp or focus rejection. That iteration may have no CSV row.
+No later update mutates a published lease. The last retirement of a
+session therefore appears only in the log.
+
+| Observation | Meaning |
+|---|---|
+| `wgc_buffers`, `capture_batch`, `full_batches` | Requested depth, actual dequeues in this batch, and number of batches reaching the bound. Known superseded frames equal batch size minus one. |
+| `callback_to_dequeue_us` | First latched callback to first successful poll return, including wake scheduling and poll cost. −1 means no usable timestamp. `capture_wait_us` remains just the latest event wait. |
+| `merged_notices` | Callbacks finding the latch occupied. Only Buffered suppresses those SetEvent calls. Counter snapshots are asynchronous. A callback has no WGC frame ID and may correspond to a frame already drained. |
+| `discard_close_us`, `previous_discard_close_us` | Sum of Close calls on superseded frames within the current or previous drain. Log `discard_close` samples only multi-frame batches. Drain time already includes this cost. |
+| `previous_surface_release_us`, `previous_close_only_us` | Dropping both retained surface interfaces, then just the final frame Close call. Legacy `previous_close_us` and log `frame_close` cover combined retirement, including wrapper teardown for copy attempts. |
+| `previous_skipped` | Final frame rejected before surface access. Release is zero and its Close is logged as `skipped_close`. Log `surface_release` and `close_only` cover attempted ownership copies, including failures to obtain a private slot. |
+| `previous_capture_work_us` | Prior total from drain start through completion accounting, including retirement and any producer Flush. Compare with `producer_work` in logs. Durations overlap. |
+
+The diagnostic baseline is the largest of three preceding positive
+focused raw spans. Invalid or untrusted samples and interruptions reset
+history. A raw span above 1.5× the baseline gets a `delivery_hint`.
+A single-frame batch, usable callback and host span above baseline are
+required for either specific hint. `producer_busy` requires the callback
+to overlap prior work by at least half a baseline. `late_notice` requires
+a callback at least 1.5 baselines after prior completion, an event wait
+of at least one baseline, and each of prior work, callback delay and
+drain at most a quarter baseline. Other long spans are `unclear`, and
+`none` covers ordinary spans and insufficient history. Log `span_*`
+counts include evaluations that never reach presentation. These hints
+cannot separate game cadence, compositor behavior, WGC delivery and
+callback scheduling or prove a lost frame. They never feed admission,
+sequence numbering, recovery or deadlines.

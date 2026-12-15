@@ -10,10 +10,16 @@ namespace qw {
 using Us=int64_t; // QPC microseconds, including projected WGC SystemRelativeTime
 using Id=uint64_t;
 // Capture evidence is diagnostic only; never use it to relax clock/sequence gates.
+enum class Delivery {normal,producerBusy,lateNotice,unclear};
 struct CaptureEvidence {
     Us rawSpan=0,hostSpan=0,wait=0,priorClose=0,priorWork=0,drain=0;
     unsigned batch=0;
     bool jumped=false,interrupted=false;
+    Us callbackDelay=-1,discardClose=0;
+    Us priorRelease=0,priorCloseOnly=0,priorDiscardClose=0;
+    unsigned buffers=0;
+    bool priorSkipped=false;
+    Delivery delivery=Delivery::normal;
 };
 struct Frame { Id id{}; Us source{}, arrival{}; bool trusted=true; CaptureEvidence capture{}; };
 enum class Kind {wait, real, mid, expired};

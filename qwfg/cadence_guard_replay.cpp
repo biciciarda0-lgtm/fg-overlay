@@ -239,13 +239,18 @@ int main(int argc,char** argv){
     stutter.spikeRecovery=spike;stutter.reset();
     CHECK(!stutter.spikeRecovery.probeAt&&!stutter.spikeRecovery.count);
     Frame annotated{1,1000000,996000,true,{62500,63200,61000,250,500,50,1,true,false}};
+    auto& c=annotated.capture;
+    c.buffers=4;c.callbackDelay=97;c.discardClose=0;c.priorRelease=200;
+    c.priorCloseOnly=47;c.priorDiscardClose=18;c.delivery=Delivery::lateNotice;
     CHECK(stutter.take(annotated,996300,true)==Admission::seed);
     PhaseTrace trace;trace.begin(stutter,996300,Admission::seed);
     std::ostringstream csv;trace.csv(csv,1);
     std::istringstream lines(csv.str());std::string hdr,data;
     std::getline(lines,hdr);std::getline(lines,data);
     CHECK(std::count(hdr.begin(),hdr.end(),',')==std::count(data.begin(),data.end(),','));
-    CHECK(data.ends_with(",62500,63200,61000,250,500,50,1,1,0"));
+    CHECK(hdr.ends_with(",wgc_buffers,callback_to_dequeue_us,discard_close_us,previous_surface_release_us,"
+                        "previous_close_only_us,previous_discard_close_us,previous_skipped,delivery_hint"));
+    CHECK(data.ends_with(",62500,63200,61000,250,500,50,1,1,0,4,97,0,200,47,18,0,late_notice"));
     CHECK(stutter.action(1000000,0)==Kind::real);
     stutter.result(Kind::real,Draw::ok,1000500);
     stutter.spikeRecovery.peak=2000;

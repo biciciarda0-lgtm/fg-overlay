@@ -30,6 +30,13 @@ struct Event {
     void set()const{SetEvent(h.get());}
     bool signaled()const{return WaitForSingleObject(h.get(),0)==WAIT_OBJECT_0;}
 };
+// Stop is one-way. Preserve the manual-reset wait handle, but avoid a kernel
+// poll for every freshness check (including inside context / mailbox locks).
+struct StopEvent : Event {
+    std::atomic<bool> requested{false};
+    StopEvent():Event(true){}
+    void set(){requested.store(true);Event::set();}
+};
 enum class Mode {x2,preview,real,captureOnly};
 struct Target {HWND hwnd{};DWORD pid{};};
 bool exists(Target t){
@@ -47,6 +54,7 @@ struct Config {
     LUID luid;
     std::wstring adapter;
     bool reduced=false,paced=false,trace=false,stable=false,fastBudget=false,guardedCadence=false,balancedCadence=false,stutterRecovery=false;
+    bool buffered=false;
 };
 struct Average {
     uint64_t n=0;
@@ -81,6 +89,8 @@ struct Metrics {
     std::array<uint64_t,size_t(Skip::count)> skip{};
     Range rawAge,rawDelta,arrivalDelta;
     Average drain,surface,waitContext,queryCall,copyCall,close;
+    Average callbackDelay,release,closeOnly,discardClose,skippedClose,producerWork;
+    uint64_t merged=0,fullBatch=0,producerBusy=0,lateNotice=0,unclear=0;
     uint64_t captured=0,accepted=0,limited=0,invalid=0,busy=0,replaced=0;
     uint64_t jobs=0,completed=0,real=0,mid=0,late=0,skipped=0,stale=0,abandoned=0,submittedCost=0;
     uint64_t noCredit=0,drawing=0,cached=0,paused=0;
@@ -109,7 +119,8 @@ struct ImageSlot {
 using Real=std::shared_ptr<ImageSlot>;
 struct Session {
     Config cfg;
-    Event stop{true},wake;
+    StopEvent stop;
+    Event wake;
     std::atomic<bool> done=false,quarantined=false;
     std::atomic<unsigned> hud{0};
     bool traceWritten=false,filesOK=true;
@@ -120,7 +131,7 @@ struct Session {
     std::wstring status=L"Preparing capture";
     std::string error;
     explicit Session(Config c):cfg(std::move(c)){}
-    bool running()const{return !stop.signaled();}
+    bool running()const{return !stop.requested.load();}
     void fail(std::string e){
         {std::lock_guard g(mutex);if(error.empty())error=std::move(e);}
         stop.set();
@@ -141,6 +152,12 @@ void summary(Session& s,Us start,const char* label){
     auto m=s.snapshot();
     CopyCounts copies{m.copyCall.n,m.inputCopies,m.outputFlush.n,m.backcopy.n};
     double seconds=(nowUs()-start)/1e6;
+    report(std::fixed,std::setprecision(3),"capture_summary wgc_buffers=",wgcBuffers(s.cfg.buffered),
+        " merged_notices=",m.merged," full_batches=",m.fullBatch,
+        " span_producer_busy=",m.producerBusy," span_late_notice=",m.lateNotice," span_unclear=",m.unclear,
+        " [n/mean/peak_ms] callback_to_dequeue=",m.callbackDelay," producer_work=",m.producerWork,
+        " surface_release=",m.release," close_only=",m.closeOnly,
+        " discard_close=",m.discardClose," skipped_close=",m.skippedClose);
     report(std::fixed,std::setprecision(3),label," seconds=",seconds,
         " fg_path=",m.work.w?(m.reduced?"half":"native"):"off"," work=",m.work.w,"x",m.work.h,
         " downscales=",m.downscales," upscales=",m.upscales,
@@ -193,6 +210,8 @@ void summary(Session& s,Us start,const char* label){
 struct Sample {
     Cadence stamps,arrivals;
     uint64_t notices,wakes,empty,multiple,extra,evaluated,unfocused;
+    uint64_t merged,fullBatch,producerBusy,lateNotice,unclear;
+    double callbackDelay,release,closeOnly,discardClose,skippedClose,producerWork;
     double handoff,dispatch,keyIn,keyOut,queue,fence,resultHost,close,flush,creditMid,context,requestCost,requestBudget;
     WorkSize work{};
     bool reduced=false;
@@ -215,6 +234,11 @@ struct Sample {
         coverage=real>0?100*mid/real:-1;
         stamps=difference(a.stamps,b.stamps);arrivals=difference(a.arrivals,b.arrivals);
         notices=a.notices-b.notices;wakes=a.wakes-b.wakes;empty=a.empty-b.empty;
+        merged=a.merged-b.merged;fullBatch=a.fullBatch-b.fullBatch;
+        producerBusy=a.producerBusy-b.producerBusy;lateNotice=a.lateNotice-b.lateNotice;unclear=a.unclear-b.unclear;
+        callbackDelay=mean(a.callbackDelay,b.callbackDelay);producerWork=mean(a.producerWork,b.producerWork);
+        release=mean(a.release,b.release);closeOnly=mean(a.closeOnly,b.closeOnly);
+        discardClose=mean(a.discardClose,b.discardClose);skippedClose=mean(a.skippedClose,b.skippedClose);
         multiple=a.multiple-b.multiple;extra=a.drained-b.drained;
         evaluated=a.evaluated-b.evaluated;unfocused=a.unfocused-b.unfocused;
         handoff=mean(a.handoff,b.handoff);dispatch=mean(a.dispatch,b.dispatch);
@@ -247,6 +271,11 @@ struct Sample {
 void intervalLog(const Sample& v,unsigned hud){
     report(std::fixed,std::setprecision(2),"interval seconds=",v.seconds,
         " notices=",v.notices," wakes=",v.wakes," empty_wakes=",v.empty," multi_batches=",v.multiple,
+        " merged_notices=",v.merged," full_batches=",v.fullBatch,
+        " callback_to_dequeue_ms=",v.callbackDelay," producer_work_ms=",v.producerWork,
+        " surface_release_ms=",v.release," close_only_ms=",v.closeOnly,
+        " discard_close_ms=",v.discardClose," skipped_close_ms=",v.skippedClose,
+        " span_producer_busy=",v.producerBusy," span_late_notice=",v.lateNotice," span_unclear=",v.unclear,
         " drained_extra=",v.extra," evaluated=",v.evaluated," focus_discard=",v.unfocused,
         " raw_bins=",v.stamps," arrival_bins=",v.arrivals,
         " capture_fps=",v.capture," accepted_fps=",v.accepted," real_present_fps=",v.real,
@@ -315,8 +344,8 @@ struct Graphics {
     }
     void validateSurface(ID3D11Texture2D* src){
         D3D11_TEXTURE2D_DESC d{};src->GetDesc(&d);
-        require(d.Width>=w&&d.Height>=h&&d.Format==DXGI_FORMAT_B8G8R8A8_UNORM&&
-                d.SampleDesc.Count==1&&d.ArraySize==1,"Unexpected WGC texture");
+        if(d.Width<w||d.Height<h||d.Format!=DXGI_FORMAT_B8G8R8A8_UNORM||
+           d.SampleDesc.Count!=1||d.ArraySize!=1)throw std::runtime_error("Unexpected WGC texture");
     }
     void copy(ID3D11Texture2D* dst,ID3D11Texture2D* src){
         D3D11_BOX box{0,0,0,w,h,1};
@@ -336,6 +365,8 @@ struct ContextGuard {
     ContextGuard(ID3D11Multithread* m,CopyTiming& cost):mt(m){
         Us t=nowUs();mt->Enter();entered=nowUs();cost.enter+=entered-t;
     }
+    ContextGuard(const ContextGuard&)=delete;
+    ContextGuard& operator=(const ContextGuard&)=delete;
     ~ContextGuard(){mt->Leave();}
 };
 struct CapturePool {
@@ -348,7 +379,9 @@ struct CapturePool {
     std::array<Storage,6> slots;
     Graphics& g;
     com_ptr<ID3D11Multithread> mt;
-    explicit CapturePool(Graphics& gfx):g(gfx),mt(g.ctx.as<ID3D11Multithread>()){
+    bool buffered;
+    size_t cursor=0;
+    explicit CapturePool(Graphics& gfx,bool fast=false):g(gfx),mt(g.ctx.as<ID3D11Multithread>()),buffered(fast){
         for(auto& p:slots){
             p.tex=g.texture();
             D3D11_QUERY_DESC q{D3D11_QUERY_EVENT,0};
@@ -356,22 +389,35 @@ struct CapturePool {
         }
     }
     Real publish(ID3D11Texture2D* src,Frame frame,CopyTiming& cost,Us expiry){
-        for(auto& slot:slots){
+        // Buffered starts with the least recently selected slots. Avoid
+        // repeatedly probing the copy just submitted when older slots are free.
+        for(size_t i=0;i<slots.size();++i){
+            size_t index=(cursor+i)%slots.size();
+            auto& slot=slots[index];
             if(!slot.lease.expired())continue;
-            if(slot.pending){
-                ContextGuard guard(mt.get(),cost);
-                HRESULT r=g.ctx->GetData(slot.copied.get(),nullptr,0,D3D11_ASYNC_GETDATA_DONOTFLUSH);
-                cost.query+=nowUs()-guard.entered;
-                if(r==S_FALSE)continue;
-                hr(r,"Capture completion");
-            }
             {
-                ContextGuard guard(mt.get(),cost);
-                if(guard.entered>=expiry){cost.expired=true;return {};}
+                std::optional<ContextGuard> guard;
+                if(slot.pending){
+                    guard.emplace(mt.get(),cost);
+                    HRESULT r=g.ctx->GetData(slot.copied.get(),nullptr,0,D3D11_ASYNC_GETDATA_DONOTFLUSH);
+                    cost.query+=nowUs()-guard->entered;
+                    if(r!=S_OK){
+                        hr(r,"Capture completion");
+                        continue; // Only S_OK confirms completion.
+                    }
+                    if(!buffered)guard.reset();
+                }
+                // Buffered can submit under the same guard after a ready
+                // query. Recheck expiry *after* GetData in either case.
+                Us start;
+                if(!guard)start=guard.emplace(mt.get(),cost).entered;
+                else start=nowUs();
+                if(start>=expiry){cost.expired=true;return {};}
                 g.copy(slot.tex.get(),src);
                 g.ctx->End(slot.copied.get());
-                cost.copy=nowUs()-guard.entered;
+                cost.copy=nowUs()-start;
             }
+            if(buffered)cursor=(index+1)%slots.size();
             slot.pending=true;
             auto lease=std::make_shared<ImageSlot>(ImageSlot{slot.tex,frame});
             slot.lease=lease;
@@ -420,20 +466,24 @@ struct IntervalProbe {
             " config_hr=",int32_t(error)," readback_hr=",api?std::to_string(int32_t(read)):"NA");
     }
 };
-struct Notices : Event {std::atomic<uint64_t> count{0};};
+struct Notices : Event {NoticeLatch latch;};
 void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
-    CapturePool owned(g);
+    const bool buffered=s.cfg.buffered;
+    const unsigned buffers=wgcBuffers(buffered);
+    CapturePool owned(g,buffered);
     auto dx=g.dev.as<IDXGIDevice>();
     com_ptr<IInspectable> inspectable;
     hr(CreateDirect3D11DeviceFromDXGIDevice(dx.get(),inspectable.put()),"WinRT D3D11");
     auto device=inspectable.as<directx::Direct3D11::IDirect3DDevice>();
     CaptureSession cap;
     cap.pool=capture::Direct3D11CaptureFramePool::CreateFreeThreaded(device,
-        directx::DirectXPixelFormat::B8G8R8A8UIntNormalized,3,{int(g.w),int(g.h)});
+        directx::DirectXPixelFormat::B8G8R8A8UIntNormalized,int(buffers),{int(g.w),int(g.h)});
     auto arrived=std::make_shared<Notices>();
     auto closed=std::make_shared<Event>(true);
     // No callback touches session memory or the D3D context.
-    auto onFrame=cap.pool.FrameArrived(winrt::auto_revoke,[arrived](auto const&,auto const&){++arrived->count;arrived->set();});
+    auto onFrame=cap.pool.FrameArrived(winrt::auto_revoke,[arrived,buffered](auto const&,auto const&) noexcept {
+        if(arrived->latch.notify(nowUs(),buffered))arrived->set();
+    });
     auto onClose=item.Closed(winrt::auto_revoke,[closed](auto const&,auto const&){closed->set();});
     cap.session=cap.pool.CreateCaptureSession(item);
     // Keep the WGC default capture border. No borderless-access request.
@@ -443,7 +493,11 @@ void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
     interval.readback(s.cfg.paced);
     HANDLE waits[]={s.stop.h.get(),closed->h.get(),arrived->h.get()};
     Source source(s.cfg.cap,true);
-    Us lastKick=0,priorRaw=0,priorArrival=0,priorClose=0,priorWork=0;
+    Us lastKick=0,priorRaw=0,priorArrival=0,priorEnd=0;
+    Retirement prior{};
+    Us priorWork=0,priorDiscard=0;
+    bool priorSkipped=false;
+    DeliveryHistory history;
     unsigned queued=0;
     auto kick=[&]{
         auto t=nowUs();g.ctx->Flush();lastKick=nowUs();
@@ -454,36 +508,50 @@ void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
         DWORD r=WaitForMultipleObjects(3,waits,FALSE,500);
         if(r==WAIT_TIMEOUT)continue;
         if(r==WAIT_OBJECT_0)break;
-        require(r==WAIT_OBJECT_0+2,"Capture ended or source closed");
+        if(r!=WAIT_OBJECT_0+2)throw std::runtime_error("Capture ended or source closed");
         Us drainStart=nowUs();
-        capture::Direct3D11CaptureFrame f{nullptr};
-        unsigned drained=0;
-        for(unsigned i=0;i<3;++i){
-            auto next=cap.pool.TryGetNextFrame();
-            if(!next)break;
-            if(f)f.Close();
-            f=std::move(next);++drained;
-        }
-        auto notices=arrived->count.load();
-        if(!f){
-            s.count([&](Metrics& m){m.notices=notices;++m.wakes;++m.empty;});
-            // Preserve the last nonempty producer iteration for attribution.
-            continue;
-        }
+        Us notice=arrived->latch.take();
+        CaptureFrame<capture::Direct3D11CaptureFrame> latest;
+        auto batch=drainLatest(latest,buffers,notice,[&]{
+            return s.running()?cap.pool.TryGetNextFrame():capture::Direct3D11CaptureFrame{nullptr};
+        },nowUs);
         Us drainedAt=nowUs();
-        auto size=f.ContentSize();
-        require(size.Width==int(g.w)&&size.Height==int(g.h),"Source resized. Restart capture");
+        auto notices=arrived->latch.count.load(std::memory_order_relaxed);
+        auto merged=arrived->latch.merged.load(std::memory_order_relaxed);
+        auto wake=[&](Metrics& m){m.notices=notices;m.merged=merged;++m.wakes;};
+        if(!batch.count){
+            s.count([&](Metrics& m){wake(m);++m.empty;});
+            continue; // Empty wakes cannot overwrite previous producer work.
+        }
+        if(!s.running())break;
+        auto size=latest.value.ContentSize();
+        if(size.Width!=int(g.w)||size.Height!=int(g.h))throw std::runtime_error("Source resized. Restart capture");
         bool active=focused(s.cfg.target);
-        Us stamp=active?wgcUs(f.SystemRelativeTime().count()):0;
+        Us stamp=active?wgcUs(latest.value.SystemRelativeTime().count()):0;
         Us now=nowUs();
         CaptureEvidence evidence{stamp>0&&priorRaw?stamp-priorRaw:0,
-            active&&priorArrival?now-priorArrival:0,drainStart-waitStart,priorClose,priorWork,
-            drainedAt-drainStart,drained,false,source.interrupted};
+            active&&priorArrival?now-priorArrival:0,drainStart-waitStart,prior.combined,priorWork,
+            drainedAt-drainStart,batch.count,false,source.interrupted};
+        evidence.buffers=buffers;
+        evidence.callbackDelay=batch.callbackDelay;
+        evidence.discardClose=batch.discardClose;
+        evidence.priorRelease=prior.release;
+        evidence.priorCloseOnly=prior.closeOnly;
+        evidence.priorDiscardClose=priorDiscard;
+        evidence.priorSkipped=priorSkipped;
         auto decision=active?source.accept(stamp,now):Source::Take::invalid;
         evidence.jumped=active&&source.jumped;
-        s.count([&](Metrics& m){
-            m.notices=notices;++m.wakes;m.multiple+=drained>1;
-            m.captured+=drained;m.drained+=drained-1;m.drain.add((drainedAt-drainStart)/1e3);
+        evidence.delivery=history.observe(evidence,active&&decision!=Source::Take::invalid&&source.trusted,
+                                          notice,priorEnd);
+        auto recordBatch=[&](Metrics& m){
+            wake(m);
+            m.multiple+=batch.count>1;m.fullBatch+=batch.count==buffers;
+            m.captured+=batch.count;m.drained+=batch.count-1;m.drain.add(evidence.drain/1e3);
+            if(batch.callbackDelay>=0)m.callbackDelay.add(batch.callbackDelay/1e3);
+            if(batch.count>1)m.discardClose.add(batch.discardClose/1e3);
+            m.producerBusy+=evidence.delivery==Delivery::producerBusy;
+            m.lateNotice+=evidence.delivery==Delivery::lateNotice;
+            m.unclear+=evidence.delivery==Delivery::unclear;
             if(!active){++m.unfocused;return;}
             ++m.evaluated;
             if(stamp>0){
@@ -503,30 +571,45 @@ void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
                 case R::old:++m.old;break;
                 default:break;
             }
-        });
-        priorRaw=stamp>0?stamp:0;priorArrival=active?now:0;
+        };
+        // Merge the buffered batch counters into the next mailbox or completion
+        // lock. Keep the control path's original acquisition before Surface().
+        if(!buffered)s.count(recordBatch);
+        auto complete=[&](Metrics& m){
+            priorRaw=stamp>0?stamp:0;priorArrival=active?now:0;
+            priorDiscard=batch.discardClose;
+            priorSkipped=decision!=Source::Take::frame;
+            priorEnd=nowUs();priorWork=priorEnd-drainStart;
+            m.producerWork.add(priorWork/1e3);
+        };
         if(!active)source.gap();
         if(decision!=Source::Take::frame){
-            Us closeStart=nowUs();f.Close();Us end=nowUs();
-            priorClose=end-closeStart;priorWork=end-drainStart;continue;
+            Us duration=latest.close(nowUs);
+            prior={0,duration,duration};
+            s.count([&](Metrics& m){
+                if(buffered)recordBatch(m);
+                m.skippedClose.add(duration/1e3);
+                complete(m);
+            });
+            continue;
         }
         Us surfaceStart=nowUs();
-        auto access=f.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
+        auto access=latest.value.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
         com_ptr<ID3D11Texture2D> tex;
         hr(access->GetInterface(__uuidof(ID3D11Texture2D),tex.put_void()),"Capture surface");
         g.validateSurface(tex.get());
         Us surfaceEnd=nowUs(),expiry=stamp+maxAge(source.interval);
         CopyTiming timing;
         auto held=owned.publish(tex.get(),{source.serial,stamp,now,source.trusted,evidence},timing,expiry);
-        // The private lease and its query are already ordered on the
-        // same protected context. Keep WGC refs here until Close returns.
-        Us closing=0;
+        // Only the immutable private copy crosses threads. Drop both surface
+        // references before Close, after offering the ordered copy.
         finishCopy([&]{
             if(!held){source.gap();return;}
             bool focusLost=!focused(s.cfg.target);
             {
                 std::lock_guard guard(s.mutex);
                 auto& m=s.totals;
+                if(buffered)recordBatch(m);
                 Us offer=nowUs();
                 if(focusLost||offer>=expiry||!s.running()){
                     source.gap();
@@ -540,24 +623,25 @@ void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
             }
             s.wake.set();
         },[&]{
-            closing=nowUs();
-            tex=nullptr;access=nullptr;f.Close();
+            prior=retireCapture(latest,[&]{tex=nullptr;access=nullptr;},nowUs);
         });
         Us copied=nowUs();
-        priorClose=copied-closing;
+        if(!held){
+            if(!timing.expired&&copied-lastKick>50000)kick();
+        }else if(s.cfg.mode==Mode::captureOnly && ++queued==4){kick();queued=0;}
         s.count([&](Metrics& m){
+            if(buffered&&!held)recordBatch(m);
             m.surface.add((surfaceEnd-surfaceStart)/1e3);
             m.waitContext.add(timing.enter/1e3);m.queryCall.add(timing.query/1e3);
             if(held)m.copyCall.add(timing.copy/1e3);
             else if(timing.expired)++m.expiredCopy;
             else ++m.busy;
-            m.close.add((copied-closing)/1e3);
+            m.release.add(prior.release/1e3);
+            m.closeOnly.add(prior.closeOnly/1e3);
+            m.close.add(prior.combined/1e3);
             m.copy.add((copied-now)/1e3);
+            complete(m);
         });
-        if(!held){
-            if(!timing.expired&&copied-lastKick>50000)kick();
-        }else if(s.cfg.mode==Mode::captureOnly && ++queued==4){kick();queued=0;}
-        priorWork=nowUs()-drainStart;
     }
 }
 #include "interop.inl"

@@ -1,4 +1,49 @@
-# QWFG 1.1.0 Alpha 2.3 · validation
+# QWFG 1.1.0 Alpha 3.0 · validation
+
+## Alpha 3.0 capture validation plan
+
+The new cases are source-only and await independent execution. The existing
+CTest targets `capture_replay` and `cadence_guard` also build directly as
+C++20 sources with the standard library alone. From the repository root
+on a C++20 host, the focused portable commands are
+
+```sh
+c++ -std=c++20 qwfg/capture_replay.cpp -o capture_replay
+./capture_replay
+c++ -std=c++20 qwfg/cadence_guard_replay.cpp -o cadence_guard_replay
+./cadence_guard_replay
+```
+
+- Capture replay covers all eight option mappings, merged notifications,
+  an arrival racing dequeue, three/four-poll limits with more data available,
+  empty wakes, exact discard counts, independent release and Close delays,
+  offer order, and two simultaneous cleanup failures. Synthetic spans cover
+  late notice, producer overlap, ambiguous batches and history invalidation.
+  A 60 ms gap must break adjacency under A2.2 and A2.3. Duplicate, stale and
+  prior-focus input must remain ineligible.
+- Cadence replay checks the extended CSV header, field alignment and exact
+  values, with existing worker, credit and sequence checks. On Windows run
+  the full suite including hidden controls, WARP copy/lease checks and ZIP
+  isolation. Verify eight capture and six timing choices with defaults intact.
+- On hardware alternate System and Buffered System at least three times
+  per condition, then compare the Paced pair separately. Hold adapter,
+  monitor, scene, game settings, cap and power state fixed. Use 30 FPS
+  and uncapped, 30–60 s focused runs, Auto and Native. Start with Capture
+  only, then Real only, then X2 with A2.2 and A2.3 separately. Keep trace
+  and HUD off for cost comparisons. Repeat short output runs with trace
+  and compare within that group. Capture only produces no output CSVs.
+- Compare independent game frame times, real and generated coverage,
+  p95/p99 real submission gaps, source/host spans, callback delay,
+  superseded frames, release and Close tails, age, skips and visible
+  motion/text quality. Separate observed callback overlap from late
+  notifications and unknowns. Check the WGC accounting identity in the
+  README. More notices or fewer wakes alone do not establish improvement.
+  Keep the control if latency, real delivery or visual quality regresses.
+- Exercise focus loss/return, idle sources, stop during a burst, resize,
+  minimize, source closure and repeated starts. Check for clean shutdown,
+  no pre-focus presentation, no FG across sequence holes, and no extra
+  archive files. Hardware tests must assess actual callback timing,
+  contention and driver stalls. Replays cannot establish a speedup.
 
 ## Alpha 2.3 bounded worker recovery
 
