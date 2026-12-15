@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(qwfg VERSION 1.1.0 LANGUAGES CXX) # Alpha 2.1
+project(qwfg VERSION 1.1.0 LANGUAGES CXX) # Alpha 2.2
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "64-bit build required")
 endif()
