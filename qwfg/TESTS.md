@@ -1,4 +1,23 @@
-# QWFG 1.1.0 Alpha 2.5 · validation
+# QWFG 1.1.0 Alpha 2.6 · validation
+
+## Alpha 2.6 grouped ownership-barrier recording (experimental)
+
+Code-only Codex analysis found separate command recording of three
+independent external-image ownership transfers in each direction.
+A2.6 groups the three acquire barriers and the three release barriers:
+six calls become two per submitted native job, with six image barriers
+unchanged. The queue family indices, image layouts, access/stage scopes,
+keyed mutex, external memory allocation, fences, copying, engine work,
+clock recovery and scheduler are unchanged. No acquisition is moved
+across engine commands. Half FG and previous selectors retain unbatched
+recording. New log counters measure host recording per direction.
+
+The command argument test covers grouped and ungrouped native and
+reduced fallback, first output layout and subsequent GENERAL, rotated
+inputs, queue family, access masks, subresource range and call counts.
+This is a CPU-side argument test; no real Vulkan execution is claimed.
+GPU fence-tail improvement remains unproven. Driver may already combine
+the barriers. Test A2.5 vs A2.6 within the same scene and native mode.
 
 ## Alpha 2.5 bounded clock and worker recovery
 

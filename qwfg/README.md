@@ -1,4 +1,4 @@
-# QWFG 1.1.0 Alpha 2.5 · experimental Windows x64 prototype
+# QWFG 1.1.0 Alpha 2.6 · experimental Windows x64 prototype
 
 Choose **System WGC**, **Auto**, **X2 / Game overlay / Native** and select one timing mode.
 
@@ -12,8 +12,14 @@ Choose **System WGC**, **Auto**, **X2 / Game overlay / Native** and select one t
 | X2 stutter / Alpha 2.3 | A2.2 timing + bounded worker-spike recovery |
 | X2 deadline / Alpha 2.4 | A2.3 + conservative long-ticket deadline protection |
 | X2 recovery / Alpha 2.5 | A2.4 + bounded real-only clock recovery and mild-overrun retry |
+| X2 interop / Alpha 2.6 | A2.5 + grouped native Vulkan ownership-barrier recording |
 
-Choose **X2 recovery / Alpha 2.5** and compare with **X2 deadline / Alpha 2.4**.
+Choose **X2 interop / Alpha 2.6** and compare with **X2 recovery / Alpha 2.5**.
+Both use the same A2.5 timing. A2.6 records each direction's three separate
+external image barriers in one command; native FG only. On half FG it
+falls back to the A2.5 recording path. Check ownership_batch,
+ownership_barrier_calls, ownership_record_host_per_direction, fence_wait
+and actual real/FG submissions. No guarantee of FPS or latency gain.
 Test 30 FPS and uncapped at the same location, using System WGC + trace,
 Native and Auto. Stop between runs; send each session ZIP. A2.5 keeps
 original timestamps, admitting a narrowly bounded, coherent early stamp

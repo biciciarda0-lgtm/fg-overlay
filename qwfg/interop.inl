@@ -71,7 +71,7 @@ struct SharedImage {
         vi.image=image;vi.format=format;vi.viewType=VK_IMAGE_VIEW_TYPE_2D;vi.subresourceRange=color;
         check(b.api.vkCreateImageView(b.device,&vi,nullptr,&desc.view),"External view");
     }
-    void barrier(bool acquire,bool output){
+    VkImageMemoryBarrier barrier(bool acquire,bool output){
         VkImageMemoryBarrier mb{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
         mb.image=image;mb.subresourceRange=color;
         auto local=output?b.outputLayout():b.inputLayout();
@@ -85,9 +85,8 @@ struct SharedImage {
         mb.srcQueueFamilyIndex=acquire?VK_QUEUE_FAMILY_EXTERNAL:b.gpu.family;
         mb.dstQueueFamilyIndex=acquire?b.gpu.family:VK_QUEUE_FAMILY_EXTERNAL;
         if(acquire)mb.dstAccessMask=access;else mb.srcAccessMask=access;
-        b.api.vkCmdPipelineBarrier(b.cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-            0,0,nullptr,0,nullptr,1,&mb);
         written=true;
+        return mb;
     }
     void lock(uint64_t key){
         auto r=mutex->AcquireSync(key,100);
@@ -95,6 +94,15 @@ struct SharedImage {
     }
     void unlock(uint64_t key){hr(mutex->ReleaseSync(key),"DXGI shared release");}
 };
+// Three distinct dedicated allocations, identical stage scopes, no intervening
+// commands. Group only within one direction, never across engine work.
+template<class Emit>
+void recordOwnership(SharedImage& a,SharedImage& b,SharedImage& out,bool acquire,bool batch,Emit emit){
+    const VkImageMemoryBarrier images[]={a.barrier(acquire,false),b.barrier(acquire,false),
+                                         out.barrier(acquire,true)};
+    if(batch)emit(3,images);
+    else for(const auto& image:images)emit(1,&image);
+}
 // All accesses to a shared texture are bracketed by the keyed mutex.
 // Flush submits the read on the D3D queue. The keyed handoff, not Flush,
 // orders the next writer. Only the worker may execute this transaction.
@@ -114,8 +122,12 @@ struct Interop {
     SharedImage output{vk};
     com_ptr<ID3D11Texture2D> result;
     InputCache cache;
+    bool batchOwnership=false;
+    uint64_t ownershipCalls=0;
+    Average ownershipRecord;
     com_ptr<ID3D11Multithread> mt;
     void open(Graphics& g,const Config& cfg){
+        batchOwnership=cfg.batchInterop&&cfg.clockRecovery&&!cfg.reduced;
         vk.open();
         Options options; options.list=true;
         vk.select(options);
@@ -142,10 +154,19 @@ struct Interop {
             " queue=",vk.gpu.family," timestamp_bits=",vk.gpu.bits,
             " LUID_match=1 D3D11_TEXTURE dedicated=1 mode=ReallyZero/Compat + cleanup barrier");
     }
+    void transfer(SharedImage& a,SharedImage& b,bool acquire){
+        auto start=ticksNow();
+        recordOwnership(a,b,output,acquire,batchOwnership,[&](uint32_t n,const VkImageMemoryBarrier* images){
+            vk.api.vkCmdPipelineBarrier(vk.cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                0,0,nullptr,0,nullptr,n,images);
+            ++ownershipCalls;
+        });
+        // Host recording time per direction, outside the GPU timestamp range.
+        ownershipRecord.add(1000.0*(ticksNow()-start)/qpcFrequency());
+    }
     static void release(void* arg){
         auto& self=*static_cast<Interop*>(arg);
-        for(auto& i:self.input)i.barrier(false,false);
-        self.output.barrier(false,true);
+        self.transfer(self.input[0],self.input[1],false);
     }
     bool generate(Session& s,Graphics& g,const Job& job,const Publication& pub,bool& submitted){
         auto fresh=[&](Us margin){
@@ -210,7 +231,7 @@ struct Interop {
         // From here the worker must drain key 1, even after cancellation.
         a.desc.sequence=job.a->frame.id;b.desc.sequence=job.b->frame.id;
         vk.begin();
-        a.barrier(true,false);b.barrier(true,false);output.barrier(true,true);
+        transfer(a,b,true);
         VkDeviceMemory mem[]={a.mem,b.mem,output.mem};
         Keys keys(cached);
         uint32_t timeout[]={250,250,250};

@@ -437,3 +437,13 @@ A distinct modest-overrun retry candidate uses three fresh fitted worker
 samples, three timely real outputs and a low recent Present cost. Existing
 cutoff, lease, publication, credit and backoff checks remain. No new network
 or file access is introduced.
+
+## Alpha 2.6 (experimental): native ownership barrier grouping
+
+Code-only patch combines the three distinct dedicated shared images'
+barriers into one call per direction using identical ALL_COMMANDS
+stage masks. Individual image layouts, access masks, queue families,
+and ordering relative to engine commands remain unchanged. Two calls
+vs six per job; no GPU fence or DXGI keyed-mutex wait is removed. The
+A2.5 selector stays unbatched; reduced path stays unbatched. New host-side
+record counters are diagnostic only and read after worker joins.

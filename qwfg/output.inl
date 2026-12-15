@@ -265,7 +265,7 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
     bool show=s.cfg.mode!=Mode::captureOnly;
     Plan p(s.cfg.cap,hz,worker.gpu!=nullptr,true,s.cfg.stable,s.cfg.fastBudget,s.cfg.guardedCadence,s.cfg.balancedCadence,s.cfg.stutterRecovery,s.cfg.deadlineProtection,s.cfg.clockRecovery);
     auto* slots=display.trace?&display.trace->phase:nullptr;
-    report("x2_timing=",p.a25?"recovery_alpha25":p.a24?"deadline_alpha24":p.a23?"stutter_alpha23":p.a22?"balanced_alpha22":p.a21?"cadence_alpha21":p.a2?"adaptive_alpha2":p.stable?"stable_alpha11":p.enabled?"legacy":"off",
+    report("x2_timing=",p.a25?(worker.gpu&&worker.gpu->batchOwnership?"interop_alpha26":"recovery_alpha25"):p.a24?"deadline_alpha24":p.a23?"stutter_alpha23":p.a22?"balanced_alpha22":p.a21?"cadence_alpha21":p.a2?"adaptive_alpha2":p.stable?"stable_alpha11":p.enabled?"legacy":"off",
            " phase_limit_us=",p.stable?RealPhase::limit:0," physical_scanout=unknown");
     unsigned earlyProbes=0,guardClamps=0,balancedShifts=0,spikeProbes=0,mildProbes=0;
     Real previous,current;
@@ -471,7 +471,7 @@ void runSession(Session& s){
     bool automatic=s.cfg.cap==0;
     if(automatic)s.cfg.cap=autoCap(hz?hz:120);
     s.count([&](Metrics& m){m.hz=hz;m.frameBytes=uint64_t(g.w)*g.h*4;});
-    report("QWFG 1.1.0 Alpha 2.5 start privacy_log=1",
+    report("QWFG 1.1.0 Alpha 2.6 start privacy_log=1",
         " adapter=",winrt::to_string(s.cfg.adapter)," dimensions=",g.w,"x",g.h,
         " frame_payload_bytes=",uint64_t(g.w)*g.h*4," cap=",s.cfg.cap," automatic=",automatic," hz=",hz," mode=",s.cfg.mode==Mode::x2?"X2":s.cfg.mode==Mode::preview?"preview":
         s.cfg.mode==Mode::real?"real_only":"capture_only"," qpc_hz=",qpcFrequency()," wgc_tick_ns=100");
@@ -493,6 +493,9 @@ void runSession(Session& s){
         if(producer.joinable())producer.join();
         if(compute.joinable())compute.join();
         summary(s,start,"session");
+        if(worker.gpu)report("ownership_batch=",worker.gpu->batchOwnership,
+            " ownership_barrier_calls=",worker.gpu->ownershipCalls,
+            " [n/mean/peak_ms] ownership_record_host_per_direction=",worker.gpu->ownershipRecord);
         if(display.trace){
             display.trace->content.poll(g,nowUs(),true); // never wait for a final sample
             worker.collect(nullptr,0,&display.trace->phase);
@@ -511,6 +514,44 @@ void runSession(Session& s){
 }
 
 void warpTest(unsigned width,unsigned height){
+    // Test command arguments, no Vulkan library or real allocations required.
+    // Cover native batched/unbatched plus the reduced unbatched fallback.
+    for(bool reduced:{false,true})for(bool batch:{false,true}){
+        if(reduced&&batch)continue;
+        Bench vk;
+        vk.gpu.family=7;
+        vk.reduced=reduced;
+        SharedImage x(vk),y(vk),out(vk);
+        for(unsigned pass=0;pass<2;++pass)for(bool acquire:{true,false}){
+            unsigned calls=0,seen=0;
+            auto inspect=[&](uint32_t n,const VkImageMemoryBarrier* images){
+                ++calls;
+                for(uint32_t i=0;i<n;++i){
+                    const auto& m=images[i];
+                    bool output=seen++==2;
+                    auto local=output?vk.outputLayout():vk.inputLayout();
+                    auto external=output&&!pass?VK_IMAGE_LAYOUT_UNDEFINED:VK_IMAGE_LAYOUT_GENERAL;
+                    auto access=output?VK_ACCESS_TRANSFER_WRITE_BIT:
+                        (reduced?VK_ACCESS_TRANSFER_READ_BIT:VK_ACCESS_SHADER_READ_BIT);
+                    require(m.srcQueueFamilyIndex==(acquire?VK_QUEUE_FAMILY_EXTERNAL:7u)&&
+                            m.dstQueueFamilyIndex==(acquire?7u:VK_QUEUE_FAMILY_EXTERNAL)&&
+                            m.oldLayout==(acquire?external:local)&&m.newLayout==(acquire?local:VK_IMAGE_LAYOUT_GENERAL)&&
+                            m.srcAccessMask==(acquire?0u:access)&&m.dstAccessMask==(acquire?access:0u)&&
+                            m.sType==VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER&&m.pNext==nullptr&&
+                            m.subresourceRange.aspectMask==color.aspectMask&&
+                            m.subresourceRange.baseMipLevel==color.baseMipLevel&&
+                            m.subresourceRange.levelCount==color.levelCount&&
+                            m.subresourceRange.baseArrayLayer==color.baseArrayLayer&&
+                            m.subresourceRange.layerCount==color.layerCount,
+                            "External image ownership changed");
+                }
+            };
+            bool swapped=pass&&acquire;
+            recordOwnership(swapped?y:x,swapped?x:y,out,acquire,batch,inspect);
+            require(x.written&&y.written&&out.written&&seen==3&&calls==(batch?1u:3u),
+                    "Ownership barrier grouping failed");
+        }
+    }
     Metrics a,b;
     b.real=8;b.mid=4;b.captured=12;b.accepted=10;b.flow.add(4);
     a=b;a.real+=60;a.mid+=30;a.captured+=68;a.accepted+=65;a.flow.add(2);
