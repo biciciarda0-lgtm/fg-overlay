@@ -1,8 +1,29 @@
-# QWFG 1.1.0 Alpha 3.0 · validation
+# QWFG 1.1.0 Alpha 3.1 · validation
+
+## Alpha 3.1 budget recovery validation
+
+The CTest target `bounded_load_recovery` runs the portable
+`load_replay.cpp` test. It checks fresh cheap-evidence requirements,
+minimum window, late-notice/clock/sequence gaps, worker/credit/present
+pressure, no early re-probe after a second consecutive failure, rate
+limiting and resets. Synthetic 600-input event traces compare the A2.3
+control against A3.1 under identical input/cost assumptions, including
+clean 48 Hz, intermittent 12/53/90 ms delays, sustained overload and a
+slow 6 ms presenter. Only simulated submission counts are asserted.
+
+For hardware, test `System WGC + trace and marker`, Native, Auto and
+both `X2 stutter / Alpha 2.3` and `X2 recovery / Alpha 3.1` in the same
+60-second game path. Repeat at 30 FPS and uncapped, with shader, GPU
+power, HUD and settings fixed. Compare paired real/FG coverage, mid
+cutoffs, load probes, budget and pressure skips, p95/p99 host Present
+gaps, worker request and fence tails, real age and independently measured
+game FPS. A3.1 may do more work or be slower under GPU pressure; fall
+back to the A2.3 timing control if real delivery or smoothness regresses.
+Do not infer physical scanout or actual image quality from the replay.
 
 ## Alpha 3.0 capture validation plan
 
-The new cases are source-only and await independent execution. The existing
+The following portable cases cover the Alpha 3.0 capture experiment. The existing
 CTest targets `capture_replay` and `cadence_guard` also build directly as
 C++20 sources with the standard library alone. From the repository root
 on a C++20 host, the focused portable commands are
@@ -24,7 +45,7 @@ c++ -std=c++20 qwfg/cadence_guard_replay.cpp -o cadence_guard_replay
 - Cadence replay checks the extended CSV header, field alignment and exact
   values, with existing worker, credit and sequence checks. On Windows run
   the full suite including hidden controls, WARP copy/lease checks and ZIP
-  isolation. Verify eight capture and six timing choices with defaults intact.
+  isolation. Verify eight capture and seven timing choices with defaults intact.
 - On hardware alternate System and Buffered System at least three times
   per condition, then compare the Paced pair separately. Hold adapter,
   monitor, scene, game settings, cap and power state fixed. Use 30 FPS
