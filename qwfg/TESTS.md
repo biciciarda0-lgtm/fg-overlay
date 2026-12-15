@@ -1,4 +1,20 @@
-# QWFG 1.0.3 validation
+# QWFG 1.0.3.1 validation
+
+## 1.0.3.1 ticket regression
+
+Production policy tests exercise a worker rejection before the midpoint due
+time, rejecting a stale completion, clearing a rejected publication on
+cancellation/rearm, and preserving the source-time floor during a positive
+WGC lead. A simulated late DXGI drawing retry at expiry used to suppress the
+next real for 900 us in the exact same trace; the new policy retires that
+retry and makes the next real immediately due. Both explicit expiry and
+replacement of an expired ticket are checked. Exact age-boundary rejection,
+preservation of the active skip reason on stale arrivals, and the submitted
+worker/early rejection metric deltas are verified.
+
+These are deterministic policy and WARP metric tests, not real driver timing
+measurements. The physical A/B procedure is unchanged. Compare 1.0.3.1 to
+1.0.3, not a new engine, using the same manual cap and HUD setting.
 
 ## 1.0.3 targeted regression
 

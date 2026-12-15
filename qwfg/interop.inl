@@ -223,10 +223,10 @@ struct Worker {
     void cancel(){
         std::lock_guard guard(lock);pub.cancel(); // Keep the cost of submitted work, even if publication was cancelled.
     }
-    Id poll(Plan& plan,Us now){
+    Completion poll(Plan& plan,Us now){
         std::lock_guard guard(lock);
         if(cost){plan.sample(cost,now);cost=0;}
-        return pub.ready;
+        return {pub.ready,pub.rejected};
     }
     void start(Job j){
         std::lock_guard guard(lock);
@@ -245,12 +245,18 @@ struct Worker {
             bool submitted=false;
             bool ok=gpu->generate(s,g,j,pub,submitted);
             Us took=nowUs()-t;
+            bool published=false;
             {
                 std::lock_guard guard(lock);busy=false;
-                pub.finish(j.b->frame.id,ok);
+                published=pub.finish(j.b->frame.id,ok)&&ok;
                 if(submitted)cost=took;
             }
-            s.count([&](Metrics& m){m.worker.add(took/1000.);m.submittedCost+=submitted;});
+            s.count([&](Metrics& m){
+                m.worker.add(took/1000.);
+                if(submitted){++m.submittedCost;m.workerSubmitted.add(took/1000.);}
+                else ++m.workerPreSubmitAbort;
+                m.workerNoResult+=!published;
+            });
             s.wake.set();
         }
     }

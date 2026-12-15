@@ -1,4 +1,4 @@
-# QWFG 1.0.3 engineering review
+# QWFG 1.0.3.1 engineering review
 
 ## What carried over
 
@@ -91,3 +91,23 @@ mean-duration deltas; these do not measure actual game FPS, scanout,
 GPU utilization or end-to-end latency. Five-second log windows and
 250 ms HUD windows use the same definitions. The final summary preserves
 cumulative diagnostic counts and duration peaks.
+
+
+## 1.0.3.1 ticket correctness
+
+Worker publication records either a ready ID or an explicitly rejected
+ID under the same mutex. Arming/cancelling clears both. A rejection is
+actionable only if it matches the current pending midpoint, and promotes
+the real at max(now, source stamp), still subject to the native grant.
+A cancelled or stale completion cannot affect the next ticket. Deadline
+expiry retains chain-owned credit state but clears the expired ticket's
+retry/backoff. The same rule applies when a new arrival replaces an
+already expired ticket before the scheduler's action step.
+
+Capture and presentation reject at the exact same max-age boundary.
+Invalid admissions do not overwrite the active ticket's reason.
+The existing asynchronous ownership, Vulkan shader set, BGRA formats,
+six capture leases and max frame latency two are unchanged. The submitted
+worker mean excludes pre-submit attempts, while the overall worker mean
+includes them. Early active rejections and deadline misses are distinct
+counters. A rejected/cancelled job is not necessarily a failed GPU dispatch.

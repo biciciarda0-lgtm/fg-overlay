@@ -24,15 +24,17 @@ inline bool doubleRate(unsigned cap,unsigned refresh){
 // Single producer gives each accepted frame a unique ID across focus resets.
 // Only publish under the same mutex as cancel and arm. The worker can check
 // wanted without holding that mutex while recording/draining a job.
+struct Completion { Id ready=0,rejected=0; };
 struct Publication {
     std::atomic<Id> wanted{0};
-    Id ready=0;
-    void arm(Id id){ready=0;wanted=id;}
+    Id ready=0,rejected=0;
+    void arm(Id id){ready=rejected=0;wanted=id;}
     void cancel(){arm(0);}
     bool accepts(Id id)const{return id!=0 && wanted.load()==id;}
     bool finish(Id id,bool timely){
         if(!accepts(id))return false;
-        if(timely)ready=id;
+        ready=timely?id:0;
+        rejected=timely?0:id;
         return true;
     }
 };
@@ -72,7 +74,7 @@ struct Source {
         if(stamp==last)return reject(Reject::duplicate);
         if(stamp<last)return reject(Reject::backward);
         if(stamp>now+maxLead(interval))return reject(Reject::future);
-        if(now-stamp>maxAge(interval))return reject(Reject::old);
+        if(now-stamp>=maxAge(interval))return reject(Reject::old);
         last=stamp;
         if(target && stamp+interval/12<target)return Take::limited;
         // Only a confirmed break in accepted timestamps or a lost lease/focus
@@ -122,12 +124,15 @@ struct Plan {
         if(++failures>=2)cool=now+std::max<Us>(100000,step*4);
     }
     Admission take(Frame f,Us now,bool workerFree){
-        skip=Skip::none;
         if(stopped||!f.id||f.source<=0||f.source>now+maxLead(step)||
-           now-f.source>maxAge(step)||
+           now-f.source>=maxAge(step)||
            f.id<=std::max(last.id,pending.id)||f.source<=std::max(last.source,pending.source))
             return Admission::stale;
+        skip=Skip::none;
         bool replacing=pending.id!=0;
+        // A drawing retry belongs to a ticket, not the next real after
+        // expiry. Native credit ownership is independent and stays latched.
+        if(replacing&&now>=expiry)retry=backoff=0;
         // A real waiting for credit is not another failed interpolation.
         // Only an outstanding midpoint can be lost here.
         if(replacing && mid)dropMid(now);
@@ -178,10 +183,13 @@ struct Plan {
         if(mid){pressure(now);mid=false;retry=backoff=0;realDue=std::max(now,pending.source);}
     }
     void grant(){creditMissing=false;}
-    Kind action(Us now,Id completed){
+    Kind action(Us now,Id completed,Id rejected=0){
         if(stopped||!pending.id)return Kind::wait;
-        if(now>=expiry){pending={};mid=false;afterMid=false;return Kind::expired;}
-        if(mid&&now>=cutoff)dropMid(now);
+        if(now>=expiry){pending={};mid=false;afterMid=false;retry=backoff=0;return Kind::expired;}
+        // Once the worker has definitively rejected the active result,
+        // the real can proceed now (or at its source stamp). Do not wait
+        // until cutoff for an ID which can never become ready.
+        if(mid&&(now>=cutoff||rejected==pending.id))dropMid(now);
         if(creditMissing||now<retry)return Kind::wait;
         if(mid)return now>=midDue && completed==pending.id?Kind::mid:Kind::wait;
         return now>=realDue?Kind::real:Kind::wait;

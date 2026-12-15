@@ -209,15 +209,15 @@ struct Hud {
         value<<L"QWFG  |  Output "<<fmt(sample.real+sample.mid)<<L" presents/s\n"
              <<L"Real "<<fmt(sample.real)<<L"  +  FG "<<fmt(sample.mid)<<L"\n"
              <<L"Capture "<<fmt(sample.accepted)<<L"  |  GPU "<<fmt(sample.gpu)<<L" ms";
-        if(requested==2)value<<L"\nWorker "<<fmt(sample.worker)<<L" ms   Copy "<<fmt(sample.copy)
+        if(requested==2)value<<L"\nSubmitted "<<fmt(sample.submitted)<<L" ms   Copy "<<fmt(sample.copy)
             <<L" ms\nPresent "<<fmt(sample.present)<<L" ms   Credit "<<fmt(sample.credit)
             <<L" ms\nPresent gap "<<fmt(sample.gap)<<L" ms\nJobs "<<sample.jobs<<L"  Late "<<sample.late
-            <<L"  Replace "<<sample.replace<<L"\nBudget skips "<<sample.budget<<L"  No credit "<<sample.noCredit
+            <<L"  Replace "<<sample.replace<<L"\nEarly reject "<<sample.earlyReject<<L"  Abort "<<sample.preSubmitAbort<<L"\nBudget skips "<<sample.budget<<L"  No credit "<<sample.noCredit
             <<L"\nRates are not game FPS  |  HUD: Ctrl+Shift+F10";
         RECT r{};
         if(FAILED(DwmGetWindowAttribute(s.cfg.target.hwnd,DWMWA_EXTENDED_FRAME_BOUNDS,&r,sizeof(r)))&&
            !GetWindowRect(s.cfg.target.hwnd,&r))return;
-        int width=std::min<int>(340,r.right-r.left),height=requested==2?180:65;
+        int width=std::min<int>(340,r.right-r.left),height=requested==2?200:65;
         if(width<=0)return;
         int y=r.top+12;
         if(s.cfg.mode==Mode::preview)y=out.rect.bottom+8;
@@ -292,7 +292,8 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
         if(next&&!inFocusEpoch(next->frame,validFrom)){
             next.reset();s.count([](Metrics& m){++m.stale;++m.preFocus;});
         }
-        Id ready=worker.poll(p,now);
+        auto completion=worker.poll(p,now);
+        Id ready=completion.ready;
         if(next&&!show){
             s.state(L"Capture only  /  no presentation");continue;
         }
@@ -332,10 +333,16 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
         }
         if(current&&!s.newer()){
             bool wasMid=p.mid;
-            auto kind=p.action(nowUs(),ready);
+            Us actionTime=nowUs();
+            bool earlyReject=wasMid&&completion.rejected==p.pending.id&&actionTime<p.cutoff;
+            auto kind=p.action(actionTime,ready,completion.rejected);
             if(wasMid&&!p.mid){
                 worker.cancel();
-                s.count([&](Metrics& m){++m.late;m.midLostCredit+=p.creditMissing;});
+                s.count([&](Metrics& m){
+                    if(earlyReject)++m.earlyMidReject;
+                    else ++m.late;
+                    m.midLostCredit+=p.creditMissing;
+                });
             }
             if(kind==Kind::expired){
                 s.count([](Metrics& m){++m.stale;++m.expiredReal;});current.reset();
@@ -392,7 +399,7 @@ void runSession(Session& s){
     bool automatic=s.cfg.cap==0;
     if(automatic)s.cfg.cap=autoCap(hz?hz:120);
     s.count([&](Metrics& m){m.hz=hz;});
-    report("QWFG 1.0.3 start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
+    report("QWFG 1.0.3.1 start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
         " adapter=",winrt::to_string(s.cfg.adapter)," dimensions=",g.w,"x",g.h,
         " cap=",s.cfg.cap," automatic=",automatic," hz=",hz," mode=",s.cfg.mode==Mode::x2?"X2":s.cfg.mode==Mode::preview?"preview":
         s.cfg.mode==Mode::real?"real_only":"capture_only"," qpc_hz=",qpcFrequency()," wgc_tick_ns=100");
@@ -424,9 +431,11 @@ void warpTest(){
     Metrics a,b;
     b.real=8;b.mid=4;b.captured=12;b.accepted=10;b.flow.add(4);
     a=b;a.real+=60;a.mid+=30;a.captured+=68;a.accepted+=65;a.flow.add(2);
+    a.workerSubmitted.add(3);++a.earlyMidReject;++a.workerPreSubmitAbort;
     Sample interval(a,b,1000000);
     require(interval.real==60&&interval.mid==30&&interval.capture==68&&interval.accepted==65&&
-            interval.coverage==50&&interval.gpu==2&&interval.worker==-1,"Interval delta failed");
+            interval.coverage==50&&interval.gpu==2&&interval.worker==-1&&interval.submitted==3&&
+            interval.earlyReject==1&&interval.preSubmitAbort==1,"Interval delta failed");
     Graphics g;g.w=128;g.h=96;
     hr(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,
         nullptr,0,D3D11_SDK_VERSION,g.dev.put(),nullptr,g.ctx.put()),"WARP device");

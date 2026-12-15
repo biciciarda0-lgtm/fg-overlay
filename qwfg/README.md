@@ -1,6 +1,27 @@
-# QWFG 1.0.3 · Windows x64 validation candidate
+# QWFG 1.0.3.1 · Windows x64 validation candidate
 
 External X2 interpolation for one selected SDR window. The goal is an ordered stream of real frames with a generated midpoint between adjacent frames. **Game testing is still required.** Successful overlay Presents can include identical images. Neither their count nor a compute benchmark measures game FPS or scanout.
+
+## Patch 1.0.3.1
+
+This is a small correctness patch based on 1.0.3. No interpolation
+algorithm, GPU texture protocol, capture cap or swap-chain latency
+setting has changed.
+
+- A definitively rejected result for the active ticket now promotes its
+  real frame immediately (never before the source timestamp or without
+  a native credit). A rejected stale ID cannot affect a newer ticket.
+- A retry delay belonging to an expired real ticket no longer carries
+  into the next one, including replacement before an explicit expiry
+  check. Capture and presentation now reject frames at the same exact
+  maximum-age boundary.
+- Stale arrivals no longer erase the current admission reason.
+- Logs distinguish jobs which abort before submission, jobs which do not
+  publish a result, active midpoints rejected before cutoff, and measured
+  worker duration for actually submitted jobs. The detailed HUD displays
+  the submitted-duration mean, early rejection and pre-submit abort counts.
+
+The previous 1.0.3 behavior and physical test limitations still apply.
 
 ## What changed in 1.0.3
 

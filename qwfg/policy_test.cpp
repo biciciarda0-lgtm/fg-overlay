@@ -262,7 +262,76 @@ void overloadReplay(){
              <<" recovered_mids="<<mids<<" budget_skips="<<skips<<"\n";
 }
 
+void rejectedWorkerRegression(){
+    Plan p(60,144,true,true);
+    Publication output;
+    Us t=start;
+    VERIFY(p.take({1,t,t},t,true)==Admission::seed);
+    p.result(Kind::real,Draw::ok,t);
+    t+=p.step;
+    VERIFY(p.take({2,t,t},t,true)==Admission::generate);
+    output.arm(2);
+    // A prior rejection must not affect the current ticket.
+    VERIFY(!output.finish(1,false)&&!output.ready&&!output.rejected);
+    VERIFY(p.action(t+500,output.ready,1)==Kind::wait);
+    VERIFY(output.finish(2,false)&&output.rejected==2&&!output.ready);
+    VERIFY(t+600<p.midDue&&t+600<p.cutoff);
+    VERIFY(p.action(t+600,output.ready,output.rejected)==Kind::real);
+    VERIFY(!p.mid&&p.realDue==t+600&&p.failures==1);
+    p.result(Kind::real,Draw::ok,t+600);
+    output.cancel();
+    VERIFY(!output.ready&&!output.rejected&&!output.finish(2,false));
+    t+=p.step;
+    // Preserve the raw timestamp floor on a coherent leading pair.
+    VERIFY(p.take({3,t,t-2000},t-1900,true)==Admission::generate);
+    output.arm(3);
+    VERIFY(output.finish(3,false));
+    VERIFY(p.action(t-1000,output.ready,output.rejected)==Kind::wait);
+    VERIFY(!p.mid&&p.realDue==t);
+    VERIFY(p.action(t,0)==Kind::real);
+    p.result(Kind::real,Draw::ok,t);
+    output.arm(4);VERIFY(output.finish(4,true)&&output.ready==4&&!output.rejected);
+    output.arm(5);VERIFY(!output.ready&&!output.rejected);
+    Plan blocked(60,144,true,true);
+    VERIFY(blocked.take({6,start,start},start,true)==Admission::seed);
+    blocked.result(Kind::real,Draw::ok,start);
+    Us next=start+blocked.step;
+    VERIFY(blocked.take({7,next,next},next,true)==Admission::generate);
+    blocked.creditMissing=true; // native credit is still unavailable
+    VERIFY(blocked.action(next+600,0,7)==Kind::wait&&!blocked.mid);
+    blocked.grant();
+    VERIFY(blocked.action(next+700,0,7)==Kind::real);
+    std::cout<<"Rejected current worker result promotes real immediately; stale results and source floor passed\n";
+}
+void retiredRetryRegression(){
+    for(bool replace:{false,true}){
+        Plan p(60,144,false,true);
+        Us now=start;
+        VERIFY(p.take({1,now,now},now,true)==Admission::seed);
+        VERIFY(p.action(now,0)==Kind::real);
+        Us end=p.expiry;
+        // A slow Present returning WAS_STILL_DRAWING near the ticket expiry.
+        p.result(Kind::real,Draw::drawing,end-100);
+        VERIFY(p.retry>end);
+        if(!replace)VERIFY(p.action(end,0)==Kind::expired);
+        VERIFY(p.take({2,end,end},end,true)==Admission::seed);
+        VERIFY(!p.retry&&!p.backoff&&p.action(end,0)==Kind::real);
+        p.result(Kind::real,Draw::ok,end);
+    }
+    Plan p(60,144,true,true);
+    VERIFY(p.take({1,start,start},start,true)==Admission::seed);
+    p.result(Kind::real,Draw::ok,start);
+    Us now=start+p.step;
+    VERIFY(p.take({2,now,now},now,false)==Admission::pressure&&p.skip==Skip::worker);
+    VERIFY(p.take({1,start,start},now,true)==Admission::stale&&p.skip==Skip::worker);
+    VERIFY(p.take({3,now-maxAge(p.step),now},now,true)==Admission::stale);
+    Source s(60,true);
+    VERIFY(s.accept(start,start+maxAge(s.interval))==Source::Take::invalid&&s.reason==Source::Reject::old);
+    std::cout<<"Expired retry retirement, stale skip preservation and exact age boundary passed\n";
+}
 int main(){
+    rejectedWorkerRegression();
+    retiredRetryRegression();
     adaptiveReplay();
     overloadReplay();
     pressureReplay();
