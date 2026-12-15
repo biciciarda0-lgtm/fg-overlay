@@ -9,9 +9,11 @@ using namespace qw;
 #define CHECK(x) do { if(!(x)) throw std::runtime_error(std::to_string(__LINE__)+" " #x); } while(0)
 struct Input { Us source,arrival,admit; Id id; };
 struct Stats {
-    unsigned accepted=0,real=0,fg=0,replaced=0,clamps=0,budget=0,late=0;
+    unsigned accepted=0,real=0,fg=0,replaced=0,clamps=0,budget=0,late=0,balanced=0;
     Us end=0,age=0;
     std::vector<Us> gaps;
+    unsigned shortGaps()const{return std::count_if(gaps.begin(),gaps.end(),[](Us x){return x<8000;});}
+    Us p95(){std::sort(gaps.begin(),gaps.end());return gaps.empty()?0:gaps[(gaps.size()*95+99)/100-1];}
     void submit(Us now){
         if(end){CHECK(now>end);gaps.push_back(now-end);}
         end=now;
@@ -20,7 +22,7 @@ struct Stats {
         std::sort(gaps.begin(),gaps.end());
         std::cout<<label<<" accepted="<<accepted<<" real="<<real<<" fg="<<fg
             <<" replaced="<<replaced<<" clamps="<<clamps<<" budget="<<budget
-            <<" late="<<late<<" age_mean_us="<<age/std::max(1u,real)
+            <<" late="<<late<<" balanced="<<balanced<<" short_gaps="<<shortGaps()<<" age_mean_us="<<age/std::max(1u,real)
             <<" gap95_us="<<(gaps.empty()?0:gaps[(gaps.size()*95+99)/100-1])<<'\n';
     }
 };
@@ -28,8 +30,8 @@ struct Stats {
 // before admitting the next source. Model independent worker completion,
 // deadline/arrival race and finite host drawing; no physical scanout claims.
 Stats replay(const std::vector<Input>& inputs,bool guarded,bool spikes=false,
-             Us draw=500,unsigned hz=144){
-    Plan p(autoCap(hz),hz,true,true,false,true,guarded);
+             Us draw=500,unsigned hz=144,bool balanced=false){
+    Plan p(autoCap(hz),hz,true,true,false,true,guarded,balanced);
     Stats s;
     Us now=0,workerEnd=0,workerCost=0,workerBudget=0;
     Id workerId=0,ready=0,lastToken=0;
@@ -73,6 +75,7 @@ Stats replay(const std::vector<Input>& inputs,bool guarded,bool spikes=false,
         CHECK(result!=Admission::stale);
         ++s.accepted;
         s.clamps+=p.guardAdvance>0;
+        s.balanced+=p.balancedShift!=0;
         s.budget+=p.skip==Skip::budget;
         if(result==Admission::generate){
             CHECK(!workerEnd&&p.midDue<p.cutoff&&p.cutoff<=p.realDue);
@@ -109,6 +112,19 @@ void pair(const char* name,const std::vector<Input>& data,bool improve=false,boo
         CHECK(patch.replaced<=2&&patch.fg>=580);
     }
 }
+void balancedCompare(const char* name,const std::vector<Input>& data,bool spikes=false,Us draw=500,unsigned hz=144){
+    auto a2=replay(data,false,spikes,draw,hz),a21=replay(data,true,spikes,draw,hz),a22=replay(data,false,spikes,draw,hz,true);
+    a2.print(std::string("a2/")+name);a21.print(std::string("a21/")+name);a22.print(std::string("a22/")+name);
+    const std::string workload=name;
+    if(workload.find("uniform")!=std::string::npos||workload=="48_jitter"){
+        CHECK(!a22.clamps&&!a22.balanced&&a22.real==a2.real&&a22.fg==a2.fg);
+        CHECK(a22.gaps==a2.gaps&&a22.budget==a2.budget&&a22.late==a2.late);
+    }else{
+        CHECK(a22.real+2>=a21.real&&a22.fg+2>=a21.fg&&a22.replaced<=3);
+        CHECK(a22.balanced>100&&a22.shortGaps()*5<a21.shortGaps());
+        CHECK(a22.p95()<a21.p95());
+    }
+}
 int main(int argc,char** argv){
     // Local-only replay of normalized capture/admission records: no raw
     // user trace is shipped. A separate model of cost, not observed FPS.
@@ -116,7 +132,9 @@ int main(int argc,char** argv){
         std::ifstream in(argv[1]);std::vector<Input> data;Input f;
         while(in>>f.source>>f.arrival>>f.admit>>f.id)data.push_back(f);
         CHECK(data.size()>10);
-        pair("recorded-cadence",data);return 0;
+        pair("recorded-cadence",data);
+        auto patch=replay(data,false,false,500,144,true);
+        patch.print("a22/recorded-cadence");return 0;
     }
     pair("144hz_30_quantized",inputs({41667,41667,20833,41667,20833}),true);
     pair("144hz_48_uniform",inputs({20833}));
@@ -134,6 +152,16 @@ int main(int argc,char** argv){
     }
     pair("48_to_irregular_to_48",transition);
     pair("irregular_with_slow_draw",inputs({41667,41667,20833,41667,20833}),false,false,4400);
+    balancedCompare("mixed30",inputs({41667,41667,20833,41667,20833}));
+    balancedCompare("mixed30_spikes",inputs({41667,41667,20833,41667,20833}),true);
+    balancedCompare("mixed30_slow_draw",inputs({41667,41667,20833,41667,20833}),false,4400);
+    balancedCompare("uniform48",inputs({20833}),true);
+    balancedCompare("uniform30",inputs({33333}));
+    balancedCompare("uniform30_60hz",inputs({33333}),false,500,60);
+    balancedCompare("uniform30_120hz",inputs({33333}),false,500,120);
+    balancedCompare("uniform55_165hz",inputs({18182}),false,500,165);
+    balancedCompare("48_jitter",inputs({20833,20833,20833,13889,27778,20833,20833,20833,20833,20833,41667,20833,20833}),true);
+    balancedCompare("transition",transition);
     // Guard state is bounded and reset on a sequence hole, untrusted clock,
     // focus reset or an interval beyond the interpolation policy.
     CadenceGuard g;
@@ -145,4 +173,16 @@ int main(int argc,char** argv){
     Plan p(72,144,true,true,false,true,true);
     p.cadenceGuard=g;p.guardFloor=123;p.reset();
     CHECK(!p.guardFloor&&!p.cadenceGuard.count&&!p.cadenceGuard.previous.id);
+    MixedCadence mixed;
+    auto seq=inputs({41667,41667,20833,41667,20833},12);
+    Us bound=0;
+    for(auto f:seq)bound=mixed.observe({f.id,f.source,f.arrival,true},12500,6944,13888);
+    CHECK(bound>0&&mixed.count==8);
+    auto end=seq.back();
+    CHECK(!mixed.observe({end.id+1,end.source+250000,end.arrival+250000,true},12500,6944,13888));
+    CHECK(!mixed.count&&!mixed.lastValid);
+    Plan balanced(72,144,true,true,false,true,false,true);
+    balanced.mixedCadence=mixed;balanced.guardFloor=123;balanced.balancedShift=500;balanced.reset();
+    CHECK(!balanced.guardFloor&&!balanced.balancedShift&&!balanced.mixedCadence.previous.id);
+
 }
