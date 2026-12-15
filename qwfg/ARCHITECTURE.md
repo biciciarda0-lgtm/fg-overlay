@@ -1,3 +1,22 @@
+# QWFG 1.1.0 Alpha 1.1 · cadence-confirmed real phase
+
+Alpha 1.1 extends only RealPhase's target selection in stable timing.
+Eight mutually comparable source/arrival intervals confirm a conservative
+lower-envelope span. A compressed span (below configured cap period),
+large change, loss, replacement, or untrusted clock withdraws confirmation.
+For a confirmed span longer than the cap period, the new target is the
+nonnegative minimum of 12 ms, 3/4 confirmed span minus recent positive
+capture lead, and cap period minus 1.25 ms minus lead. This retains a
+nominal margin for a sudden cap-rate arrival, not a guarantee against all
+possible jitter. Otherwise the original Alpha 1 target is used. Existing
+offset slew, overload, midpoint cutoff, lifetime and synchronization gates
+are retained. Legacy is untouched. Phase CSV adds confirmed/candidate
+span, confirmation count, available admission window, cost and probe delay;
+session-specific filenames preserve all three traces at stop.
+
+The following sections describe the Alpha 1 foundation; the original cap
+formula below is now the fallback for unconfirmed cadence.
+
 # QWFG 1.1.0 Alpha 1 · real deadlines
 
 ## A1 policy and bounds

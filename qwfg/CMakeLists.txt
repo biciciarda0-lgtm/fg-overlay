@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(qwfg VERSION 1.1.0 LANGUAGES CXX) # Alpha 1
+project(qwfg VERSION 1.1.0 LANGUAGES CXX) # Alpha 1.1
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "64-bit build required")
 endif()
@@ -56,6 +56,11 @@ target_compile_features(phase_replay PRIVATE cxx_std_20)
 target_include_directories(phase_replay PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 add_test(NAME stable_phase COMMAND phase_replay)
 set_tests_properties(stable_phase PROPERTIES TIMEOUT 15)
+add_executable(phase_window_replay phase_window_replay.cpp)
+target_compile_features(phase_window_replay PRIVATE cxx_std_20)
+target_include_directories(phase_window_replay PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+add_test(NAME stable_window COMMAND phase_window_replay)
+set_tests_properties(stable_window PROPERTIES TIMEOUT 15)
 add_executable(capture_replay capture_replay.cpp)
 target_compile_features(capture_replay PRIVATE cxx_std_20)
 add_test(NAME capture_replay COMMAND capture_replay)

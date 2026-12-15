@@ -1,3 +1,27 @@
+# QWFG 1.1.0 Alpha 1.1 · cadence-window regression
+
+`phase_window_replay.cpp` generates 600 frames at 144 Hz / 3 refreshes
+per source frame, ~4.1–4.75 ms timestamp lead, ~0.2–0.38 ms admission
+overhead, and repeatable worker excursions. Inspired by Minecraft log
+summaries, NOT a reconstruction of missing Stable per-ticket data.
+
+| Policy | Real | FG | Budget skips | Mean requested window | Mean real age |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Pinned Alpha 1 Legacy | 600 | 599 | 0 | 9061 us | 11142 us |
+| Pinned Alpha 1 Stable | 600 | 279 | 306 | 6587 us | 5354 us |
+| Alpha 1.1 Legacy | 600 | 599 | 0 | 9061 us | 11142 us |
+| Alpha 1.1 Stable | 600 | 599 | 0 | 8779 us | 8112 us |
+
+These are deterministic simulated submissions, not game FPS or scanout.
+The new stable policy trades about 2.76 ms of modeled real age for a wider
+window compared with the old stable policy. Existing phase replay retains
+360 real frames across its abrupt cadence-switch/quantization tests,
+including the overload simulation. Compile the same window source with
+`-DPINNED_ALPHA1 -I<directory of unmodified Alpha1 pacing.h>` for baseline.
+Windows CI also runs the new regression. Real RTX 5060 test is required.
+
+The following is the Alpha 1 test record.
+
 # QWFG 1.1.0 Alpha 1 · controlled A/B
 
 ## Deterministic policy comparison

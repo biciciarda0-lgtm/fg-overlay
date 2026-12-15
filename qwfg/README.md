@@ -1,25 +1,32 @@
-# QWFG 1.1.0 Alpha 1 · experimental Windows x64 prototype
+# QWFG 1.1.0 Alpha 1.1 · experimental Windows x64 prototype
 
-## A1 · X2 timing
+## Alpha 1.1 · cadence-confirmed stable timing
 
 Choose **System WGC** (default), **Auto**, and **X2 / Game overlay / Native**.
-The selector below the cap defaults to **X2 timing / Legacy** for a 1.0.3.7
-control. Stop capture and select **X2 stable / Experimental** for A1. The
-same timing choice applies to Half FG and preview. Capture only, Real only
-and refresh fallback ignore it. F10 and the trace/marker choices still work.
+Legacy remains the default and retains the 1.0.3.7 timing algorithm. Select
+**X2 stable / Alpha 1.1** for the experimental arm. Capture only, Real only
+and refresh fallback ignore it.
 
-Stable timing reserves the real slot before deciding about optional FG.
-A skipped midpoint can cost up to 12 ms of planned hold after the source
-stamp, compared with immediate real submission. At 144 Hz Auto the nominal
-cap is 10.416 ms before capture lead compensation. Driver stalls and credit
-loss can add more. Legacy stays the default until live latency and cadence
-are measured. No game limiter, shader, engine, interop or capture changes.
+Alpha 1 hardware logs showed 23.4% FG/real in a short Stable session versus
+89.6% in a later Legacy session. The typical worker budget was 6.27 versus
+9.20 ms; the shader itself was below 1 ms on average. The reference cap
+(72 Hz on 144 Hz Auto) was shorter than the actual ~48 Hz source cadence.
+Alpha 1.1 confirms eight comparable source/arrival spans before allowing
+a wider optional-work window. A compressed, changed or broken interval
+withdraws the evidence; the source-relative offset still cannot exceed 12 ms.
+The target also leaves 1.25 ms before the next nominal cap-rate arrival.
+This cannot guarantee that a surprising early arrival never replaces a
+pending real. Legacy, worker cost estimation, shader, capture and interop
+are unchanged. Stable may add deliberate real-frame hold; verify latency.
 
-For a diagnostic run use **System WGC + trace and marker**. Save
-`qwfg.log`, `qwfg-trace.csv`, `qwfg-phase.csv` and `qwfg-content.csv`
-before the next run. See TESTS for the comparison and ARCHITECTURE for
-the field definitions. A successful Present does not prove unique scanout.
-No measured game FPS gain is claimed.
+For separate diagnostics choose **System WGC + trace and marker**.
+Each stopped session saves three uniquely suffixed CSVs
+(Unix time, PID and chain token), and updates the convenient latest copies
+`qwfg-trace.csv`, `qwfg-phase.csv`, `qwfg-content.csv`. Match the suffix
+and chain token; `qwfg.log` is still a rotating append log. The phase CSV
+appends confirmed/candidate cadence, confirmation count, admission window,
+recent worker cost and probe delay. A successful Present does not prove
+unique scanout. Real game FPS and latency are not yet validated.
 
 ### Build locally on Windows
 
@@ -124,7 +131,7 @@ The older sections below describe the behavior introduced in earlier releases.
 
 1. Select **System WGC + trace and marker** or **Paced WGC + trace and marker** with X2 overlay. Keep the HUD off. Record a short steady pan using an external high-speed camera aimed at the bottom center and nearby moving detail. At 144 Hz prefer 480 fps or faster, with short exposure (e.g. 1/1000 s) and fixed focus. A screen recorder can miss the excluded overlay.
 2. Step through the video. The 56×12 gray patch has a lighter **left** block for capture or **right** block for FG. Three middle bars encode the low three bits of the newer source ID, least significant on the left. Look for capture A, FG B, capture B. Compare moving edges outside the patch to both endpoints. A visible FG marker establishes that image reached the filmed region. It cannot establish distinct interpolation, full-panel scanout or latency. Camera aliasing, rolling shutter and repeated exposures can hide or split a refresh. Check a **Real only** control with the marker.
-3. Stop normally. Output sessions with trace overwrite **qwfg-trace.csv** beside the EXE. Save it separately before another trace. The first 8,192 attempts are retained, with omissions counted at stop. Rows contain QWFG PID, session-local chain token, QPC frequency and call bounds, B ID, kind, token, signed HRESULTs and available DXGI IDs. Retries share a token. Blank fields mean unavailable or unsampled. A sampled OS ID can match an **earlier** row via `matched_token`. Missing matches do not establish drops. Trace adds work and changes a tiny part of the image. Capture only has no output trace.
+3. Stop normally. Output sessions with trace update **qwfg-trace.csv** beside the EXE; Alpha 1.1 also saves session-specific archives. The first 8,192 attempts are retained, with omissions counted at stop. Rows contain QWFG PID, session-local chain token, QPC frequency and call bounds, B ID, kind, token, signed HRESULTs and available DXGI IDs. Retries share a token. Blank fields mean unavailable or unsampled. A sampled OS ID can match an **earlier** row via `matched_token`. Missing matches do not establish drops. Trace adds work and changes a tiny part of the image. Capture only has no output trace.
 4. Optional external [PresentMon](https://github.com/GameTechDev/PresentMon/blob/main/README-ConsoleApplication.md) comparison with an already available console tool and existing permissions, for example `PresentMon.exe --process_name QWFG.exe --process_name javaw.exe --qpc_time --timed 20 --terminate_after_timed --output_file compare.csv`. Substitute the actual game executable. Separate PIDs and SwapChainAddress values. QWFG has one composition swap chain. The HUD is a separate layered GDI window. Compare matched time windows. The CSV chain token is local, not an address. CPUStartQPC can precede Present. For exact joins use ETW Present-start QPC inside a single call's begin/end on the same process and chain, rejecting ambiguous matches. OS events are still indirect evidence. No ETW tool is required or launched by QWFG.
 
 ## 1.0.3.4 · Compare Native and Half FG

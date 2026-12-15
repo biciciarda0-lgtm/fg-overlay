@@ -78,16 +78,32 @@ struct Trace {
         }
     }
     void save()const{
-        std::ofstream out(logPath("qwfg-trace.csv"),std::ios::trunc);
+        // Save each session first; fixed names remain convenient latest
+        // copies. File writes occur after the capture/worker threads join.
+        auto stamp=std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+        auto suffix="-"+std::to_string(stamp)+"-"+std::to_string(GetCurrentProcessId())+
+                    "-"+std::to_string(chainToken)+".csv";
+        auto traceName="qwfg-trace"+suffix,phaseName="qwfg-phase"+suffix,
+             contentName="qwfg-content"+suffix;
+        auto latest=[](const std::string& archive,const char* name,bool saved){
+            if(!saved)return;
+            std::error_code ec;
+            std::filesystem::copy_file(logPath(archive.c_str()),logPath(name),
+                                       std::filesystem::copy_options::overwrite_existing,ec);
+            if(ec)report("trace_latest_copy_failed=",name," error=",ec.value());
+        };
+        std::ofstream out(logPath(traceName.c_str()),std::ios::trunc);
         csv(out);out.close();
-        report("trace_saved=",out.good()," chain_token=",chainToken," attempts=",rows.size(),
+        report("trace_saved=",out.good()," file=",traceName," chain_token=",chainToken," attempts=",rows.size(),
             " omitted=",overflow," os_stats_probes=",probes," disjoint=",disjoint," stats_errors=",errors,
             " sampled_id_matches=",matches," physical_scanout=unknown");
-        std::ofstream slots(logPath("qwfg-phase.csv"),std::ios::trunc);
+        latest(traceName,"qwfg-trace.csv",out.good());
+        std::ofstream slots(logPath(phaseName.c_str()),std::ios::trunc);
         phase.csv(slots,chainToken);slots.close();
-        report("phase_saved=",slots.good()," chain_token=",chainToken," tickets=",phase.rows.size(),
+        report("phase_saved=",slots.good()," file=",phaseName," chain_token=",chainToken," tickets=",phase.rows.size(),
                " omitted=",phase.omitted," focus_resets=",phase.focusResets," physical_scanout=unknown");
-        content.save();
+        latest(phaseName,"qwfg-phase.csv",slots.good());
+        latest(contentName,"qwfg-content.csv",content.save(contentName.c_str()));
     }
 };
 

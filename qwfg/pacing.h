@@ -107,6 +107,12 @@ struct Source {
 struct RealPhase {
     static constexpr Us limit=12000;
     Us lead=0,offset=0;
+    // Only widen after a run of comparable source/arrival intervals.
+    // A compressed or discontinuous interval immediately withdraws this
+    // evidence. This avoids treating the display-derived cap as game FPS.
+    Us cadence=0,candidate=0;
+    unsigned cadenceRun=0;
+    static constexpr unsigned confirmCadence=8;
     bool missed=false;
     const char* event="off";
     Us plan(Frame f,Frame last,Us step,Us now,Us lastEnd,Us gap,
@@ -122,7 +128,33 @@ struct RealPhase {
               seed?"seed":overload?"overload":"track";
         missed=false;
         lead=std::max({Us(0),f.source-f.arrival,recover||seed?Us(0):lead-125});
+        Us span=seed||broken?0:std::min(f.source-last.source,f.arrival-last.arrival);
+        if(recover||seed||span<step||span>adaptiveMaxSpan){
+            cadence=candidate=0;cadenceRun=0;
+        }else{
+            Us tolerance=std::max<Us>(1000,candidate/12);
+            if(!candidate||(span>candidate+tolerance||span<candidate-tolerance)){
+                cadence=0;candidate=span;cadenceRun=1;
+            }else{
+                // Conservative lower envelope, never extrapolate beyond
+                // the observed interval. Confirm again after a step change.
+                candidate=std::min(candidate,span);
+                cadenceRun=std::min(confirmCadence,cadenceRun+1);
+                if(cadenceRun==confirmCadence)cadence=candidate;
+            }
+        }
         Us target=std::max<Us>(0,std::min(limit,step*3/4)-lead);
+        if(cadence>step){
+            // Real phase is source-relative; the observed WGC arrival lead
+            // is part of the usable window, not extra post-source latency.
+            // Preserve the 12 ms source-relative cap. The optional midpoint
+            // still cannot extend its original cutoff or the real deadline.
+            // Keep room for the next cap-rate arrival if FPS suddenly
+            // rises; a longer observed period is not a guaranteed next one.
+            constexpr Us nextArrivalGuard=1250;
+            target=std::max<Us>(0,std::min({limit,cadence*3/4-lead,
+                                            step-nextArrivalGuard-lead}));
+        }
         // Reset after genuine real-output loss. Slew back over at most
         // 12 healthy tickets. No attempt to catch up missed slots.
         if(recover)offset=0;

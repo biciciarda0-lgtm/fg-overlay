@@ -16,6 +16,8 @@ struct PhaseTrace {
         Us realSubmit=0,midSubmit=0,realEnd=0;
         unsigned credits=0,retries=0;
         Us held=0,creditWait=0,otherWait=0;
+        Us cadence=0,candidate=0,window=0,cost=0,probeDelay=0;
+        unsigned cadenceRun=0;
     };
     static constexpr size_t limit=8192;
     std::vector<Row> rows;
@@ -42,6 +44,10 @@ struct PhaseTrace {
         const char* fg=a==Admission::seed?"seed":a==Admission::refresh?"disabled":
                        p.mid?"requested":reason(p.skip);
         rows.push_back({p.pending,now,p.realDue,p.midDue,p.cutoff,p.phase.event,fg,"pending",previousFG});
+        auto& row=rows.back();
+        row.cadence=p.phase.cadence;row.candidate=p.phase.candidate;
+        row.cadenceRun=p.phase.cadenceRun;row.window=std::max<Us>(0,p.cutoff-now);
+        row.cost=p.cost;row.probeDelay=p.probeDelay;
         active=true;
     }
     void drop(const char* why){
@@ -74,7 +80,7 @@ struct PhaseTrace {
     void csv(std::ostream& out,Us chain)const{
         out<<"chain_token,b_id,source_us,arrival_us,admit_us,real_plan_us,mid_plan_us,cutoff_us,"
              "hold_plan_us,source_wait_us,phase,prev_fg,fg,real,mid_submit_us,mid_error_us,"
-             "real_submit_us,real_error_us,real_end_us,credit_misses,retries,held_us,credit_wait_us,other_wait_us\n";
+             "real_submit_us,real_error_us,real_end_us,credit_misses,retries,held_us,credit_wait_us,other_wait_us,confirmed_span_us,candidate_span_us,cadence_run,admit_window_us,last_cost_us,probe_delay_us\n";
         for(auto& r:rows){
             Us source=r.frame.source;
             out<<chain<<','<<r.frame.id<<','<<source<<','<<r.frame.arrival<<','<<r.admitted<<','
@@ -88,7 +94,8 @@ struct PhaseTrace {
             if(r.realSubmit)out<<r.realSubmit<<','<<r.realSubmit-r.due;
             else out<<',';
             out<<','<<r.realEnd<<','<<r.credits<<','<<r.retries
-               <<','<<r.held<<','<<r.creditWait<<','<<r.otherWait<<'\n';
+               <<','<<r.held<<','<<r.creditWait<<','<<r.otherWait<<','<<r.cadence<<','<<r.candidate
+               <<','<<r.cadenceRun<<','<<r.window<<','<<r.cost<<','<<r.probeDelay<<'\n';
         }
     }
 };

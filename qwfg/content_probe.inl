@@ -71,8 +71,8 @@ struct ContentProbe {
         rows.push_back({pending,stats});
         pending=0;
     }
-    void save()const{
-        std::ofstream out(logPath("qwfg-content.csv"),std::ios::trunc);
+    bool save(const char* name)const{
+        std::ofstream out(logPath(name),std::ios::trunc);
         out<<"token,b_id,sampled_pixels,mae_ab,mae_ag,mae_bg,classification\n";
         uint64_t low=0,nearEndpoint=0,distinct=0;
         for(auto& row:rows){
@@ -85,9 +85,10 @@ struct ContentProbe {
                <<std::fixed<<std::setprecision(4)<<v.mean(v.ab)<<','<<v.mean(v.ag)<<','<<v.mean(v.bg)<<','<<category<<'\n';
         }
         out.close();
-        report("content_probe_saved=",out.good()," enabled=",enabled," error_hr=",int32_t(error),
+        report("content_probe_saved=",out.good()," file=",name," enabled=",enabled," error_hr=",int32_t(error),
             " requested=",requested," complete=",rows.size()," pending=",bool(pending),
             " busy_skips=",busy," omitted=",overflow," low_motion_sample=",low,
             " near_endpoint_sample=",nearEndpoint," distinct_sample=",distinct," physical_scanout=unknown");
+        return out.good();
     }
 };
