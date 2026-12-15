@@ -91,9 +91,9 @@ struct ContentStats {
     double mean(uint64_t sum)const{return pixels?double(sum)/(pixels*3):-1.;}
     const char* category()const{
         if(!pixels)return "unavailable";
-        auto near=[&](uint64_t n){return n*10<=pixels*3;}; // <=0.1 RGB8 level
-        if(near(ab))return "low_motion_sample";
-        if(near(ag)||near(bg))return "near_endpoint_sample";
+        auto nearlyEqual=[&](uint64_t n){return n*10<=pixels*3;}; // <=0.1 RGB8 level
+        if(nearlyEqual(ab))return "low_motion_sample";
+        if(nearlyEqual(ag)||nearlyEqual(bg))return "near_endpoint_sample";
         return "distinct_sample";
     }
 };
