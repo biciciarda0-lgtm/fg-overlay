@@ -1,4 +1,4 @@
-# QWFG 1.1.0 Alpha 2.1 · experimental Windows x64 prototype
+# QWFG 1.1.0 Alpha 2.2 · experimental Windows x64 prototype
 
 Choose **System WGC**, **Auto**, **X2 / Game overlay / Native** and select one timing mode.
 
@@ -8,12 +8,14 @@ Choose **System WGC**, **Auto**, **X2 / Game overlay / Native** and select one t
 | X2 stable / Alpha 1.1 | Unchanged cadence-confirmed real phase |
 | X2 adaptive / Alpha 2 | Unchanged A2 control |
 | X2 cadence / Alpha 2.1 | A2 with a recent-arrival deadline guard |
+| X2 balanced / Alpha 2.2 | Mixed-cadence recognition and balanced midpoint scheduling |
 
-For the new patch choose **X2 cadence / Alpha 2.1**. Keep Legacy and Alpha 2
+For the new patch choose **X2 balanced / Alpha 2.2**. Keep Alpha 2.1, Legacy and Alpha 2
 as controls. Test in-game 30 FPS then uncapped at the same location, using
 System WGC + trace and Native first. Stop between runs; send each session ZIP.
-The guard shortens unusually long real deadlines using recent trusted capture
-intervals; it does not promise that every physical frame reaches the screen.
+The new mode recognizes repeated short/long source intervals and schedules
+optional generated frames toward the center of the real interval. Regular
+cadence uses the original A2 policy. It does not guarantee physical scanout.
 No new capture API, engine, or log files were added.
 
 Stop between runs. F10 remains available. Half FG is a separate manual
