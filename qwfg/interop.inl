@@ -257,7 +257,20 @@ struct Worker {
     std::optional<Job> job;
     bool busy=false;
     Publication pub;
-    Us cost=0,costWindow=0;
+    WorkerSample observed{};
+    // Called by the presenter under lock or after join. Only submitted
+    // requests enter the estimator, including cancelled GPU work.
+    void collect(Plan* plan,Us now,PhaseTrace* trace){
+        if(!observed.id)return;
+        if(trace)trace->completed(observed);
+        if(plan){
+            if(observed.submitted)
+                plan->sample(observed.duration,now,observed.budget,
+                             observed.published,observed.finished);
+            else if(plan->a2)plan->recovery={};
+        }
+        observed={};
+    }
     Worker(Session& session,Graphics& graphics):s(session),g(graphics){}
     ~Worker(){
         if(gpu&&gpu->vk.uncertain){
@@ -267,17 +280,17 @@ struct Worker {
             (void)gpu.release();
         }
     }
-    bool available(Plan& plan,Us now){
+    bool available(Plan& plan,Us now,PhaseTrace* trace){
         std::lock_guard guard(lock);
-        if(cost){plan.sample(cost,now,costWindow);cost=0;}
+        collect(&plan,now,trace);
         return gpu&&!busy;
     }
     void cancel(){
         std::lock_guard guard(lock);pub.cancel(); // Keep the cost of submitted work, even if publication was cancelled.
     }
-    Completion poll(Plan& plan,Us now){
+    Completion poll(Plan& plan,Us now,PhaseTrace* trace){
         std::lock_guard guard(lock);
-        if(cost){plan.sample(cost,now,costWindow);cost=0;}
+        collect(&plan,now,trace);
         return {pub.ready,pub.rejected};
     }
     void start(Job j){
@@ -301,7 +314,8 @@ struct Worker {
             {
                 std::lock_guard guard(lock);busy=false;
                 published=pub.finish(j.b->frame.id,ok)&&ok;
-                if(submitted){cost=t+took-j.enqueued;costWindow=j.deadline-j.enqueued;}
+                observed={j.b->frame.id,t+took-j.enqueued,j.deadline-j.enqueued,
+                          t+took,submitted,published};
             }
             s.count([&](Metrics& m){
                 m.dispatch.add((t-j.enqueued)/1e3);

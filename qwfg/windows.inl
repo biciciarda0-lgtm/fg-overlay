@@ -46,7 +46,7 @@ struct Config {
     unsigned cap;
     LUID luid;
     std::wstring adapter;
-    bool reduced=false,paced=false,trace=false,stable=false;
+    bool reduced=false,paced=false,trace=false,stable=false,fastBudget=false;
 };
 struct Average {
     uint64_t n=0;
@@ -112,6 +112,7 @@ struct Session {
     Event stop{true},wake;
     std::atomic<bool> done=false,quarantined=false;
     std::atomic<unsigned> hud{0};
+    bool traceWritten=false,filesOK=true;
     bool hudPlain=false; // immutable after hotkey registration, before worker start
     std::mutex mutex;
     Metrics totals;

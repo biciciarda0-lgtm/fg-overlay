@@ -97,6 +97,7 @@ struct App {
         timing=control(8,442,337,226,39);
         add(timing,L"X2 timing / Legacy");
         add(timing,L"X2 stable / Alpha 1.1");
+        add(timing,L"X2 adaptive / Alpha 2");
         SendMessageW(timing,CB_SETCURSEL,0,0);
         toggle=control(6,32,601,636,51,true);
         for(auto name:{L"X2   /   Game overlay   /   Native",L"X2   /   Corner preview   /   Native",
@@ -129,17 +130,22 @@ struct App {
         require(option>=0&&option<4,"Choose a WGC mode");
         static constexpr unsigned caps[]={0,30,60,72};
         auto selectedDevice=adapters[dev];
-        auto run=std::make_shared<Session>(Config{choices[src],outputMode(mode),caps[rate],selectedDevice.luid,selectedDevice.name,mode>=4,bool(option&1),option>=2,selected(timing)==1});
+        auto run=std::make_shared<Session>(Config{choices[src],outputMode(mode),caps[rate],selectedDevice.luid,selectedDevice.name,mode>=4,bool(option&1),option>=2,selected(timing)==1,selected(timing)==2});
         require(RegisterHotKey(window,11,MOD_CONTROL|MOD_SHIFT|MOD_NOREPEAT,VK_F11)!=0,
                 "Ctrl + Shift + F11 is already in use. Capture did not start.");
         run->hudPlain=RegisterHotKey(window,10,MOD_NOREPEAT,VK_F10)!=0;
         hudLegacy=RegisterHotKey(window,12,MOD_CONTROL|MOD_SHIFT|MOD_NOREPEAT,VK_F10)!=0;
         hudKey=run->hudPlain||hudLegacy;
-        report("hud_hotkey=",run->hudPlain?"F10":hudKey?"Ctrl+Shift+F10":"unavailable");
         try{
-            thread=std::thread([run]{
-                run->protect([&]{runSession(*run);});
+            thread=std::thread([run,key=hudKey]{
+                run->protect([&]{
+                    beginSessionLog();
+                    report("QWFG 1.1.0 Alpha 2 hud_hotkey=",run->hudPlain?"F10":key?"Ctrl+Shift+F10":"unavailable");
+                    runSession(*run);
+                });
                 if(!run->error.empty())report("stop_error=",run->error);
+                try{endSessionLog(run->traceWritten,run->filesOK);}
+                catch(const std::exception& e){run->fail(e.what());}
                 run->done=true;
             });
         }catch(...){
@@ -163,7 +169,7 @@ struct App {
             if(hudLegacy)UnregisterHotKey(window,12);
             hudKey=hudLegacy=false;
             bad=!session->error.empty();
-            status=bad?std::wstring(winrt::to_hstring(session->error)):L"Stopped   /   session totals retained";
+            status=bad?std::wstring(winrt::to_hstring(session->error)):L"Stopped   /   ZIP saved under logs";
             disabled=session->quarantined;
             if(disabled)status=L"GPU timeout. Close and restart QWFG.";
             session.reset();controls(true);
@@ -204,7 +210,7 @@ struct App {
         fill(dc,r,bg);
         for(int i=0;i<3;i++)fill(dc,box(32+i*10,29+i*4,6,30-i*4),i==1?blue:mint);
         text(dc,box(75,16,160,54),L"QWFG",large,ink);
-        text(dc,box(234,25,220,36),L"1.1.0 Alpha 1.1",bold,muted);
+        text(dc,box(234,25,220,36),L"1.1.0 Alpha 2",bold,muted);
         text(dc,box(449,25,219,36),session?L"●   SESSION ON":L"○   IDLE",bold,session?mint:muted,DT_RIGHT);
         fill(dc,box(32,80,636,1),edge);
         text(dc,box(32,97,636,23),L"Source window",bold,muted);
@@ -280,7 +286,6 @@ int gui(bool test=false){
     Apartment apartment;
     App app;
     try{
-        if(!test)openLog("qwfg.log");
         WNDCLASSW wc{};wc.lpfnWndProc=App::proc;wc.hInstance=GetModuleHandleW(nullptr);
         wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);wc.lpszClassName=L"QWFG.Control.1";
         require(RegisterClassW(&wc)!=0,"Window class failed");
@@ -293,13 +298,13 @@ int gui(bool test=false){
         RECT r=app.box(0,0,700,708);
         DWORD style=WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX;
         AdjustWindowRectExForDpi(&r,style,FALSE,0,app.dpi);
-        auto h=CreateWindowExW(0,wc.lpszClassName,L"QWFG 1.1.0 Alpha 1.1   /   External frame generation",
+        auto h=CreateWindowExW(0,wc.lpszClassName,L"QWFG 1.1.0 Alpha 2   /   External frame generation",
             style,CW_USEDEFAULT,CW_USEDEFAULT,r.right-r.left,r.bottom-r.top,nullptr,nullptr,wc.hInstance,&app);
         require(h!=nullptr,"Cannot open control panel");
         app.init();
         if(test){
             bool defaults=App::selected(app.targets)==0&&App::selected(app.modes)==0&&
-                App::selected(app.timing)==0&&SendMessageW(app.timing,CB_GETCOUNT,0,0)==2&&
+                App::selected(app.timing)==0&&SendMessageW(app.timing,CB_GETCOUNT,0,0)==3&&
                 App::selected(app.options)==0&&SendMessageW(app.options,CB_GETCOUNT,0,0)==4&&
                 App::selected(app.rates)==0&&SendMessageW(app.modes,CB_GETCOUNT,0,0)==6&&!app.session&&
                 App::outputMode(0)==Mode::x2&&App::outputMode(4)==Mode::x2&&

@@ -45,6 +45,7 @@
 #include "pacing.h"
 #include "diagnostics.h"
 #include "phase_trace.h"
+#include "session_zip.h"
 namespace {
 using namespace std::string_view_literals;
 using Clock = std::chrono::steady_clock;
@@ -56,6 +57,7 @@ constexpr unsigned ring = 8;
 std::ofstream file;
 std::mutex logMutex;
 std::filesystem::path activeLog;
+std::filesystem::path sessionFolder;
 constexpr size_t logLimit=2'000'000;
 
 template<class... T> void report(const T&... fields) {
@@ -65,7 +67,7 @@ template<class... T> void report(const T&... fields) {
     std::cout << line.str() << std::endl;
     if(file.is_open()){
         auto bytes=line.str();
-        if(file.good() && size_t(file.tellp())+bytes.size()+2>logLimit){
+        if(sessionFolder.empty() && file.good() && size_t(file.tellp())+bytes.size()+2>logLimit){
             file.close();file.open(activeLog,std::ios::trunc);
         }
         file<<bytes<<std::endl;
@@ -737,6 +739,26 @@ void openLog(const char* name){
     require(file.good(),"Use a writable folder for local logs");
 }
 #ifdef _WIN32
+// GUI sessions are serialized by App. report() also runs on the UI thread.
+void beginSessionLog(){
+    std::lock_guard guard(logMutex);
+    sessionFolder=qw::archive::reserve(logPath("logs"),GetCurrentProcessId());
+    file.clear();
+    file.open(sessionFolder/"qwfg.log",std::ios::binary);
+    require(file.good(),"Cannot create session log under logs");
+}
+void endSessionLog(bool trace,bool saved){
+    std::filesystem::path dir;
+    {
+        std::lock_guard guard(logMutex);
+        dir.swap(sessionFolder);
+        if(dir.empty())return;
+        file.close();
+        require(file.good()&&saved,"Log write failed. Check session folder under logs");
+    }
+    try{qw::archive::pack(dir,trace);}
+    catch(...){throw std::runtime_error("ZIP incomplete. Check session folder under logs");}
+}
 #include "windows.inl"
 #include "ui.inl"
 #endif
@@ -745,7 +767,7 @@ void openLog(const char* name){
 int command(int argc,char** argv){
     try {
         if(argc==2 && argv[1]=="--help"sv){
-            report("QWFG 1.1.0 Alpha 1.1 | --list-adapters | --self-test | --warp-test | --benchmark [--adapter N] [--720p | --1080p] [--smoke] [--software] [--reduced]");
+            report("QWFG 1.1.0 Alpha 2 | --list-adapters | --self-test | --warp-test | --benchmark [--adapter N] [--720p | --1080p] [--smoke] [--software] [--reduced]");
             return 0;
         }
         if(argc==2 && argv[1]=="--self-test"sv){selfTest();return 0;}
@@ -758,7 +780,7 @@ int command(int argc,char** argv){
         Options o=bench?parse(argc-1,argv+1):parse(argc,argv);
         require(!bench||!o.list,"Unexpected list flag");
         openLog("qwfg-benchmark.log");
-        report("QWFG 1.1.0 Alpha 1.1 offline | ReallyZero 1.3.0 + cleanup barrier | unix_s=",
+        report("QWFG 1.1.0 Alpha 2 offline | ReallyZero 1.3.0 + cleanup barrier | unix_s=",
                std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()));
         Bench test;
         test.open();

@@ -7,6 +7,11 @@
 namespace qw {
 // Presenter only. One record per admitted real, including abandoned tickets.
 // Leave the existing per-Present attempt CSV and OS probes intact.
+struct WorkerSample {
+    Id id=0;
+    Us duration=0,budget=0,finished=0;
+    bool submitted=false,published=false;
+};
 struct PhaseTrace {
     struct Row {
         Frame frame;
@@ -18,6 +23,8 @@ struct PhaseTrace {
         Us held=0,creditWait=0,otherWait=0;
         Us cadence=0,candidate=0,window=0,cost=0,probeDelay=0;
         unsigned cadenceRun=0;
+        BudgetDecision budget{};
+        WorkerSample job{};
     };
     static constexpr size_t limit=8192;
     std::vector<Row> rows;
@@ -47,8 +54,15 @@ struct PhaseTrace {
         auto& row=rows.back();
         row.cadence=p.phase.cadence;row.candidate=p.phase.candidate;
         row.cadenceRun=p.phase.cadenceRun;row.window=std::max<Us>(0,p.cutoff-now);
+        row.budget=p.decision;
         row.cost=p.cost;row.probeDelay=p.probeDelay;
         active=true;
+    }
+    // A cancelled job may finish after its ticket has been replaced.
+    void completed(WorkerSample sample){
+        auto it=std::lower_bound(rows.begin(),rows.end(),sample.id,
+            [](const Row& r,Id id){return r.frame.id<id;});
+        if(it!=rows.end()&&it->frame.id==sample.id)it->job=sample;
     }
     void drop(const char* why){
         if(active)rows.back().fg=why;
@@ -80,7 +94,9 @@ struct PhaseTrace {
     void csv(std::ostream& out,Us chain)const{
         out<<"chain_token,b_id,source_us,arrival_us,admit_us,real_plan_us,mid_plan_us,cutoff_us,"
              "hold_plan_us,source_wait_us,phase,prev_fg,fg,real,mid_submit_us,mid_error_us,"
-             "real_submit_us,real_error_us,real_end_us,credit_misses,retries,held_us,credit_wait_us,other_wait_us,confirmed_span_us,candidate_span_us,cadence_run,admit_window_us,last_cost_us,probe_delay_us\n";
+             "real_submit_us,real_error_us,real_end_us,credit_misses,retries,held_us,credit_wait_us,other_wait_us,confirmed_span_us,candidate_span_us,cadence_run,admit_window_us,last_cost_us,probe_delay_us,"
+             "estimate_age_us,estimate_us,admit_slack_us,present_cost_us,budget_reason,"
+             "worker_state,request_us,request_budget_us,worker_slack_us,worker_end_us\n";
         for(auto& r:rows){
             Us source=r.frame.source;
             out<<chain<<','<<r.frame.id<<','<<source<<','<<r.frame.arrival<<','<<r.admitted<<','
@@ -95,7 +111,14 @@ struct PhaseTrace {
             else out<<',';
             out<<','<<r.realEnd<<','<<r.credits<<','<<r.retries
                <<','<<r.held<<','<<r.creditWait<<','<<r.otherWait<<','<<r.cadence<<','<<r.candidate
-               <<','<<r.cadenceRun<<','<<r.window<<','<<r.cost<<','<<r.probeDelay<<'\n';
+               <<','<<r.cadenceRun<<','<<r.window<<','<<r.cost<<','<<r.probeDelay
+               <<','<<r.budget.age<<','<<r.budget.estimate<<','<<r.budget.slack
+               <<','<<r.budget.present<<','<<r.budget.reason<<',';
+            auto& w=r.job;
+            if(w.id)out<<(!w.submitted?"censored":w.published?"published":"drained")<<','
+                       <<w.duration<<','<<w.budget<<','<<w.budget-w.duration<<','<<w.finished;
+            else out<<"unobserved,,,,";
+            out<<'\n';
         }
     }
 };

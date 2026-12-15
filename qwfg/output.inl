@@ -263,10 +263,11 @@ struct Hud {
 };
 void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
     bool show=s.cfg.mode!=Mode::captureOnly;
-    Plan p(s.cfg.cap,hz,worker.gpu!=nullptr,true,s.cfg.stable);
+    Plan p(s.cfg.cap,hz,worker.gpu!=nullptr,true,s.cfg.stable,s.cfg.fastBudget);
     auto* slots=display.trace?&display.trace->phase:nullptr;
-    report("x2_timing=",p.stable?"stable_alpha11":p.enabled?"legacy":"off",
+    report("x2_timing=",p.a2?"adaptive_alpha2":p.stable?"stable_alpha11":p.enabled?"legacy":"off",
            " phase_limit_us=",p.stable?RealPhase::limit:0," physical_scanout=unknown");
+    unsigned earlyProbes=0;
     Real previous,current;
     winrt::handle timer(CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS));
     Us start=nowUs(),lastReport=start,lastSuccess=0,nextCheck=0,lastHud=start;
@@ -332,13 +333,13 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
         if(next&&!inFocusEpoch(next->frame,validFrom)){
             next.reset();s.count([](Metrics& m){++m.stale;++m.preFocus;});
         }
-        auto completion=worker.poll(p,now);
+        auto completion=worker.poll(p,now,slots);
         Id ready=completion.ready;
         if(next&&!show){
             s.state(L"Capture only  /  no presentation");continue;
         }
         if(next){
-            bool free=worker.available(p,nowUs());
+            bool free=worker.available(p,nowUs(),slots);
             Us admission=nowUs();
             bool replacing=p.pending.id!=0;
             bool expired=admission>=p.expiry,missing=p.creditMissing;
@@ -350,6 +351,7 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                 decision=Admission::pressure;
             }
             if(decision!=Admission::stale){
+                if(decision==Admission::generate&&std::string_view(p.decision.reason)=="early_probe")++earlyProbes;
                 if(slots)slots->begin(p,admission,decision);
                 if(replacing)worker.cancel();
                 current=next;
@@ -440,6 +442,7 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
     }
     display.grant.cancelWait(s);worker.cancel();p.stop();display.hide();hud.hide();
     auto end=nowUs();
+    if(p.a2)report("a2_early_probes=",earlyProbes);
     if(end>lastReport)intervalLog(Sample(s.snapshot(),lastReportMetrics,end-lastReport),s.hud.load());
 }
 
@@ -460,7 +463,7 @@ void runSession(Session& s){
     bool automatic=s.cfg.cap==0;
     if(automatic)s.cfg.cap=autoCap(hz?hz:120);
     s.count([&](Metrics& m){m.hz=hz;m.frameBytes=uint64_t(g.w)*g.h*4;});
-    report("QWFG 1.1.0 Alpha 1.1 start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
+    report("QWFG 1.1.0 Alpha 2 start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
         " adapter=",winrt::to_string(s.cfg.adapter)," dimensions=",g.w,"x",g.h,
         " frame_payload_bytes=",uint64_t(g.w)*g.h*4," cap=",s.cfg.cap," automatic=",automatic," hz=",hz," mode=",s.cfg.mode==Mode::x2?"X2":s.cfg.mode==Mode::preview?"preview":
         s.cfg.mode==Mode::real?"real_only":"capture_only"," qpc_hz=",qpcFrequency()," wgc_tick_ns=100");
@@ -484,8 +487,11 @@ void runSession(Session& s){
         summary(s,start,"session");
         if(display.trace){
             display.trace->content.poll(g,nowUs(),true); // never wait for a final sample
+            worker.collect(nullptr,0,&display.trace->phase);
             display.trace->phase.finish("stop");
-            display.trace->save();
+            s.traceWritten=true;
+            s.filesOK=false;
+            s.filesOK=display.trace->save();
         }
     };
     try{

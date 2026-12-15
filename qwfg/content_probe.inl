@@ -72,7 +72,7 @@ struct ContentProbe {
         pending=0;
     }
     bool save(const char* name)const{
-        std::ofstream out(logPath(name),std::ios::trunc);
+        std::ofstream out(sessionFolder/name);
         out<<"token,b_id,sampled_pixels,mae_ab,mae_ag,mae_bg,classification\n";
         uint64_t low=0,nearEndpoint=0,distinct=0;
         for(auto& row:rows){
