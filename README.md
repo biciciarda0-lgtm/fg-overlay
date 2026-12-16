@@ -1,33 +1,29 @@
-# LarpFG Reborn
+# QWFG
 
-[English](#english) · [Türkçe](#türkçe)
+**Windows x64 · Experimental frame generation / Deneysel kare üretimi**
 
-## English
+[Download Alpha 2.7 / Alpha 2.7’yi indir](https://github.com/biciciarda0-lgtm/fg-overlay/releases/tag/QWFG_1.1.0_Alpha_2.7) · [All releases / Tüm sürümler](https://github.com/biciciarda0-lgtm/fg-overlay/releases)
 
-Experimental frame generation for Windows x64. LarpFG uses RIFE to generate a frame between two consecutive game frames and displays it over the game window.
-
-[Download the Windows x64 alpha](https://github.com/biciciarda0-lgtm/fg-overlay/releases/tag/v0.6.0-alpha.1) · [Source code and technical details](https://github.com/biciciarda0-lgtm/fg-overlay/tree/larpfg-reborn/reborn)
-
-### Getting started
-
-1. Download the Windows ZIP from the release page and extract the entire archive into one folder.
-2. Start your game in SDR and borderless windowed mode. For the first test, cap the game at 30 FPS.
-3. Run `larpfg-reborn.exe`, select the game window, and click **FG X2 BASLAT** (start 2× frame generation).
-4. Press **Ctrl+Shift+F11** to stop.
-
-You need a Vulkan-capable graphics driver and the Windows C++ runtime. In this alpha, enabling frame generation can lower FPS or cause generated frames to pause briefly. Check `larpfg.log` when investigating performance issues.
+| Version / Sürüm | Purpose / Kullanım | Source / Kaynak |
+| --- | --- | --- |
+| **1.1.0 Alpha 2.7** | Latest experiment / En yeni deneysel sürüm | [2.7](https://github.com/biciciarda0-lgtm/fg-overlay/tree/f76c2f0d019072ea2a72e53f2036564f41386d48/qwfg) |
+| **1.1.0 Alpha 2.3 Prime** | Frame pacing reference / Kare zamanlaması için referans | [2.3](https://github.com/biciciarda0-lgtm/fg-overlay/tree/qwfg-alpha2-3/qwfg) |
+| **1.0.3.7 Legacy** | Earlier engine / Önceki motor | [1.0.3.7](https://github.com/biciciarda0-lgtm/fg-overlay/tree/qwfg-v1.0.3.7/qwfg) |
 
 ## Türkçe
 
-Windows için deneysel, RIFE tabanlı bir kare üretim uygulaması. İki oyun karesi arasına bir ara kare üretir ve seçilen pencerenin üzerinde gösterir.
+QWFG oyun karelerinin arasına yeni kareler üretir. Alpha 2.7, GPU yükü arttığında üretilen karelerin çözünürlüğünü düşürebilir. Oyundan yakalanan karelerin çözünürlüğü korunur.
 
-[Windows x64 alfa sürümü](https://github.com/biciciarda0-lgtm/fg-overlay/releases/tag/v0.6.0-alpha.1) · [Kaynak kodu ve teknik ayrıntılar](https://github.com/biciciarda0-lgtm/fg-overlay/tree/larpfg-reborn/reborn)
+Releases sayfasında **Assets** altındaki Windows paketini indir ve tamamını aynı klasöre çıkar. GitHub’ın otomatik oluşturduğu *Source code* arşivleri çalıştırılabilir paket içermez.
 
-### İlk çalıştırma
+Önce aynı sahneyi kare üretimi kapalı ve açıkken karşılaştır. Oyun içi FPS ile QWFG’nin yakaladığı kare sayısı farklı olabilir. Ağır shader ve ENB ayarlarında performans düşebilir.
 
-1. Sürüm sayfasından Windows ZIP’ini indirip tamamını bir klasöre çıkar.
-2. Oyunu SDR ve kenarlıksız pencere modunda aç. İlk deneme için oyunun FPS sınırını 30’a ayarla.
-3. `larpfg-reborn.exe` dosyasını aç, pencere listesinden oyunu seç ve **FG X2 BASLAT** düğmesine bas.
-4. Durdurmak için **Ctrl+Shift+F11** kullan.
+## English
 
-Vulkan destekli ekran kartı sürücüsü ve Windows C++ çalışma zamanı gerekir. Alfa sürümünde kare üretimi açıkken FPS düşebilir veya üretim kısa süreliğine durabilir. Performans sorunlarını incelerken uygulamanın yazdığı `larpfg.log` dosyasını kullanabilirsin.
+QWFG generates intermediate frames between captured game frames. Alpha 2.7 can reduce the resolution of generated frames under GPU pressure while keeping captured frames at full resolution.
+
+Download the Windows package under **Assets** and extract the entire archive into one folder. GitHub’s automatic *Source code* archives are for developers.
+
+Compare the same scene with frame generation off and on. The game’s FPS counter and QWFG’s capture rate can differ. Heavy shaders and ENB presets may reduce performance.
+
+[Earlier LarpFG Reborn project / Eski LarpFG Reborn projesi](https://github.com/biciciarda0-lgtm/fg-overlay/tree/larpfg-reborn/reborn)
