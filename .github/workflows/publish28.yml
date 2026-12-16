@@ -1,0 +1,31 @@
+name: Publish verified Alpha 2.8
+on:
+  push:
+    branches: [publish-alpha28-49750264926]
+    paths: [.github/workflows/publish28.yml]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    if: github.repository == 'biciciarda0-lgtm/fg-overlay'
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: biciciarda0-lgtm/fg-overlay
+    steps:
+      - run: |
+          set -euo pipefail
+          api=repos/$GH_REPO
+          gh api "$api/actions/runs/49750264926" | jq -e '.head_sha=="f19b7279572f98d3640ac9cd02032073c7b7e953" and .conclusion=="success"'
+          gh api "$api/actions/artifacts/16976830147/zip" > tested.zip
+          echo '261766a9aac2793e34152972d873b154ee3c60095fe962076a6a0a09d09100b1  tested.zip' | sha256sum -c -
+          file=QWFG-1.1.0-Alpha2.8-win-x64.zip
+          unzip tested.zip "$file" SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          unzip -t "$file"
+          gh release create qwfg-v1.1.0-alpha2.8 "$file" SHA256SUMS.txt --target f19b7279572f98d3640ac9cd02032073c7b7e953 --prerelease --title 'QWFG 1.1.0 Alpha 2.8 · Experimental' --notes 'Windows x64. Extract the ZIP and run QWFG.exe. Dynamic X2 timing, adaptive scaling recovery and new F10 diagnostics. Game performance varies. Real counts frames presented by QWFG.
+
+          Windows x64. ZIP dosyasını çıkarıp QWFG.exe uygulamasını açın. Dinamik X2 zamanlaması, adaptif ölçekleme ve F10 ölçümleri güncellendi. Real sayacı QWFG tarafından sunulan kaynak kareleri gösterir. Oyun performansı değişebilir.
+
+          [Validation / Testler](https://github.com/biciciarda0-lgtm/fg-overlay/actions/runs/49750264926)'
