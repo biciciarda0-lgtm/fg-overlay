@@ -552,8 +552,14 @@ struct Bench {
         check(api.vkBeginCommandBuffer(cmd,&bi),"BeginCommandBuffer");
     }
     bool uncertain=false;
-    double queueMs=0,fenceMs=0;
-    double submit(const void* next=nullptr, uint64_t timeout=90'000'000'000ull) {
+    double queueMs=0,fenceMs=0,overlapMs=0;
+    bool fenceReady=false;
+    struct QueuedWork {
+        void (*run)(void*) noexcept;
+        void* data;
+    };
+    double submit(const void* next=nullptr, uint64_t timeout=90'000'000'000ull,
+                  const QueuedWork* workWhileQueued=nullptr) {
         check(api.vkEndCommandBuffer(cmd),"EndCommandBuffer");
         check(api.vkResetFences(device,1,&fence),"ResetFences");
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -561,7 +567,19 @@ struct Bench {
         auto start=Clock::now();
         check(api.vkQueueSubmit(queue,1,&si,fence),"QueueSubmit");
         auto queued=Clock::now();
-        auto rc=api.vkWaitForFences(device,1,&fence,VK_TRUE,timeout);
+        // Only independent host work may overlap this submission. Never
+        // poll in a loop or allow a late ticket to bypass the drain.
+        auto waitStart=queued;
+        VkResult rc=VK_NOT_READY;
+        if(workWhileQueued){
+            workWhileQueued->run(workWhileQueued->data);
+            waitStart=Clock::now();
+            // A near-empty overlap almost always needs the wait anyway.
+            if(waitStart-queued>=std::chrono::microseconds(50))
+                rc=api.vkGetFenceStatus(device,fence);
+        }
+        fenceReady=rc==VK_SUCCESS;
+        if(rc==VK_NOT_READY)rc=api.vkWaitForFences(device,1,&fence,VK_TRUE,timeout);
         if (rc!=VK_SUCCESS) {
             if(next){
                 // Live: device loss completes pending operations for destruction.
@@ -576,18 +594,26 @@ struct Bench {
         }
         auto end=Clock::now();
         queueMs=std::chrono::duration<double,std::milli>(queued-start).count();
-        fenceMs=std::chrono::duration<double,std::milli>(end-queued).count();
-        return queueMs+fenceMs;
+        overlapMs=std::chrono::duration<double,std::milli>(waitStart-queued).count();
+        fenceMs=std::chrono::duration<double,std::milli>(end-waitStart).count();
+        return queueMs+overlapMs+fenceMs;
     }
-    void transition(zerofg::Image& d,VkImageLayout target) {
+    static VkImageMemoryBarrier layoutChange(zerofg::Image& d,VkImageLayout target) {
         VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
         b.oldLayout=d.layout; b.newLayout=target; b.image=d.image; b.subresourceRange=color;
         b.srcQueueFamilyIndex=b.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
         if (d.layout!=VK_IMAGE_LAYOUT_UNDEFINED) b.srcAccessMask=VK_ACCESS_MEMORY_WRITE_BIT;
         b.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
-        api.vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                                 0,0,nullptr,0,nullptr,1,&b);
         d.layout=target;
+        return b;
+    }
+    void transitions(const VkImageMemoryBarrier* changes,unsigned count){
+        api.vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                 0,0,nullptr,0,nullptr,count,changes);
+    }
+    void transition(zerofg::Image& d,VkImageLayout target) {
+        auto change=layoutChange(d,target);
+        transitions(&change,1);
     }
     VkBufferImageCopy region() const {
         VkBufferImageCopy r{};
@@ -642,11 +668,30 @@ struct Bench {
         r.dstOffsets[1]={int(dst.width),int(dst.height),1};
         api.vkCmdBlitImage(cmd,src.image,src.layout,dst.image,dst.layout,1,&r,VK_FILTER_LINEAR);
     }
-    void shrink(const zerofg::Image& src,zerofg::Image& dst){
-        transition(dst,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        linearBlit(src,dst);
-        transition(dst,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        dst.sequence=src.sequence;
+    bool hasScaledInput(uint64_t id)const{
+        return reduced&&id&&scaledInputs[front].desc.sequence==id;
+    }
+    // QWFG preparation for ReallyZero. Only B needs a blit on a sequence
+    // hit. The two blits are independent. Group their layout dependencies
+    // and the private midpoint transition without weakening access scopes.
+    unsigned prepareInputs(const zerofg::Image& prev,const zerofg::Image& next){
+        auto& a=scaledInputs[front].desc;
+        auto& b=scaledInputs[front^1].desc;
+        const bool hit=hasScaledInput(prev.sequence);
+        VkImageMemoryBarrier changes[3];
+        unsigned n=0;
+        if(!hit)changes[n++]=layoutChange(a,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        changes[n++]=layoutChange(b,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        changes[n++]=layoutChange(midpoint.desc,VK_IMAGE_LAYOUT_GENERAL);
+        transitions(changes,n);
+        if(!hit)linearBlit(prev,a);
+        linearBlit(next,b);
+        n=0;
+        if(!hit)changes[n++]=layoutChange(a,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        changes[n++]=layoutChange(b,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        transitions(changes,n);
+        a.sequence=prev.sequence;b.sequence=next.sequence;
+        return n;
     }
     struct Sample {
         double gpu_ms{},host_ms{},down{},core{},up{};
@@ -666,7 +711,7 @@ struct Bench {
     }
     Sample execute(const zerofg::Image& prev,const zerofg::Image& next,const zerofg::Image& dst,
                    bool measure,const void* keys=nullptr,void (*release)(void*)=nullptr,void* context=nullptr,
-                   bool scratchOrdered=false){
+                   bool scratchOrdered=false,const QueuedWork* workWhileQueued=nullptr){
         // Both live and offline records have the same device memory dependency.
         // Imported-image ownership and host fence completion do not cover the
         // engine's private pyramid, flow history and indirect scratch buffers.
@@ -689,11 +734,7 @@ struct Bench {
             auto& a=scaledInputs[front].desc;
             auto& b=scaledInputs[front^1].desc;
             auto& mid=midpoint.desc;
-            bool hit=prev.sequence && a.sequence==prev.sequence;
-            if(!hit)shrink(prev,a);
-            shrink(next,b);
-            result.shrinks=hit?1:2;
-            transition(mid,VK_IMAGE_LAYOUT_GENERAL);
+            result.shrinks=prepareInputs(prev,next);
             mark(1);
             check(engine->Interpolate(cmd,0,a,b,0.5f,mid),"Reduced Interpolate");
             mark(2);
@@ -705,7 +746,7 @@ struct Bench {
             mark(1);
         }
         if(release)release(context);
-        result.host_ms=submit(keys,keys?3'000'000'000ull:90'000'000'000ull);
+        result.host_ms=submit(keys,keys?3'000'000'000ull:90'000'000'000ull,workWhileQueued);
         if(reduced)front^=1;
         if(stamps){
             uint64_t ticks[4]{};
@@ -835,7 +876,7 @@ void endSessionLog(bool trace,bool saved){
 int command(int argc,char** argv){
     try {
         if(argc==2 && argv[1]=="--help"sv){
-            report("QWFG 1.1.0 Alpha 2.7 | --list-adapters | --self-test | --warp-test | --benchmark [--adapter N] [--720p | --1080p] [--smoke] [--software] [--reduced | --balanced | --adaptive]");
+            report("QWFG 1.1.0 Alpha 2.8 | --list-adapters | --self-test | --warp-test | --benchmark [--adapter N] [--720p | --1080p] [--smoke] [--software] [--reduced | --balanced | --adaptive]");
             return 0;
         }
         if(argc==2 && argv[1]=="--self-test"sv){selfTest();return 0;}
@@ -848,7 +889,7 @@ int command(int argc,char** argv){
         Options o=bench?parse(argc-1,argv+1):parse(argc,argv);
         require(!bench||!o.list,"Unexpected list flag");
         openLog("qwfg-benchmark.log");
-        report("QWFG 1.1.0 Alpha 2.7 offline | ReallyZero 1.3.0 + cleanup barrier | unix_s=",
+        report("QWFG 1.1.0 Alpha 2.8 offline | ReallyZero 1.3.0 + cleanup barrier | unix_s=",
                std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()));
         Bench test;
         test.open();

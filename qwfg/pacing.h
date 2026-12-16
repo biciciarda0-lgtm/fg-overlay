@@ -263,12 +263,14 @@ struct Recovery27 {
         return known?std::min<Us>(800000,40000ll<<std::min(5u,misses?misses-1:0)):
                      std::min<Us>(800000,80000ll<<std::min(4u,misses?misses-1:0));
     }
-    Us probeEstimate(Us now,Us available,Us present,Us span,Us host,Us costAt)const {
+    Us probeEstimate(Us now,Us available,Us present,Us span,Us host,Us costAt,bool isolated=false)const {
         if(goodReals<2||pendingProbe||available<4500||present<=0||
            present>std::min<Us>(2500,available/3)||span<=0||host<=0||
            std::max(span,host)>std::min(span,host)*9/8)return 0;
         const Us reference=std::max({lastBad,lastProbe,costAt});
-        if(!reference||now-reference<delay(now))return 0;
+        const bool quick=isolated&&misses==1&&cheap&&now-goodAt<=transientRetry&&
+                         cheap+1000<=available/2&&(!lastProbe||now-lastProbe>=transientRetry);
+        if(!reference||now-reference<(quick?25000:delay(now)))return 0;
         // Unknown/new scale: more conservative, one trial after the bounded
         // wait. Known cheap history expires so it cannot cause endless probes.
         const Us estimate=cheap&&goodAt&&now-goodAt<=1500000?cheap+650:available*2/3;
@@ -276,6 +278,47 @@ struct Recovery27 {
     }
     void consume(Us now){lastProbe=now;pendingProbe=true;}
     void aborted(){pendingProbe=false;} // a pre-submit cancel still charges the retry timer
+};
+
+// Request cost already includes worker dispatch, keys, queue and fence.
+// Learn only the extra presenter wake margin from completed publications.
+struct FrameBudget {
+    Us wakePeak=0,last=0;
+    unsigned run=0;
+    bool isolated=false;
+    void observe(Us end,Us collected,bool published,bool expensive,bool changedScale){
+        if(changedScale||!last||end<=last||end-last>transientRetry)*this={};
+        if(changedScale)return;
+        last=end;
+        isolated=expensive&&run>=stableSamples&&wakePeak<=200;
+        if(!published||expensive){run=0;return;}
+        wakePeak=std::max(collected-end,wakePeak*3/4);
+        run=std::min(stableSamples,run+1);
+    }
+    Us margin(Us now,Us present)const{
+        if(!run||now-last>=transientRetry)return 350;
+        const Us floor=run==stableSamples&&present>0&&present<=1000?200:350;
+        return std::clamp<Us>(wakePeak+125,floor,1000);
+    }
+};
+
+// A stalled dispatch or D3D handoff can spend the budget after admission.
+// Use the fastest of three recent fence intervals as a conservative floor.
+// Never charge more than half a fresh ticket or extrapolate through a pause.
+struct SubmitReserve {
+    Us samples[3]{},last=0;
+    unsigned count=0;
+    void observe(Us fence,Us now){
+        if(!last||now<=last||now-last>transientRetry)count=0;
+        last=now;
+        samples[2]=samples[1];samples[1]=samples[0];samples[0]=fence;
+        count=std::min(count+1,3u);
+    }
+    Us margin(Us now,Us budget)const{
+        if(count<3||now-last>transientRetry)return 300;
+        const Us fastest=std::min({samples[0],samples[1],samples[2]});
+        return std::max<Us>(300,std::min(budget/2,fastest*3/4));
+    }
 };
 
 struct BudgetDecision {
@@ -374,16 +417,18 @@ struct Plan {
     RealPhase phase{};
     BudgetRecovery recovery{};
     BudgetDecision decision{};
-    bool stable,a2,a21,a22,a23,a27;
+    bool stable,a2,a21,a22,a23,a27,a28;
+    FrameBudget frameBudget{};
     Recovery27 recovery27{};
     CadenceGuard cadenceGuard{};
     MixedCadence mixedCadence{};
     SpikeRecovery spikeRecovery{};
     Us guardFloor=0,guardAdvance=0,balancedShift=0;
-    explicit Plan(unsigned cap,unsigned hz,bool x2,bool dynamic=false,bool a1=false,bool fast=false,bool guarded=false,bool balanced=false,bool stutter=false,bool nextRecovery=false):
+    explicit Plan(unsigned cap,unsigned hz,bool x2,bool dynamic=false,bool a1=false,bool fast=false,bool guarded=false,bool balanced=false,bool stutter=false,bool nextRecovery=false,bool dynamicBudget=false):
         step(period(cap)),enabled(x2&&doubleRate(cap,hz)),adaptive(dynamic),
-        refreshSpan(hz?period(hz)*2:step),minMidGap(minPresentGap(hz)),stable(a1&&enabled&&dynamic),a2((fast||guarded||balanced||stutter)&&!stable&&enabled&&dynamic),a21(guarded&&a2),a22((balanced||stutter)&&a2),a23(stutter&&a2),a27(nextRecovery&&a23){}
+        refreshSpan(hz?period(hz)*2:step),minMidGap(minPresentGap(hz)),stable(a1&&enabled&&dynamic),a2((fast||guarded||balanced||stutter)&&!stable&&enabled&&dynamic),a21(guarded&&a2),a22((balanced||stutter)&&a2),a23(stutter&&a2),a27(nextRecovery&&a23),a28(dynamicBudget&&a27){}
     void reset(){
+        frameBudget={};
         phase={};recovery={};recovery27={};decision={};cadenceGuard={};mixedCadence={};spikeRecovery={};guardFloor=guardAdvance=balancedShift=0;last={};pending={};mid=creditMissing=afterMid=false;
         retry=cost=cool=sampleEnd=costAt=lastRealPresent=presentCost=presentAt=0;
         probeDelay=transientRetry;overBudget=recoveryProbe=false;
@@ -401,6 +446,7 @@ struct Plan {
             bool expensive=duration+350>=budget;
             bool fresh=costAt && now-costAt<transientRetry;
             const Us end=finished?finished:now;
+            if(a28)frameBudget.observe(end,now,published,expensive,changedScale);
             if(a2)recovery.observe(duration,available,end,fresh&&sampleEnd&&end>=sampleEnd&&
                                    end-sampleEnd<transientRetry,expensive,published);
             if(a23)spikeRecovery.observe(duration,available,end,published);
@@ -454,6 +500,7 @@ struct Plan {
         // A real waiting for credit is not another failed interpolation.
         // Only an outstanding midpoint can be lost here.
         if(a2&&(replacing||!f.trusted||f.id!=last.id+1||f.source-last.source>adaptiveMaxSpan)){
+            if(a28)frameBudget={};
             if(a27)recovery27.goodReals=0;
             recovery={};
             if(a23)spikeRecovery.clear();
@@ -496,6 +543,7 @@ struct Plan {
                 (delta-host>maxLead(step) || host-delta>maxLead(step)))skip=Skip::clock;
         if(skip!=Skip::none){
             if(a2)recovery={};
+            if(a28)frameBudget={};
             if(a23)spikeRecovery.clear();
             return Admission::cadence;
         }
@@ -551,12 +599,23 @@ struct Plan {
             if(earliest>=cutoff){skip=Skip::pacing;return Admission::pressure;}
             if(earliest>midDue){midDue=earliest;midDelayed=true;}
         }
+        decision.present=presentAt&&now-presentAt<presentHistoryAge?presentCost:0;
+        if(a28&&decision.present){
+            // Leave room to finish a midpoint draw before the real slot.
+            // Only optional work moves, never the protected real target.
+            cutoff=std::min(cutoff,targetReal-minMidGap-decision.present);
+            if(midDue>=cutoff){
+                decision.reason="present_pressure";
+                skip=Skip::presentPressure;return Admission::pressure;
+            }
+        }
         const Us available=cutoff-now;
+        const Us margin=a28?frameBudget.margin(now,decision.present):350;
         Us window=adaptive?(overBudget?probeDelay:adaptiveRetry):350000;
         // A cost measured under a longer source interval can eclipse a
         // tighter interval even without an overrun in its original job.
         // Re-evaluate once after 250 ms instead of suppressing it for 1 s.
-        const bool tighter=adaptive&&!overBudget&&sampleBudget>available&&cost+350>=available;
+        const bool tighter=adaptive&&!overBudget&&sampleBudget>available&&cost+margin>=available;
         if(tighter)window=transientRetry;
         // Only use the faster post-spike probe if the previous cheap run
         // would fit the current deadline. No deadline is extended.
@@ -568,19 +627,19 @@ struct Plan {
         if(a27&&recovery27.misses>=3)window=std::max(window,recovery27.delay(now));
         Us estimate=now-costAt<window ? cost : 0;
         decision.age=sampleEnd?std::max<Us>(0,now-sampleEnd):-1;
-        decision.present=presentAt&&now-presentAt<presentHistoryAge?presentCost:0;
-        const bool blocked=available<=std::max<Us>(800,estimate+350);
+        const bool blocked=available<=std::max<Us>(800,estimate+margin);
         const bool early=!a27&&a2&&blocked&&overBudget&&window==stableRetry&&
             recovery.qualifies(now,available,sampleBudget,decision.present,delta,host);
         // Extra guard for dispatch jitter. Do not reset cost on a probe.
         const bool spikeProbe=!a27&&a23&&blocked&&!early&&(overBudget||tighter)&&
             spikeRecovery.qualifies(now,available,decision.present,delta,host);
-        const Us boundedProbe=a27&&blocked?recovery27.probeEstimate(now,available,decision.present,delta,host,costAt):0;
+        const Us boundedProbe=a27&&blocked?recovery27.probeEstimate(now,available,decision.present,delta,host,costAt,
+                                                                  a28&&frameBudget.isolated):0;
         if(boundedProbe)estimate=boundedProbe;
         if(early)estimate=recovery.peak+350;
         if(spikeProbe)estimate=spikeRecovery.peak+650;
         decision.estimate=estimate;
-        decision.slack=available-std::max<Us>(800,estimate+350);
+        decision.slack=available-std::max<Us>(800,estimate+margin);
         if(decision.slack<=0){
             decision.reason=available<=800?"window_floor":tighter?"tighter":
                             overBudget?"overrun_backoff":"estimate";
@@ -589,7 +648,7 @@ struct Plan {
         // A long draw can occupy the presenter through the next real target
         // even when interpolation itself is cheap. Never move the real target.
         if(adaptive&&presentAt&&now-presentAt<presentHistoryAge&&
-           std::max(midDue,now+std::max<Us>(800,estimate+350))+presentCost>=targetReal){
+           std::max(midDue,now+std::max<Us>(800,estimate+margin))+presentCost>=targetReal){
             decision.reason="present_pressure";
             skip=Skip::presentPressure;return Admission::pressure;
         }
@@ -605,6 +664,7 @@ struct Plan {
     // Output must own an actual credit before launching optional GPU work.
     // A missing credit is not an interpolation failure.
     void deferForCredit(Us now){
+        if(a28)frameBudget={};
         if(a27)recovery27.aborted();
         if(a2)recovery={};
         if(a23)spikeRecovery.clear();
@@ -643,13 +703,16 @@ struct Plan {
         return std::clamp<Us>(until-now,150,8000);
     }
     void result(Kind k,Draw r,Us now){
+        if(a28&&r!=Draw::ok)frameBudget={};
         if(a2&&r!=Draw::ok)recovery={};
         if(a23&&r!=Draw::ok)spikeRecovery.clear();
         if(a27&&r!=Draw::ok)recovery27.goodReals=0;
         if(r==Draw::credit){creditMissing=true;return;}
         if(r==Draw::drawing){
             backoff=std::clamp(backoff*2,1u,8u);
-            retry=now+1000*backoff;return;
+            // Retry the prepared buffer without another copy or grant.
+            // A short first retry leaves room inside a 120+ Hz slot.
+            retry=now+(a28?500:1000)*backoff;return;
         }
         retry=backoff=0;
         if(r==Draw::late){
@@ -664,6 +727,7 @@ struct Plan {
         }else{
             if(afterMid){failures=0;cool=0;}
             phase.missed=now-realDue>=step/2;
+            if(a28&&phase.missed)frameBudget={};
             if(a2){
                 if(phase.missed)recovery={};
                 else if(recovery.peak)recovery.goodReals=std::min(2u,recovery.goodReals+1);
@@ -715,6 +779,11 @@ struct CopyCounts {
 };
 struct Keys {
     uint64_t acquire[3],release[3];
-    explicit Keys(bool cached):acquire{cached?0u:1u,1,0},release{0,0,1}{}
+    // [A, B, output]. An exact private scaled A is never accessed through
+    // the imported image. Omit it from both ownership and key transfers.
+    unsigned first;
+    explicit Keys(bool cached,bool privateA=false):
+        acquire{cached?0u:1u,1,0},release{0,0,1},first(privateA?1:0){}
+    unsigned count()const{return 3-first;}
 };
 }

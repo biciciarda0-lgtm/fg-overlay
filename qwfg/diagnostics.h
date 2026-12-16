@@ -13,6 +13,15 @@ constexpr Us requestedTicks(unsigned cap){
 constexpr bool changeInterval(bool optIn,Us before,Us target){
     return optIn && before>=0 && (before<10000 || before>target);
 }
+// Compare against one watermark. A drained batch can consume at most one
+// serial and one cap interval, even if several frames were eligible.
+inline bool preferCapture(const Source& source,Us retained,Us candidate,Us now){
+    auto eligible=[&](Us stamp){
+        auto trial=source;
+        return trial.accept(stamp,now)==Source::Take::frame;
+    };
+    return !eligible(retained)||(candidate>retained&&eligible(candidate));
+}
 constexpr unsigned nextHudMode(unsigned current,bool direct){
     return direct?(current==2?0u:2u):(current+1)%3;
 }

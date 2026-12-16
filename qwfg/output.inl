@@ -21,6 +21,15 @@ struct Grant {
         require(r==WAIT_OBJECT_0||r==WAIT_TIMEOUT,"Swap-chain credit failed");
         return held=(r==WAIT_OBJECT_0);
     }
+    void received(Session& s,Plan& p,bool probed){
+        p.grant();
+        Us end=nowUs();
+        s.count([&](Metrics& m){
+            m.creditProbe+=probed;
+            if(since)(waitingMid?m.creditMid:m.creditReal).add((end-since)/1e3);
+        });
+        since=0;
+    }
     void wait(Session& s,Plan& p,HANDLE credit,HANDLE timer,Id ready=0){
         auto us=p.sleep(nowUs(),ready);
         LARGE_INTEGER due{};due.QuadPart=-10*us;
@@ -40,13 +49,7 @@ struct Grant {
         bool direct=r==WAIT_OBJECT_0+2;
         if(direct)held=true;
         else if(!s.running()||!acquire(credit))return;
-        p.grant();
-        Us end=nowUs();
-        s.count([&](Metrics& m){
-            m.creditProbe+=!direct;
-            if(since)(waitingMid?m.creditMid:m.creditReal).add((end-since)/1e3);
-        });
-        since=0;
+        received(s,p,!direct);
     }
 };
 LRESULT CALLBACK overlayProc(HWND h,UINT msg,WPARAM w,LPARAM l){
@@ -65,6 +68,7 @@ struct Output {
     HMONITOR monitor{};
     RECT rect{};
     com_ptr<IDXGISwapChain1> chain;
+    com_ptr<ID3D11Texture2D> back;
     com_ptr<ID3D11Multithread> mt;
     com_ptr<IDCompositionDevice> composition;
     com_ptr<IDCompositionTarget> root;
@@ -129,6 +133,9 @@ struct Output {
         sd.SwapEffect=DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
         sd.Flags=DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
         hr(g.factory->CreateSwapChainForComposition(g.dev.get(),&sd,nullptr,chain.put()),"Composition swap chain");
+        // D3D11 rotates the flip-chain buffers behind buffer zero. This
+        // chain never resizes and the reference dies before the chain.
+        hr(chain->GetBuffer(0,__uuidof(ID3D11Texture2D),back.put_void()),"Swap buffer");
         auto c=chain.as<IDXGISwapChain2>();
         hr(c->SetMaximumFrameLatency(2),"Set latency");
         UINT configured=0;
@@ -147,8 +154,13 @@ struct Output {
         hr(root->SetRoot(visual.get()),"Visual root");
         place();
     }
-    Draw draw(ID3D11Texture2D* src,Id token,Us deadline,Us& submit){
-        auto fresh=[&]{return s.running()&&focused(s.cfg.target)&&!s.newer()&&copyBudget(nowUs(),deadline);};
+    Draw draw(ID3D11Texture2D* src,Id token,Us deadline,Us& submit,Us commitUntil){
+        auto fresh=[&]{
+            // Finish a real already copied when a producer races the copy.
+            // The new lease stays in the mailbox. Midpoints always yield.
+            const bool committed=s.cfg.dynamic28&&!(token&1)&&prepared==token&&nowUs()<commitUntil;
+            return s.running()&&focused(s.cfg.target)&&(committed||!s.newer())&&copyBudget(nowUs(),deadline);
+        };
         auto abandonBeforeCopy=[&]{
             if(prepared!=token)s.count([](Metrics& m){++m.backAvoided;});
             return Draw::late;
@@ -159,14 +171,11 @@ struct Output {
         }
         if(prepared!=token){
             Us t=nowUs();
-            com_ptr<ID3D11Texture2D> back;
-            hr(chain->GetBuffer(0,__uuidof(ID3D11Texture2D),back.put_void()),"Swap buffer");
-            if(!fresh())return abandonBeforeCopy();
             CopyTiming copyTiming;
             bool copied=false;
             {
                 ContextGuard guard(mt.get(),copyTiming);
-                if(copyBudget(guard.entered,deadline)&&s.running()){
+                if(copyBudget(guard.entered,deadline)&&s.running()&&!s.newer()){
                     g.ctx->CopyResource(back.get(),src);
                     if(trace)trace->marker.put(g,back.get(),token);
                     copied=true;
@@ -239,20 +248,26 @@ struct Hud {
             std::wostringstream o;o<<std::fixed<<std::setprecision(1)<<v;return o.str();
         };
         std::wostringstream value;
-        value<<L"QWFG  |  Submitted/s  "<<fmt(sample.real+sample.mid)<<L"\n"
-             <<L"Capture submits/s "<<fmt(sample.real)<<L"  +  FG/s "<<fmt(sample.mid)<<L"\n"
-             <<L"WGC/s "<<fmt(sample.capture)<<L"  |  Accepted/s "<<fmt(sample.accepted)<<L"\n"
-             <<L"Game FPS N/A  |  Scanout N/A  |  GPU "<<fmt(sample.gpu)<<L" ms";
+        value<<L"QWFG  |  Present FPS "<<fmt(sample.real+sample.mid)<<L"\n"
+             <<L"Real "<<fmt(sample.real)<<L"  +  Generated "<<fmt(sample.mid)<<L"  FPS\n"
+             <<L"WGC FPS "<<fmt(sample.capture)<<L"  |  Accepted "<<fmt(sample.accepted)<<L"\n"
+             <<L"GPU "<<fmt(sample.gpu)<<L" ms  |  Fence wait "<<fmt(sample.fence)<<L" ms\n"
+             <<L"Game FPS N/A  |  Scanout N/A";
         if(requested==2)value<<L"\nWorker "<<fmt(sample.submitted)<<L" ms   Copy "<<fmt(sample.copy)
             <<L" ms\nPresent "<<fmt(sample.present)<<L" ms   Credit "<<fmt(sample.credit)
-            <<L" ms\nPresent gap "<<fmt(sample.gap)<<L" ms\nJobs "<<sample.jobs<<L"  Late "<<sample.late
+            <<L" ms\nPresent gap "<<fmt(sample.gap)<<L" ms  |  Paired "<<fmt(sample.pairedPct)<<L"%"
+            <<L"\nWGC interval "<<fmt(sample.sourceInterval)<<L" ms  |  Cap skips "<<sample.limited
+            <<L"\nDrained "<<sample.extra<<L"  Invalid "<<sample.invalid<<L"  Pool busy "<<sample.busy
+            <<L"\nMailbox lost "<<sample.mailbox<<L"  Copy expired "<<sample.expiredCopy
+            <<L"\nReal expired "<<sample.expiredReal<<L"  Late draw "<<sample.lateReal<<L"  Job misses "<<sample.deadlineMisses
+            <<L"\nJobs "<<sample.jobs<<L"  Late "<<sample.late
             <<L"  Replace "<<sample.replace<<L"\nEarly reject "<<sample.earlyReject<<L"  Abort "<<sample.preSubmitAbort<<L"\nBudget skips "<<sample.budget<<L"  No credit "<<sample.noCredit
             <<L"\nPresent pressure "<<sample.presentPressure<<L"  Probes "<<sample.budgetProbes
             <<L"\nRates are not game FPS  |  HUD: "<<(s.hudPlain?L"F10":L"Ctrl+Shift+F10");
         RECT r{};
         if(FAILED(DwmGetWindowAttribute(s.cfg.target.hwnd,DWMWA_EXTENDED_FRAME_BOUNDS,&r,sizeof(r)))&&
            !GetWindowRect(s.cfg.target.hwnd,&r))return;
-        int width=std::min<int>(340,r.right-r.left),height=requested==2?240:89;
+        int width=std::min<int>(340,r.right-r.left),height=requested==2?305:105;
         if(width<=0)return;
         int y=r.top+12;
         if(s.cfg.mode==Mode::preview)y=out.rect.bottom+8;
@@ -263,9 +278,10 @@ struct Hud {
 };
 void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
     bool show=s.cfg.mode!=Mode::captureOnly;
-    Plan p(s.cfg.cap,hz,worker.gpu!=nullptr,true,s.cfg.stable,s.cfg.fastBudget,s.cfg.guardedCadence,s.cfg.balancedCadence,s.cfg.stutterRecovery,s.cfg.recovery27);
+    Plan p(s.cfg.cap,hz,worker.gpu!=nullptr,true,s.cfg.stable,s.cfg.fastBudget,s.cfg.guardedCadence,
+           s.cfg.balancedCadence,s.cfg.stutterRecovery,s.cfg.recovery27,s.cfg.dynamic28);
     auto* slots=display.trace?&display.trace->phase:nullptr;
-    report("x2_timing=",p.a27?"recovery_alpha27":p.a23?"stutter_alpha23":p.a22?"balanced_alpha22":p.a21?"cadence_alpha21":p.a2?"adaptive_alpha2":p.stable?"stable_alpha11":p.enabled?"legacy":"off",
+    report("x2_timing=",p.a28?"dynamic_alpha28":p.a27?"recovery_alpha27":p.a23?"stutter_alpha23":p.a22?"balanced_alpha22":p.a21?"cadence_alpha21":p.a2?"adaptive_alpha2":p.stable?"stable_alpha11":p.enabled?"legacy":"off",
            " recovery27=",p.a27," phase_limit_us=",p.stable?RealPhase::limit:0," physical_scanout=unknown");
     unsigned earlyProbes=0,guardClamps=0,balancedShifts=0,spikeProbes=0,boundedProbes=0;
     Real previous,current;
@@ -340,6 +356,10 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
         }
         if(next){
             bool free=worker.available(p,nowUs(),slots);
+            // A grant may arrive between a producer wake and admission.
+            // Consume it once and account the wait before testing pressure.
+            if(p.a28&&p.creditMissing&&display.grant.acquire(display.latency.get()))
+                display.grant.received(s,p,true);
             Us admission=nowUs();
             bool replacing=p.pending.id!=0;
             bool expired=admission>=p.expiry,missing=p.creditMissing;
@@ -400,17 +420,19 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                 auto* texture=mid?worker.gpu->result.get():current->tex.get();
                 Us submit=0;
                 auto drawStart=nowUs();
-                auto result=display.draw(texture,current->frame.id*2-(mid?1:0),mid?p.cutoff:p.expiry,submit);
+                auto result=display.draw(texture,current->frame.id*2-(mid?1:0),mid?p.cutoff:p.expiry,submit,
+                                         p.realDue+p.minMidGap);
                 auto end=nowUs();
                 if(result==Draw::ok||result==Draw::drawing)p.samplePresent(end-drawStart,end);
                 if(slots)slots->draw(mid,result,submit,end,p.afterMid);
+                const bool paired=!mid&&p.afterMid;
                 p.result(kind,result,end);
                 if(result==Draw::ok){
                     lastSuccess=end;
                     auto source=mid?(current->frame.source+previous->frame.source)/2:current->frame.source;
                     s.count([&](Metrics& m){
                         if(mid){++m.mid;m.midAge.add((end-source)/1e3);}
-                        else{++m.real;m.realAge.add((end-source)/1e3);}
+                        else{++m.real;m.paired+=paired;m.realAge.add((end-source)/1e3);}
                         if(m.last){
                             Us gap=end-m.last;
                             m.gap.add(gap/1e3);
@@ -433,7 +455,7 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                         p.enabled?L"Active  /  adaptive X2":
                         s.cfg.mode==Mode::real?L"Active  /  real only":L"Real only  /  refresh below X2 target");
                 }else if(result==Draw::late){
-                    s.count([&](Metrics& m){if(mid)++m.late;else ++m.stale;});
+                    s.count([&](Metrics& m){if(mid)++m.late;else{++m.stale;++m.lateReal;}});
                     if(mid)worker.cancel();else current.reset();
                     continue;
                 }
@@ -470,7 +492,7 @@ void runSession(Session& s){
     bool automatic=s.cfg.cap==0;
     if(automatic)s.cfg.cap=autoCap(hz?hz:120);
     s.count([&](Metrics& m){m.hz=hz;m.frameBytes=uint64_t(g.w)*g.h*4;});
-    report("QWFG 1.1.0 Alpha 2.7 start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
+    report("QWFG 1.1.0 Alpha 2.8 start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
         " adapter=",winrt::to_string(s.cfg.adapter)," dimensions=",g.w,"x",g.h,
         " frame_payload_bytes=",uint64_t(g.w)*g.h*4," cap=",s.cfg.cap," automatic=",automatic," hz=",hz," mode=",s.cfg.mode==Mode::x2?"X2":s.cfg.mode==Mode::preview?"preview":
         s.cfg.mode==Mode::real?"real_only":"capture_only"," qpc_hz=",qpcFrequency()," wgc_tick_ns=100");
@@ -522,7 +544,12 @@ void warpTest(unsigned width,unsigned height){
     ++a.skip[size_t(Skip::pacing)];a.paceDelayed+=2;++a.shortToMid;a.shortToReal+=3;
     a.reduced=true;a.activeHalf=true;a.work=reducedSize(1920,1080);
     a.down.add(0.25);a.engine.add(1.5);a.up.add(0.25);
+    a.paired=29;a.busy=3;a.replaced=4;a.abandoned=2;a.deadlineMisses=1;
+    a.fence.add(3);a.sourceInterval.add(16);a.overwriteAge.add(5);
     Sample interval(a,b,1000000);
+    require(interval.pairedPct==2900./60&&interval.busy==3&&interval.mailbox==4&&
+            interval.replace==2&&interval.deadlineMisses==1&&interval.fence==3&&
+            interval.sourceInterval==16&&interval.overwriteAge==5,"Capture and Present deltas");
     require(interval.reduced&&interval.work.w==960&&interval.work.h==540&&
             interval.down==0.25&&interval.engine==1.5&&interval.up==0.25,"Reduced timing delta failed");
     require(interval.real==60&&interval.mid==30&&interval.capture==68&&interval.accepted==65&&
@@ -546,7 +573,9 @@ void warpTest(unsigned width,unsigned height){
     cost={};
     std::array<Real,6> held;
     for(unsigned i=0;i<6;++i)held[i]=pool.publish(src.get(),{i+1,100,100},cost,INT64_MAX);
-    require(!pool.publish(src.get(),{},cost,INT64_MAX),"Pool grew past six slots");
+    cost={};
+    require(!pool.publish(src.get(),{},cost,INT64_MAX)&&cost.leased==6&&!cost.pending,
+            "Leased pool pressure");
     // Offline-only WARP readback verifies the same bounded capture copy.
     D3D11_TEXTURE2D_DESC d{};src->GetDesc(&d);
     d.Usage=D3D11_USAGE_STAGING;d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;

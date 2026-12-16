@@ -32,8 +32,8 @@ struct Stats {
 // before admitting the next source. Model independent worker completion,
 // deadline/arrival race and finite host drawing; no physical scanout claims.
 Stats replay(const std::vector<Input>& inputs,bool guarded,bool spikes=false,
-             Us draw=500,unsigned hz=144,bool balanced=false,bool stutter=false,int pattern=0,bool a27=false){
-    Plan p(autoCap(hz),hz,true,true,false,true,guarded,balanced,stutter,a27);
+             Us draw=500,unsigned hz=144,bool balanced=false,bool stutter=false,int pattern=0,bool a27=false,bool a28=false){
+    Plan p(autoCap(hz),hz,true,true,false,true,guarded,balanced,stutter,a27,a28);
     Stats s;
     Us now=0,workerEnd=0,workerCost=0,workerBudget=0;
     Id workerId=0,ready=0,lastToken=0;
@@ -216,6 +216,9 @@ int main(int argc,char** argv){
             auto data=mixed?inputs({41667,41667,20833,41667,20833}):inputs({20833});
             auto before=replay(data,false,false,500,144,true,true,pattern);
             auto after=replay(data,false,false,500,144,true,true,pattern,true);
+            auto dynamic=replay(data,false,false,500,144,true,true,pattern,true,true);
+            if(!pattern)CHECK(dynamic.real==after.real&&dynamic.gaps==after.gaps);
+            dynamic.print("a28/"+std::to_string(pattern)+(mixed?"/mixed30":"/48"));
             CHECK(after.real+2>=before.real);
             if(!pattern)CHECK(after.fg==before.fg&&after.gaps==before.gaps);
             after.print("a27/"+std::to_string(pattern)+(mixed?"/mixed30":"/48"));

@@ -49,7 +49,7 @@ struct Config {
     bool paced=false,trace=false,stable=false,fastBudget=false,guardedCadence=false,balancedCadence=false,stutterRecovery=false;
     bool workerPhases=false;
     Scale scale=Scale::native;
-    bool recovery27=false;
+    bool recovery27=false,dynamic28=false;
 };
 struct Average {
     uint64_t n=0;
@@ -77,10 +77,12 @@ std::ostream& operator<<(std::ostream& o,const Range& r){
 struct Metrics {
     Cadence stamps,arrivals;
     uint64_t notices=0,wakes=0,empty=0,multiple=0;
+    uint64_t retained=0,leased=0,pendingQueries=0,mailboxTaken=0;
+    Average mailboxAge,overwriteAge,sourceInterval,arrivalInterval;
     Average handoff,dispatch,keyIn,keyOut,queue,fence,resultHost,requestCost,requestBudget;
     uint64_t drained=0,evaluated=0,unfocused=0,focusReset=0,idleHide=0,preFocus=0;
     uint64_t duplicate=0,backward=0,zero=0,future=0,old=0,lead=0,untrusted=0,jumps=0;
-    uint64_t expiredCopy=0,lostFocus=0,seeds=0,expiredReal=0;
+    uint64_t expiredCopy=0,lostFocus=0,seeds=0,expiredReal=0,lateReal=0;
     std::array<uint64_t,size_t(Skip::count)> skip{};
     Range rawAge,rawDelta,arrivalDelta;
     Average drain,surface,waitContext,queryCall,copyCall,close;
@@ -100,6 +102,8 @@ struct Metrics {
     bool reduced=false,activeHalf=false;
     uint64_t downscales=0,upscales=0,balancedJobs=0,halfJobs=0,scaleSwitches=0;
     Average down,engine,up,fenceResidual;
+    Average overlap;
+    uint64_t fenceReady=0,privateHits=0,deadlineMisses=0,paired=0;
     Average creditMid,creditReal,inputContext,backContext;
     Average age,copy,flush,outputFlush,captureFlush,worker,workerSubmitted,flow,submit,backcopy,present,gap,realAge,midAge;
     Us last=0;
@@ -120,6 +124,10 @@ struct Session {
     std::mutex mutex;
     Metrics totals;
     Real newest;
+    Us publishedAt=0;
+    // The lease itself stays under mutex. Readers can cancel optional
+    // work while holding the D3D context without taking a session lock.
+    std::atomic<bool> mailboxFull{false};
     std::wstring status=L"Preparing capture";
     std::string error;
     explicit Session(Config c):cfg(std::move(c)){}
@@ -131,8 +139,16 @@ struct Session {
     void state(const wchar_t* message){std::lock_guard g(mutex);status=message;}
     template<class F> void count(F f){std::lock_guard g(mutex);f(totals);}
     Metrics snapshot(){std::lock_guard g(mutex);return totals;}
-    Real take(){std::lock_guard g(mutex);return std::exchange(newest,{});}
-    bool newer(){std::lock_guard g(mutex);return bool(newest);}
+    Real take(){
+        std::lock_guard g(mutex);
+        if(newest){
+            ++totals.mailboxTaken;
+            totals.mailboxAge.add((nowUs()-publishedAt)/1e3);
+            mailboxFull.store(false,std::memory_order_release);
+        }
+        return std::exchange(newest,{});
+    }
+    bool newer()const{return mailboxFull.load(std::memory_order_acquire);}
     template<class F> void protect(F fn){
         try{Apartment apt;fn();}
         catch(const winrt::hresult_error& e){fail("Windows capture error "+std::to_string(int32_t(e.code())));}
@@ -150,6 +166,8 @@ void summary(Session& s,Us start,const char* label){
         " downscales=",m.downscales," upscales=",m.upscales,
         " hz=",m.hz," WGC=",m.captured," accepted=",m.accepted," limited=",m.limited,
         " invalid_stamp=",m.invalid," pool_busy=",m.busy," mailbox_replaced=",m.replaced,
+        " pool_lease_skips=",m.leased," pool_query_pending=",m.pendingQueries,
+        " batch_candidates_rejected=",m.retained," mailbox_taken=",m.mailboxTaken,
         " notices=",m.notices," wakes=",m.wakes," empty_wakes=",m.empty," multi_batches=",m.multiple,
         " raw_bins=",m.stamps," arrival_bins=",m.arrivals,
         " drained_extra=",m.drained," evaluated=",m.evaluated," focus_discard=",m.unfocused,
@@ -157,9 +175,12 @@ void summary(Session& s,Us start,const char* label){
         " lead_over_1ms=",m.lead," clock_real_only=",m.untrusted," source_gap=",m.jumps,
         " copy_expired=",m.expiredCopy," copy_focus_lost=",m.lostFocus,
         " focus_reset=",m.focusReset," idle_hide=",m.idleHide," pre_focus=",m.preFocus,
-        " seeds=",m.seeds," expired_real=",m.expiredReal,
+        " seeds=",m.seeds," expired_real=",m.expiredReal," late_real_draw=",m.lateReal,
         " jobs=",m.jobs," completed=",m.completed," submitted_cost_samples=",m.submittedCost," worker_pre_submit_abort=",m.workerPreSubmitAbort," worker_no_result=",m.workerNoResult," early_mid_reject=",m.earlyMidReject," cached_A=",m.cached,
         " real_present=",m.real," generated_present=",m.mid," late_mid=",m.late,
+        " paired_real=",m.paired," paired_real_pct=",m.real?100.*m.paired/m.real:-1.,
+        " result_deadline_misses=",m.deadlineMisses," private_input_hits=",m.privateHits,
+        " fence_already_ready=",m.fenceReady,
         " capture_copies=",copies.capture," input_copies=",copies.input," result_copies=",copies.result," back_copies=",copies.back,
         " logical_copy_mib_s=",copies.logicalMiBs(m.frameBytes,seconds),
         " input_copies_avoided=",m.inputAvoided," input_abort_before_copy=",m.inputAbortBeforeCopy,
@@ -182,6 +203,8 @@ void summary(Session& s,Us start,const char* label){
         " short_present_gap_to_mid=",m.shortToMid," short_present_gap_to_real=",m.shortToReal,
         " [n/min/mean/max_ms] raw_age=",m.rawAge," raw_delta=",m.rawDelta," arrival_delta=",m.arrivalDelta,
         " [n/mean/peak_ms] drain=",m.drain," surface=",m.surface," context_enter=",m.waitContext,
+        " wgc_positive_interval=",m.sourceInterval," batch_interval=",m.arrivalInterval,
+        " mailbox_residence=",m.mailboxAge," mailbox_overwrite_age=",m.overwriteAge," queued_host_work=",m.overlap,
         " capture_to_publish=",m.handoff," worker_dispatch=",m.dispatch,
         " worker_request_to_completion=",m.requestCost," worker_request_budget=",m.requestBudget," input_key=",m.keyIn,
         " queue_submit=",m.queue," fence_wait=",m.fence," fence_minus_measured_gpu=",m.fenceResidual," output_key=",m.keyOut," result_host=",m.resultHost,
@@ -206,6 +229,9 @@ struct Sample {
     uint64_t jobs=0,late=0,replace=0,budget=0,noCredit=0,earlyReject=0,preSubmitAbort=0,noResult=0;
     uint64_t paceSkip=0,paceDelayed=0,shortToMid=0,shortToReal=0;
     uint64_t presentPressure=0,budgetProbes=0;
+    uint64_t limited=0,invalid=0,busy=0,expiredCopy=0,mailbox=0,expiredReal=0,lateReal=0;
+    uint64_t leased=0,pendingQueries=0,retained=0,deadlineMisses=0,privateHits=0,fenceReady=0;
+    double sourceInterval=-1,arrivalInterval=-1,mailboxAge=-1,overwriteAge=-1,overlap=-1,pairedPct=-1;
     CopyCounts copies{};
     uint64_t avoided=0,reused=0;
     double logicalCopyMiBs=0;
@@ -217,6 +243,16 @@ struct Sample {
         capture=(a.captured-b.captured)/seconds;accepted=(a.accepted-b.accepted)/seconds;
         real=(a.real-b.real)/seconds;mid=(a.mid-b.mid)/seconds;
         coverage=real>0?100*mid/real:-1;
+        // Attribute a pair when its real succeeds, even across HUD windows.
+        pairedPct=a.real>b.real?100.*(a.paired-b.paired)/(a.real-b.real):-1.;
+        limited=a.limited-b.limited;invalid=a.invalid-b.invalid;
+        busy=a.busy-b.busy;expiredCopy=a.expiredCopy-b.expiredCopy;mailbox=a.replaced-b.replaced;
+        expiredReal=a.expiredReal-b.expiredReal;lateReal=a.lateReal-b.lateReal;
+        leased=a.leased-b.leased;pendingQueries=a.pendingQueries-b.pendingQueries;retained=a.retained-b.retained;
+        deadlineMisses=a.deadlineMisses-b.deadlineMisses;privateHits=a.privateHits-b.privateHits;
+        fenceReady=a.fenceReady-b.fenceReady;overlap=mean(a.overlap,b.overlap);
+        sourceInterval=mean(a.sourceInterval,b.sourceInterval);arrivalInterval=mean(a.arrivalInterval,b.arrivalInterval);
+        mailboxAge=mean(a.mailboxAge,b.mailboxAge);overwriteAge=mean(a.overwriteAge,b.overwriteAge);
         stamps=difference(a.stamps,b.stamps);arrivals=difference(a.arrivals,b.arrivals);
         notices=a.notices-b.notices;wakes=a.wakes-b.wakes;empty=a.empty-b.empty;
         multiple=a.multiple-b.multiple;extra=a.drained-b.drained;
@@ -256,6 +292,12 @@ void intervalLog(const Sample& v,unsigned hud){
         " raw_bins=",v.stamps," arrival_bins=",v.arrivals,
         " capture_fps=",v.capture," accepted_fps=",v.accepted," real_present_fps=",v.real,
         " generated_present_fps=",v.mid," total_present_fps=",v.real+v.mid," generated_per_real_pct=",v.coverage,
+        " paired_real_pct=",v.pairedPct," game_fps=unknown scanout=unknown",
+        " wgc_positive_interval_ms=",v.sourceInterval," batch_interval_ms=",v.arrivalInterval,
+        " batch_candidates_rejected=",v.retained," limited=",v.limited," invalid_stamp=",v.invalid,
+        " pool_lease_skips=",v.leased," pool_query_pending=",v.pendingQueries," pool_busy=",v.busy,
+        " copy_expired=",v.expiredCopy," mailbox_replaced=",v.mailbox," mailbox_residence_ms=",v.mailboxAge,
+        " mailbox_overwrite_age_ms=",v.overwriteAge," expired_real=",v.expiredReal," late_real_draw=",v.lateReal,
         " fg_path=",v.work.w?(v.reduced?(v.activeHalf?"half":"balanced"):"native"):"off"," work=",v.work.w,"x",v.work.h,
         " down_ms=",v.down," engine_ms=",v.engine," up_ms=",v.up,
         " gpu_ms=",v.gpu," worker_ms=",v.worker," worker_submitted_ms=",v.submitted," capture_copy_ms=",v.copy," present_ms=",v.present,
@@ -263,6 +305,8 @@ void intervalLog(const Sample& v,unsigned hud){
         " worker_dispatch_ms=",v.dispatch," worker_request_ms=",v.requestCost," worker_budget_ms=",v.requestBudget,
         " input_key_ms=",v.keyIn," shared_flush_ms=",v.flush,
         " queue_submit_ms=",v.queue," fence_wait_ms=",v.fence," fence_minus_measured_gpu_ms=",v.fenceResidual," output_key_ms=",v.keyOut,
+        " queued_host_work_ms=",v.overlap," fence_already_ready=",v.fenceReady," private_input_hits=",v.privateHits,
+        " result_deadline_misses=",v.deadlineMisses,
         " result_host_ms=",v.resultHost," mid_credit_ms=",v.creditMid,
         " real_credit_ms=",v.credit," present_gap_ms=",v.gap," jobs=",v.jobs," late=",v.late,
         " replaced_real=",v.replace," budget_skip=",v.budget," no_credit=",v.noCredit,
@@ -332,6 +376,7 @@ struct Graphics {
 struct CopyTiming {
     Us enter=0,query=0,copy=0;
     bool expired=false;
+    unsigned leased=0,pending=0;
 };
 // Explicitly enter the same runtime lock used by the protected immediate
 // context. No session lock, WGC Close, allocation or GPU wait inside it.
@@ -351,6 +396,7 @@ struct CapturePool {
         bool pending=false;
     };
     std::array<Storage,6> slots;
+    size_t cursor=0;
     Graphics& g;
     com_ptr<ID3D11Multithread> mt;
     explicit CapturePool(Graphics& gfx):g(gfx),mt(g.ctx.as<ID3D11Multithread>()){
@@ -361,14 +407,19 @@ struct CapturePool {
         }
     }
     Real publish(ID3D11Texture2D* src,Frame frame,CopyTiming& cost,Us expiry){
-        for(auto& slot:slots){
-            if(!slot.lease.expired())continue;
+        // Visit the oldest candidate first. A completed query alone never
+        // permits overwriting a texture still leased by either consumer.
+        for(size_t i=0;i<slots.size();++i){
+            size_t index=(cursor+i)%slots.size();
+            auto& slot=slots[index];
+            if(!slot.lease.expired()){++cost.leased;continue;}
             if(slot.pending){
                 ContextGuard guard(mt.get(),cost);
                 HRESULT r=g.ctx->GetData(slot.copied.get(),nullptr,0,D3D11_ASYNC_GETDATA_DONOTFLUSH);
                 cost.query+=nowUs()-guard.entered;
-                if(r==S_FALSE)continue;
+                if(r==S_FALSE){++cost.pending;continue;}
                 hr(r,"Capture completion");
+                slot.pending=false;
             }
             {
                 ContextGuard guard(mt.get(),cost);
@@ -380,6 +431,7 @@ struct CapturePool {
             slot.pending=true;
             auto lease=std::make_shared<ImageSlot>(ImageSlot{slot.tex,frame});
             slot.lease=lease;
+            cursor=(index+1)%slots.size();
             return lease;
         }
         return {};
@@ -449,6 +501,7 @@ void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
     HANDLE waits[]={s.stop.h.get(),closed->h.get(),arrived->h.get()};
     Source source(s.cfg.cap,true);
     Us lastKick=0,priorRaw=0,priorArrival=0,priorClose=0,priorWork=0;
+    Us priorDequeued=0;
     unsigned queued=0;
     auto kick=[&]{
         auto t=nowUs();g.ctx->Flush();lastKick=nowUs();
@@ -462,12 +515,23 @@ void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
         require(r==WAIT_OBJECT_0+2,"Capture ended or source closed");
         Us drainStart=nowUs();
         capture::Direct3D11CaptureFrame f{nullptr};
-        unsigned drained=0;
+        unsigned drained=0,retained=0;
+        Us selectedStamp=0;
+        Average intervals;
         for(unsigned i=0;i<3;++i){
             auto next=cap.pool.TryGetNextFrame();
             if(!next)break;
+            ++drained;
+            auto nextSize=next.ContentSize();
+            require(nextSize.Width==int(g.w)&&nextSize.Height==int(g.h),"Source resized. Restart capture");
+            Us candidate=wgcUs(next.SystemRelativeTime().count());
+            if(priorDequeued>0&&candidate>priorDequeued)intervals.add((candidate-priorDequeued)/1e3);
+            priorDequeued=candidate;
+            if(f&&s.cfg.dynamic28&&!preferCapture(source,selectedStamp,candidate,nowUs())){
+                next.Close();++retained;continue;
+            }
             if(f)f.Close();
-            f=std::move(next);++drained;
+            f=std::move(next);selectedStamp=candidate;
         }
         auto notices=arrived->count.load();
         if(!f){
@@ -476,10 +540,8 @@ void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
             continue;
         }
         Us drainedAt=nowUs();
-        auto size=f.ContentSize();
-        require(size.Width==int(g.w)&&size.Height==int(g.h),"Source resized. Restart capture");
         bool active=focused(s.cfg.target);
-        Us stamp=active?wgcUs(f.SystemRelativeTime().count()):0;
+        Us stamp=active?selectedStamp:0;
         Us now=nowUs();
         CaptureEvidence evidence{stamp>0&&priorRaw?stamp-priorRaw:0,
             active&&priorArrival?now-priorArrival:0,drainStart-waitStart,priorClose,priorWork,
@@ -489,13 +551,19 @@ void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
         s.count([&](Metrics& m){
             m.notices=notices;++m.wakes;m.multiple+=drained>1;
             m.captured+=drained;m.drained+=drained-1;m.drain.add((drainedAt-drainStart)/1e3);
+            m.retained+=retained;
+            m.sourceInterval.n+=intervals.n;m.sourceInterval.sum+=intervals.sum;
+            m.sourceInterval.peak=std::max(m.sourceInterval.peak,intervals.peak);
             if(!active){++m.unfocused;return;}
             ++m.evaluated;
             if(stamp>0){
                 m.rawAge.add(now-stamp);
                 if(priorRaw){m.rawDelta.add(stamp-priorRaw);m.stamps.add(stamp-priorRaw);}
             }
-            if(priorArrival){m.arrivalDelta.add(now-priorArrival);m.arrivals.add(now-priorArrival);}
+            if(priorArrival){
+                m.arrivalDelta.add(now-priorArrival);m.arrivals.add(now-priorArrival);
+                m.arrivalInterval.add((now-priorArrival)/1e3);
+            }
             m.jumps+=source.jumped;
             if(decision==Source::Take::limited)++m.limited;
             if(decision==Source::Take::invalid)++m.invalid;
@@ -510,7 +578,7 @@ void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
             }
         });
         priorRaw=stamp>0?stamp:0;priorArrival=active?now:0;
-        if(!active)source.gap();
+        if(!active){source.gap();priorDequeued=0;}
         if(decision!=Source::Take::frame){
             Us closeStart=nowUs();f.Close();Us end=nowUs();
             priorClose=end-closeStart;priorWork=end-drainStart;continue;
@@ -540,8 +608,10 @@ void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
                 }
                 ++m.accepted;m.age.add((now-stamp)/1e3);m.handoff.add((offer-now)/1e3);
                 m.lead+=stamp>now+1000;m.untrusted+=!source.trusted;
-                if(s.newest)++m.replaced;
+                if(s.newest){++m.replaced;m.overwriteAge.add((offer-s.publishedAt)/1e3);}
+                s.publishedAt=offer;
                 s.newest=held;
+                s.mailboxFull.store(true,std::memory_order_release);
             }
             s.wake.set();
         },[&]{
@@ -552,6 +622,7 @@ void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
         priorClose=copied-closing;
         s.count([&](Metrics& m){
             m.surface.add((surfaceEnd-surfaceStart)/1e3);
+            m.leased+=timing.leased;m.pendingQueries+=timing.pending;
             m.waitContext.add(timing.enter/1e3);m.queryCall.add(timing.query/1e3);
             if(held)m.copyCall.add(timing.copy/1e3);
             else if(timing.expired)++m.expiredCopy;
@@ -560,7 +631,7 @@ void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
             m.copy.add((copied-now)/1e3);
         });
         if(!held){
-            if(!timing.expired&&copied-lastKick>50000)kick();
+            if(!timing.expired&&timing.pending&&copied-lastKick>50000)kick();
         }else if(s.cfg.mode==Mode::captureOnly && ++queued==4){kick();queued=0;}
         priorWork=nowUs()-drainStart;
     }

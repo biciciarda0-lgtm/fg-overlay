@@ -462,7 +462,60 @@ void copyPolicyRegression(){
     std::cout<<"Cancelled-input reuse: "<<oldCopies<<" -> "<<patchedCopies
              <<" copies in matching pair; stale ID, deadline and payload accounting passed\n";
 }
+void dynamic28(){
+    Keys privateA(true,true);
+    VERIFY(privateA.first==1&&privateA.count()==2);
+    VERIFY(privateA.acquire[1]==1&&privateA.acquire[2]==0);
+    VERIFY(privateA.release[1]==0&&privateA.release[2]==1);
+    VERIFY(Keys(true).count()==3&&Keys(false).first==0);
+
+    SubmitReserve reserve;
+    reserve.observe(4000,start);reserve.observe(2000,start+16000);
+    VERIFY(reserve.margin(start+20000,6000)==300);
+    reserve.observe(3500,start+32000);
+    VERIFY(reserve.margin(start+34000,6000)==1500);
+    VERIFY(reserve.margin(start+34000,2000)==1000);
+    VERIFY(reserve.margin(start+400000,6000)==300);
+
+    Plan p(60,120,true,true,false,false,false,false,true,true,true);
+    VERIFY(p.a28&&p.a27);
+    Us when=start;
+    for(unsigned i=0;i<stableSamples;++i){
+        p.sample(2100,when+40,7500,true,when);
+        when+=16667;
+    }
+    VERIFY(p.frameBudget.margin(when,500)==200);
+    VERIFY(p.frameBudget.margin(when,2500)==350);
+    p.sample(8300,when+40,7500,false,when);
+    VERIFY(p.frameBudget.isolated);
+    p.recovery27.real(true);p.recovery27.real(true);
+    VERIFY(!p.recovery27.probeEstimate(when+30000,7500,500,16667,16667,when));
+    VERIFY(p.recovery27.probeEstimate(when+30000,7500,500,16667,16667,when,true));
+    p.sample(2200,when+40000,7500,true,when+39000);
+    VERIFY(p.frameBudget.margin(when+41000,500)==1000);
+    p.sample(2200,when+60000,7500,true,when+59900,true);
+    VERIFY(!p.frameBudget.run&&!p.frameBudget.isolated);
+
+    p.reset();
+    VERIFY(p.take({1,start,start},start,true)==Admission::seed);
+    p.result(Kind::real,Draw::ok,start+500);
+    p.samplePresent(1500,start+500);
+    Us t=start+16667;
+    VERIFY(p.take({2,t,t},t,true)==Admission::generate);
+    VERIFY(p.cutoff+p.minMidGap+1500<=p.realDue);
+    Us real=p.realDue;
+    VERIFY(p.action(p.midDue,2)==Kind::mid);
+    p.result(Kind::mid,Draw::drawing,p.midDue);
+    VERIFY(p.retry==p.midDue+500&&p.realDue==real);
+    VERIFY(p.action(p.cutoff,2)==Kind::real&&p.realDue<=real);
+    p.result(Kind::real,Draw::ok,real);
+    t+=16667;
+    VERIFY(p.take({3,t,t},t,false)==Admission::pressure&&p.skip==Skip::worker);
+    p.reset();
+    VERIFY(!p.frameBudget.run&&!p.pending.id);
+}
 int main(){
+    dynamic28();
     lateRealPacingRegression();
     copyPolicyRegression();
     rejectedWorkerRegression();

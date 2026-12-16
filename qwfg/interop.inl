@@ -118,6 +118,7 @@ struct Interop {
     SharedImage output{vk};
     com_ptr<ID3D11Texture2D> result;
     InputCache cache;
+    SubmitReserve reserve;
     com_ptr<ID3D11Multithread> mt;
     void open(Graphics& g,const Config& cfg){
         vk.open();
@@ -146,29 +147,36 @@ struct Interop {
             " queue=",vk.gpu.family," timestamp_bits=",vk.gpu.bits,
             " LUID_match=1 D3D11_TEXTURE dedicated=1 mode=ReallyZero/Compat + cleanup barrier interop_barriers=batched");
     }
-    // The three images are independent. Batch their external ownership
-    // transfers into one dependency, keeping all original access/layout
-    // and queue-family scopes. On acquire also order the private engine
-    // scratch reuse; this memory dependency is disjoint from the images.
-    void barriers(bool acquire){
-        VkImageMemoryBarrier images[]={input[0].ownership(acquire,false),
-            input[1].ownership(acquire,false),output.ownership(acquire,true)};
-        auto reuse=Bench::scratchReuse();
-        vk.api.vkCmdPipelineBarrier(vk.cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,acquire?1u:0u,
-            acquire?&reuse:nullptr,0,nullptr,3,images);
-    }
-    static void release(void* arg){static_cast<Interop*>(arg)->barriers(false);}
-    bool generate(Session& s,Graphics& g,const Job& job,const Publication& pub,bool& submitted,bool& changedScale){
+    struct Transfer {
+        Bench& vk;
+        SharedImage &a,&b,&out;
+        Keys keys;
+        void barriers(bool acquire){
+            VkImageMemoryBarrier images[3]{};
+            if(!keys.first)images[0]=a.ownership(acquire,false);
+            images[1]=b.ownership(acquire,false);
+            images[2]=out.ownership(acquire,true);
+            auto reuse=Bench::scratchReuse();
+            vk.api.vkCmdPipelineBarrier(vk.cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,acquire?1u:0u,
+                acquire?&reuse:nullptr,0,nullptr,keys.count(),images+keys.first);
+        }
+        static void release(void* arg){static_cast<Transfer*>(arg)->barriers(false);}
+    };
+    bool generate(Session& s,Graphics& g,Job& job,const Publication& pub,bool& submitted,bool& changedScale){
         auto* phases=job.phases;
+        const Id id=job.b->frame.id;
         auto fresh=[&](Us margin){
-            return pub.accepts(job.b->frame.id)&&s.running()&&focused(s.cfg.target)&&
+            return pub.accepts(id)&&s.running()&&focused(s.cfg.target)&&
                    !s.newer()&&copyBudget(nowUs(),job.deadline,margin);
         };
-        if(!fresh(500))return false;
+        const Us remaining=s.cfg.dynamic28?reserve.margin(nowUs(),job.deadline-job.enqueued):300;
+        const Us beforeCopy=std::max<Us>(500,remaining);
+        if(!fresh(beforeCopy))return false;
         auto& a=input[cache.front];auto& b=input[cache.front^1];
-        bool cached=cache.hit(job.a->frame.id);
-        bool reuseCanceled=cached&&cache.fromCanceled;
+        const bool privateA=s.cfg.dynamic28&&vk.hasScaledInput(job.a->frame.id);
+        const bool cached=privateA||cache.hit(job.a->frame.id);
+        const bool reuseCanceled=!privateA&&cached&&cache.fromCanceled;
         // Copy only B on a consecutive pair. Key 0 returned by Vulkan
         // already permits the next acquire of cached A without D3D access.
         Us lockStart=nowUs();
@@ -185,7 +193,7 @@ struct Interop {
             if(phases){phases->inputRelease=nowUs()-start;phases->inputCopies=0;}
             s.count([&](Metrics& m){m.keyIn.add(lockCost/1e3);m.inputAvoided+=cached?1:2;++m.inputAbortBeforeCopy;});
         };
-        if(!fresh(500)){abandonUntouched();return false;}
+        if(!fresh(beforeCopy)){abandonUntouched();return false;}
         CopyTiming copyTiming;
         bool copied=false;
         Us copyStart=0;
@@ -194,7 +202,7 @@ struct Interop {
             // The context lock itself can stall behind capture or Present.
             // Only check the clock, publication and stop here; never take a
             // session mutex or wait for a keyed mutex/GPU while holding it.
-            if(copyBudget(guard.entered,job.deadline,500)&&pub.accepts(job.b->frame.id)&&s.running()){
+            if(copyBudget(guard.entered,job.deadline,beforeCopy)&&pub.accepts(id)&&s.running()&&!s.newer()){
                 if(!cached)g.ctx->CopyResource(a.tex.get(),job.a->tex.get());
                 g.ctx->CopyResource(b.tex.get(),job.b->tex.get());
                 copyStart=guard.entered;
@@ -215,14 +223,14 @@ struct Interop {
             phases->inputCopy=before-copyStart;
             phases->inputFlush=flushed-before;
         }
-        s.count([&](Metrics& m){
+        auto recordInputs=[&](Metrics& m){
             m.keyIn.add(lockCost/1e3);
             m.flush.add((flushed-before)/1000.);
             m.inputContext.add(copyTiming.enter/1000.);
             m.inputCopies+=cached?1:2;
             m.cacheReuseAfterCancel+=reuseCanceled;
-        });
-        bool submit=fresh(300);
+        };
+        bool submit=fresh(remaining);
         Us releaseStart=phases?nowUs():0;
         if(!cached)a.unlock(submit?1:0);
         b.unlock(submit?1:0);
@@ -231,23 +239,34 @@ struct Interop {
         if(!submit){
             // B is fully copied, flushed and released on key 0. If it is
             // later the exact A of a new pair, keep it instead of reuploading.
-            cache.publishB(job.b->frame.id,true);
-            s.count([](Metrics& m){++m.cachedAfterCancel;});
+            cache.publishB(id,true);
+            s.count([&](Metrics& m){recordInputs(m);++m.cachedAfterCancel;});
             return false;
         }
         // From here the worker must drain key 1, even after cancellation.
-        a.desc.sequence=job.a->frame.id;b.desc.sequence=job.b->frame.id;
+        a.desc.sequence=job.a->frame.id;b.desc.sequence=id;
         vk.begin();
-        barriers(true);
+        Transfer transfer{vk,a,b,output,Keys(cached,privateA)};
+        transfer.barriers(true);
         VkDeviceMemory mem[]={a.mem,b.mem,output.mem};
-        Keys keys(cached);
+        auto& keys=transfer.keys;
         uint32_t timeout[]={250,250,250};
         VkWin32KeyedMutexAcquireReleaseInfoKHR k{VK_STRUCTURE_TYPE_WIN32_KEYED_MUTEX_ACQUIRE_RELEASE_INFO_KHR};
-        k.acquireCount=k.releaseCount=3;k.pAcquireSyncs=k.pReleaseSyncs=mem;
-        k.pAcquireKeys=keys.acquire;k.pReleaseKeys=keys.release;k.pAcquireTimeouts=timeout;
+        k.acquireCount=k.releaseCount=keys.count();
+        k.pAcquireSyncs=k.pReleaseSyncs=mem+keys.first;
+        k.pAcquireKeys=keys.acquire+keys.first;k.pReleaseKeys=keys.release+keys.first;
+        k.pAcquireTimeouts=timeout+keys.first;
+        // D3D input reads are already flushed and any later slot writes
+        // use the same ordered context. Vulkan sees only imported/private
+        // images. Release the worker's capture leases during GPU execution.
+        Bench::QueuedWork retire{[](void* data) noexcept {
+            auto& j=*static_cast<Job*>(data);
+            j.a.reset();j.b.reset();
+        },&job};
         submitted=true;
-        auto duration=vk.execute(a.desc,b.desc,output.desc,true,&k,release,this,true);
-        cache.publishB(job.b->frame.id,false);
+        auto duration=vk.execute(a.desc,b.desc,output.desc,true,&k,Transfer::release,&transfer,true,
+                                 s.cfg.dynamic28?&retire:nullptr);
+        cache.publishB(id,false);
         Us keyStart=nowUs();
         output.lock(1);
         Us acquired=nowUs();
@@ -262,6 +281,9 @@ struct Interop {
             phases->resultHost=released-acquired;
         }
         s.count([&](Metrics& m){
+            recordInputs(m);
+            m.overlap.add(vk.overlapMs);m.fenceReady+=vk.fenceReady;
+            m.privateHits+=privateA;m.deadlineMisses+=released>=job.deadline;
             m.keyOut.add((acquired-keyStart)/1e3);
             m.resultHost.add((released-acquired)/1e3);
             m.queue.add(vk.queueMs);m.fence.add(vk.fenceMs);
@@ -279,10 +301,16 @@ struct Interop {
             }
         });
         const bool delivered=timely&&fresh(0);
-        if(vk.scale==Scale::adaptive && vk.load.observe(duration.gpu_ms,vk.fenceMs,
-                (released-job.enqueued)/1000.,(job.deadline-job.enqueued)/1000.,delivered)){
+        if(s.cfg.dynamic28)reserve.observe(Us(vk.fenceMs*1000),released);
+        if(vk.scale!=Scale::adaptive)return delivered;
+        const double request=(released-job.enqueued)/1000.,budget=(job.deadline-job.enqueued)/1000.;
+        const bool change=s.cfg.dynamic28?
+            vk.load.observeDynamic(duration.gpu_ms,vk.fenceMs,request,budget,delivered,released):
+            vk.load.observe(duration.gpu_ms,vk.fenceMs,request,budget,delivered);
+        if(change){
+            reserve={};
             vk.selectHalf(vk.load.half);changedScale=true;
-            s.count([](Metrics& m){++m.scaleSwitches;});
+            s.count([&](Metrics& m){++m.scaleSwitches;m.work=vk.work;m.activeHalf=vk.activeHalf;});
             report("adaptive_scale_switch=",vk.path()," work=",vk.work.w,"x",vk.work.h,
                 " reason=",vk.load.reason," fence_ms=",vk.fenceMs," gpu_ms=",duration.gpu_ms);
         }
@@ -311,7 +339,12 @@ struct Worker {
             if(observed.submitted)
                 plan->sample(observed.duration,now,observed.budget,
                              observed.published,observed.finished,observed.changedScale);
-            else if(plan->a2){plan->recovery={};if(plan->a23)plan->spikeRecovery.clear();if(plan->a27)plan->recovery27.aborted();}
+            else if(plan->a2){
+                plan->recovery={};
+                if(plan->a23)plan->spikeRecovery.clear();
+                if(plan->a27)plan->recovery27.aborted();
+                if(plan->a28)plan->frameBudget={};
+            }
         }
         observed={};
     }
@@ -351,14 +384,15 @@ struct Worker {
             Job j;
             {std::lock_guard guard(lock);j=std::move(*job);job.reset();}
             auto t=nowUs();
+            const Id id=j.b->frame.id;
             bool submitted=false,changedScale=false;
             bool ok=gpu->generate(s,g,j,pub,submitted,changedScale);
             Us took=nowUs()-t;
             bool published=false;
             {
                 std::lock_guard guard(lock);busy=false;
-                published=pub.finish(j.b->frame.id,ok)&&ok;
-                observed={j.b->frame.id,t+took-j.enqueued,j.deadline-j.enqueued,
+                published=pub.finish(id,ok)&&ok;
+                observed={id,t+took-j.enqueued,j.deadline-j.enqueued,
                           t+took,submitted,published,changedScale};
                 if(j.phases){
                     j.phases->finishLag=nowUs()-observed.finished;

@@ -13,7 +13,47 @@ struct LoadControl {
     bool half=false;
     unsigned hot=0,cool=0;
     uint32_t misses=0,tightJobs=0;
+    uint32_t sustained=0;
+    int64_t lastCompletion=0;
     const char* reason="none";
+    // Alpha 2.8. Count deadline misses independently of publication.
+    // Replacement/focus cancellations before the deadline are inconclusive.
+    // Use ratios so that a change of source cadence also changes headroom.
+    bool observeDynamic(double gpu,double fence,double request,double budget,bool delivered,int64_t endUs){
+        reason="none";
+        if(!lastCompletion||endUs<=lastCompletion||endUs-lastCompletion>1500000){
+            misses=tightJobs=sustained=hot=cool=0;
+        }
+        lastCompletion=endUs;
+        const bool valid=std::isfinite(gpu)&&gpu>0&&std::isfinite(fence)&&fence>=0&&
+                         std::isfinite(request)&&request>0&&std::isfinite(budget)&&budget>0;
+        const bool late=valid&&request>=budget;
+        const bool pressure=valid&&(gpu>=budget*.30||fence>=budget*.50);
+        auto push=[](uint32_t& window,bool hit){window=((window<<1)|unsigned(hit))&0xffff;};
+        push(misses,late&&pressure);
+        push(tightJobs,delivered&&pressure&&request>=budget*.75);
+        push(sustained,delivered&&pressure&&request>=budget*.60);
+        hot=std::popcount(tightJobs);
+        if(!valid||(!delivered&&!late)){cool=0;return false;}
+        if(!half){
+            if(!pressure)return false;
+            if(std::popcount(misses)>=2)reason="gpu_deadlines";
+            else if(hot>=6)reason="tight_gpu_budget";
+            else if(std::popcount(sustained)>=12)reason="sustained_gpu_load";
+            else return false;
+        }else{
+            // Balanced processes ~2.25 times the pixels of Half. Require
+            // headroom at that ratio. An isolated moderate job costs some
+            // progress, while an overrun resets recovery completely.
+            if(late||pressure||request>=budget*.60)cool=0;
+            else if(request<budget*.45&&fence<budget*.30&&gpu<budget*.18)++cool;
+            else cool-=std::min(4u,cool);
+            if(cool<90)return false;
+            reason="recovered_headroom";
+        }
+        half=!half;misses=tightJobs=sustained=hot=cool=0;
+        return true;
+    }
     bool observe(double gpu,double fence,double request,double budget,bool delivered) {
         reason="none";
         if(!std::isfinite(gpu)||!std::isfinite(fence)||!std::isfinite(request)||

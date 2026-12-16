@@ -63,6 +63,15 @@ void replay(unsigned rate,bool slowClose,bool pressure,bool slowPresent=false){
 
 #ifndef QWFG_CLOSE_FIRST
 void diagnostics(){
+    Source source(60,true);
+    CHECK(source.accept(1000000,1000000)==Source::Take::frame);
+    CHECK(!preferCapture(source,1016667,0,1020000));
+    CHECK(!preferCapture(source,1016667,1200000,1020000));
+    CHECK(!preferCapture(source,1016667,1016000,1020000));
+    CHECK(preferCapture(source,1016667,1018000,1020000));
+    CHECK(preferCapture(source,1001000,1016667,1020000));
+    CHECK(source.serial==1&&source.last==1000000&&source.bad==0);
+    CHECK(source.accept(1016667,1020000)==Source::Take::frame&&source.serial==2);
     CHECK(requestedTicks(72)==130000&&requestedTicks(60)==160000&&requestedTicks(30)==330000);
     CHECK(nextHudMode(0,true)==2&&nextHudMode(1,true)==2&&nextHudMode(2,true)==0);
     CHECK(nextHudMode(0,false)==1&&nextHudMode(1,false)==2&&nextHudMode(2,false)==0);
