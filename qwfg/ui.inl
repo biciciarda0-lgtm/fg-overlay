@@ -91,7 +91,7 @@ struct App {
         modes=control(4,32,288,396,40);
         rates=control(5,442,288,226,40);
         options=control(7,32,337,396,39);
-        for(auto name:{L"System WGC",L"Paced WGC   /   experimental",
+        for(auto name:{L"System WGC",L"Paced WGC",
                        L"System WGC + trace and marker",L"Paced WGC + trace and marker",
                        L"System WGC + trace, marker and worker phases"})add(options,name);
         SendMessageW(options,CB_SETCURSEL,0,0);
@@ -106,14 +106,15 @@ struct App {
         add(timing,L"X2 dynamic / Alpha 2.8");
         add(timing,L"X2 pipeline / Alpha 3.1");
         add(timing,L"X2 real priority / 4.0 C");
-        SendMessageW(timing,CB_SETCURSEL,9,0);
+        add(timing,L"Stability / Alpha 4.1");
+        SendMessageW(timing,CB_SETCURSEL,10,0);
         toggle=control(6,32,601,636,51,true);
         for(auto name:{L"X2   /   Game overlay   /   Native",L"X2   /   Corner preview   /   Native",
                        L"Real only   /   Game overlay",L"Capture only   /   No output",
                        L"X2   /   Game overlay   /   Half FG",L"X2   /   Corner preview   /   Half FG",
                        L"X2   /   Game overlay   /   Balanced 75%",L"X2   /   Corner preview   /   Balanced 75%",
                        L"X2   /   Game overlay   /   Adaptive FG",L"X2   /   Corner preview   /   Adaptive FG",L"Real diagnostic / No FG source cap"})add(modes,name);
-        for(auto name:{L"Auto   /   Dynamic X2",L"30 FPS max",L"60 FPS max",L"72 FPS max"})add(rates,name);
+        for(auto name:{L"Auto   /   Dynamic X2",L"Stable 30 (game cap 30)",L"Stable 60 (game cap 60)",L"72 FPS source max",L"Stable 45 (game cap 45)"})add(rates,name);
         SendMessageW(modes,CB_SETCURSEL,0,0);SendMessageW(rates,CB_SETCURSEL,0,0);
         SetWindowTextW(toggle,L"Start capture");SetWindowTextW(reload,L"Refresh");
         refreshList();
@@ -132,21 +133,51 @@ struct App {
         if(index==10)return Mode::realDiagnostic;
         return index>=4?(index%2?Mode::preview:Mode::x2):Mode(index);
     }
+    std::wstring profileKey()const{
+        const int index=selected(targets)-1;
+        if(index<0||size_t(index)>=choices.size())return {};
+        winrt::handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,choices[index].pid));
+        if(!process)return {};
+        std::wstring path(32768,L'\0');DWORD size=DWORD(path.size());
+        if(!QueryFullProcessImageNameW(process.get(),0,path.data(),&size)||!size)return {};
+        path.resize(size);
+        // Stable local executable identity. Never put paths/window titles into telemetry.
+        uint64_t hash=14695981039346656037ULL;
+        for(auto c:path){if(c>=L'A'&&c<=L'Z')c+=L'a'-L'A';hash=(hash^uint64_t(c))*1099511628211ULL;}
+        return L"app_"+std::to_wstring(hash);
+    }
+    void profile(bool save){
+        auto key=profileKey();if(key.empty())return;
+        auto path=logPath("profiles41.ini");
+        const wchar_t* names[]={L"mode",L"rate",L"wgc",L"timing"};
+        HWND combos[]={modes,rates,options,timing};
+        for(unsigned i=0;i<4;++i){
+            if(save){
+                const auto value=std::to_wstring(selected(combos[i]));
+                WritePrivateProfileStringW(key.c_str(),names[i],value.c_str(),path.c_str());
+            }else{
+                const auto value=GetPrivateProfileIntW(key.c_str(),names[i],-1,path.c_str());
+                if(value<UINT(SendMessageW(combos[i],CB_GETCOUNT,0,0)))
+                    SendMessageW(combos[i],CB_SETCURSEL,value,0);
+            }
+        }
+    }
     void start(){
         if(session||disabled)return;
         int src=selected(targets)-1,dev=selected(devices),mode=selected(modes),rate=selected(rates);
         require(src>=0&&size_t(src)<choices.size()&&exists(choices[src]),"Select a visible game window. Refresh if it changed.");
-        require(dev>=0&&size_t(dev)<adapters.size()&&mode>=0&&mode<11&&rate>=0&&rate<4,"Select an adapter, mode and cap");
+        require(dev>=0&&size_t(dev)<adapters.size()&&mode>=0&&mode<11&&rate>=0&&rate<5,"Select an adapter, mode and cap");
         int option=selected(options);
         require(option>=0&&option<5,"Choose a WGC mode");
-        static constexpr unsigned caps[]={0,30,60,72};
+        static constexpr unsigned caps[]={0,30,60,72,45};
+        if(mode!=10)profile(true); // do not overwrite game settings with diagnostic mode
         auto selectedDevice=adapters[dev];
         auto run=std::make_shared<Session>(Config{choices[src],outputMode(mode),caps[rate],selectedDevice.luid,
             selectedDevice.name,bool(option&1),option>=2,selected(timing)==1,selected(timing)==2,
             selected(timing)==3,selected(timing)==4,selected(timing)>=5,option==4,
             mode==10?Scale::native:mode>=8?Scale::adaptive:mode>=6?Scale::balanced:mode>=4?Scale::half:Scale::native,
             selected(timing)>=6,selected(timing)>=7,selected(timing)>=8||mode==10,
-            mode==10||(selected(timing)==9&&mode!=3)});
+            mode==10||(selected(timing)>=9&&mode!=3),false,selected(timing)==10});
         require(RegisterHotKey(window,11,MOD_CONTROL|MOD_SHIFT|MOD_NOREPEAT,VK_F11)!=0,
                 "Ctrl + Shift + F11 is already in use. Capture did not start.");
         run->hudPlain=RegisterHotKey(window,10,MOD_NOREPEAT,VK_F10)!=0;
@@ -156,7 +187,7 @@ struct App {
             thread=std::thread([run,key=hudKey]{
                 run->protect([&]{
                     beginSessionLog(logPath("logs"));
-                    report("QWFG 1.1.0 Alpha 4.0 C hud_hotkey=",run->hudPlain?"F10":key?"Ctrl+Shift+F10":"unavailable");
+                    report("QWFG 1.1.0 Alpha 4.1 hud_hotkey=",run->hudPlain?"F10":key?"Ctrl+Shift+F10":"unavailable");
                     runSession(*run);
                 });
                 if(!run->error.empty())report("stop_error=",run->error);
@@ -186,6 +217,8 @@ struct App {
             hudKey=hudLegacy=false;
             bad=!session->error.empty();
             status=bad?std::wstring(winrt::to_hstring(session->error)):L"Stopped   /   ZIP saved under logs";
+            if(!bad&&session->cfg.mode==Mode::realDiagnostic&&last.recommendedCap)
+                status=L"Recommended game cap: "+std::to_wstring(last.recommendedCap)+L" FPS / set manually";
             disabled=session->quarantined;
             if(disabled)status=L"GPU timeout. Close and restart QWFG.";
             session.reset();controls(true);
@@ -226,13 +259,13 @@ struct App {
         fill(dc,r,bg);
         for(int i=0;i<3;i++)fill(dc,box(32+i*10,29+i*4,6,30-i*4),i==1?blue:mint);
         text(dc,box(75,16,160,54),L"QWFG",large,ink);
-        text(dc,box(234,25,220,36),L"1.1.0 Alpha 4.0 C",bold,muted);
+        text(dc,box(234,25,220,36),L"1.1.0 Alpha 4.1",bold,muted);
         text(dc,box(449,25,219,36),session?L"●   SESSION ON":L"○   IDLE",bold,session?mint:muted,DT_RIGHT);
         fill(dc,box(32,80,636,1),edge);
         text(dc,box(32,97,636,23),L"Source window",bold,muted);
         text(dc,box(32,178,636,23),L"Graphics adapter   /   same-device capture and compute",bold,muted);
         text(dc,box(32,258,388,23),L"Output mode",bold,muted);
-        text(dc,box(442,258,226,23),L"Source maximum   /   FPS",bold,muted);
+        text(dc,box(442,258,226,23),L"Source cap / profile",bold,muted);
 
         fill(dc,box(32,385,636,142),panel);
         auto cell=[&](int col,int y,const wchar_t* name,std::wstring value,COLORREF c){
@@ -276,6 +309,11 @@ struct App {
             case WM_COMMAND:
                 if(LOWORD(w)==6){if(a->session)a->stop();else a->start();}
                 if(LOWORD(w)==2&&!a->session)a->refreshList();
+                if(LOWORD(w)==1&&HIWORD(w)==CBN_SELCHANGE&&!a->session)a->profile(false);
+                if(LOWORD(w)==5&&HIWORD(w)==CBN_SELCHANGE&&!a->session){
+                    const int r=selected(a->rates);
+                    a->status=r==0?L"Dynamic: no game cap is applied.":L"Set the matching FPS limit in the game before Start.";
+                }
                 InvalidateRect(hwnd,nullptr,FALSE);return 0;
             case WM_TIMER:a->tick();return 0;
             case WM_HOTKEY:
@@ -314,13 +352,13 @@ int gui(bool test=false){
         RECT r=app.box(0,0,700,708);
         DWORD style=WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX;
         AdjustWindowRectExForDpi(&r,style,FALSE,0,app.dpi);
-        auto h=CreateWindowExW(0,wc.lpszClassName,L"QWFG 1.1.0 Alpha 4.0 C   /   External frame generation",
+        auto h=CreateWindowExW(0,wc.lpszClassName,L"QWFG 1.1.0 Alpha 4.1   /   External frame generation",
             style,CW_USEDEFAULT,CW_USEDEFAULT,r.right-r.left,r.bottom-r.top,nullptr,nullptr,wc.hInstance,&app);
         require(h!=nullptr,"Cannot open control panel");
         app.init();
         if(test){
             bool defaults=App::selected(app.targets)==0&&App::selected(app.modes)==0&&
-                App::selected(app.timing)==9&&SendMessageW(app.timing,CB_GETCOUNT,0,0)==10&&
+                App::selected(app.timing)==10&&SendMessageW(app.timing,CB_GETCOUNT,0,0)==11&&SendMessageW(app.rates,CB_GETCOUNT,0,0)==5&&
                 App::selected(app.options)==0&&SendMessageW(app.options,CB_GETCOUNT,0,0)==5&&
                 App::selected(app.rates)==0&&SendMessageW(app.modes,CB_GETCOUNT,0,0)==11&&!app.session&&
                 App::outputMode(0)==Mode::x2&&App::outputMode(4)==Mode::x2&&

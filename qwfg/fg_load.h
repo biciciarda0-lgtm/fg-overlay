@@ -19,7 +19,7 @@ struct LoadControl {
     // Alpha 2.8. Count deadline misses independently of publication.
     // Replacement/focus cancellations before the deadline are inconclusive.
     // Use ratios so that a change of source cadence also changes headroom.
-    bool observeDynamic(double gpu,double fence,double request,double budget,bool delivered,int64_t endUs,bool pipeline29=false){
+    bool observeDynamic(double gpu,double fence,double request,double budget,bool delivered,int64_t endUs,bool pipeline29=false,bool stability41=false){
         reason="none";
         if(!lastCompletion||endUs<=lastCompletion||endUs-lastCompletion>1500000){
             misses=tightJobs=sustained=hot=cool=0;
@@ -45,7 +45,13 @@ struct LoadControl {
             // Balanced processes ~2.25 times the pixels of Half. Require
             // headroom at that ratio. An isolated moderate job costs some
             // progress, while an overrun resets recovery completely.
-            if(late||pressure||request>=budget*.60)cool=0;
+            if(stability41){
+                // Queue delay is already included in request. Charge only extra shader work
+                // for moving from Half to Balanced; require sustained safe headroom.
+                if(late||request+gpu*1.25>=budget*.65||gpu>=budget*.20)cool=0;
+                else if(delivered&&request+gpu*1.25<budget*.55)++cool;
+                else cool-=std::min(4u,cool);
+            }else if(late||pressure||request>=budget*.60)cool=0;
             else if(pipeline29 ? (request+gpu*1.25<budget*.55&&fence<budget*.35&&gpu<budget*.18) :
                     (request<budget*.45&&fence<budget*.30&&gpu<budget*.18))++cool;
             else cool-=std::min(4u,cool);

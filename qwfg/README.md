@@ -1,4 +1,9 @@
-# QWFG 1.1.0 Alpha 4.0 C · Windows x64
+# QWFG 1.1.0 Alpha 4.1 · Stability test
+
+Select Stability / Alpha 4.1 (default). Use Paced WGC + Adaptive FG. Stable 30, 45 or 60 sets the QWFG source intake cap; **set the same limit inside the game**. QWFG does not change the game's renderer or driver settings. Auto retains fractional dynamic FG. 4.0 C and 3.1 remain selectable. Real diagnostic + F10 estimates a stable profile after four active one-second windows, without FG. Recommendation is based on captured cadence and display capacity, not game FPS. No game or driver settings are modified. QWFG saves its own output mode, source cap, WGC and timing preference per executable to profiles41.ini beside QWFG.exe. Games sharing an executable also share that preference.
+
+4.1 preserves bounded fractional credit across isolated short capture intervals, accounts for valid pairs during worker pressure, resets after stalls, permits optional work only inside the real deadline, and avoids counting consumed GPU results as late. Adaptive scaling recovery uses measured incremental compute headroom. Paced capture requests a fixed interval with a small margin before each refresh. Actual FPS/latency must be verified in games.
+
 
 Package C removes the mandatory half-refresh source cap (`autoCap(hz)`) in the Alpha 4.0 priority path (`priority40`) when `Auto` is selected, bounding source intake by display capacity (`hz`) while respecting explicit user caps (30, 60, 72) and preserving WGC timestamp lead validation. It defaults to `X2 real priority / 4.0 C`. Choose `X2 pipeline / Alpha 3.1` for comparison.
 Real diagnostic bypasses the source limiter and ignores the cap selector. Its logged cap

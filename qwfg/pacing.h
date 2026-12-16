@@ -73,6 +73,8 @@ struct Source {
     bool limiter29;
     bool paced31=false;
     bool uncapped=false; // diagnostic only; timestamp validation remains active
+    bool stability41=false;
+    Us displayPeriod=0;
     Us capInterval=0; // when nonzero, decouples rate-limit interval from timestamp validation interval
     unsigned fastRun=0;
     enum class Take {frame,invalid,limited};
@@ -102,7 +104,9 @@ struct Source {
         // A single short callback after a slow stream must not change policy.
         const bool fast=fastRun==4&&paced31&&limiter29&&rateInterval<=period(60)&&target&&accepted&&
                         stamp-accepted<=rateInterval*2;
-        const Us tolerance=fast?rateInterval/3:limiter29?rateInterval/6:rateInterval/12;
+        const Us tolerance=stability41&&displayPeriod>0?
+            std::max(rateInterval/6,std::min(rateInterval/3,displayPeriod/2)):
+            fast?rateInterval/3:limiter29?rateInterval/6:rateInterval/12;
         if(!uncapped && limiter29 && target && accepted && stamp-accepted<rateInterval*2/3)return Take::limited;
         if(!uncapped && target && stamp+tolerance<target)return Take::limited;
         // Only a confirmed break in accepted timestamps or a lost lease/focus
@@ -117,7 +121,8 @@ struct Source {
         bad=0;accepted=stamp;
         // Advance one whole slot even on an early acceptance. Keep only
         // 1/6 period of late credit, so a stall cannot fund a burst.
-        if(fast&&!jumped)target=std::max(target,stamp-rateInterval/6);
+        if(stability41&&!jumped&&target)target=std::max(target,stamp-rateInterval/6);
+        else if(fast&&!jumped)target=std::max(target,stamp-rateInterval/6);
         else if(!target || stamp-target>=(limiter29?rateInterval:rateInterval/2))target=stamp;
         else if(limiter29 && stamp>target && stamp-target>rateInterval/3)
             target+=std::min(stamp-target-rateInterval/3,rateInterval/8);
@@ -434,6 +439,17 @@ struct FractionalBudget {
         if(creditUs<displayPeriod)creditUs=std::min(displayPeriod*2-1,creditUs+spare);
         return creditUs>=displayPeriod;
     }
+    unsigned shortRun=0;
+    bool observe41(Us span,Us displayPeriod){
+        if(displayPeriod<=0||span<=0||span>=adaptiveMaxSpan){*this={};return false;}
+        if(span<=displayPeriod+displayPeriod/16){
+            if(++shortRun>=3){creditUs=0;shortRun=3;}
+            return false;
+        }
+        shortRun=0;
+        creditUs=std::min(displayPeriod*2-1,creditUs+std::min(span-displayPeriod,displayPeriod));
+        return creditUs>=displayPeriod;
+    }
     void consume(Us displayPeriod){
         creditUs=displayPeriod>0&&creditUs>=displayPeriod?creditUs-displayPeriod:0;
     }
@@ -481,6 +497,7 @@ struct Plan {
     FractionalBudget fractional40{};
     bool paced31=false; // configuration survives focus resets
     bool priority40=false; // configuration survives focus resets
+    bool stability41=false;
     Us lifetime()const{return a29?std::clamp<Us>(step*3/2,20000,50000):maxAge(step);}
     bool acceptsCapture()const{return !a29||!pending.id;}
     bool needsLaunchCredit()const{return !a29;}
@@ -567,7 +584,7 @@ struct Plan {
         presentAt=now;
     }
     void pressure(Us now){
-        if(++failures>=2)cool=now+std::max<Us>(100000,step*4);
+        if(++failures>=2)cool=now+(stability41?std::max<Us>(50000,step*2):std::max<Us>(100000,step*4));
     }
     Admission take(Frame f,Us now,bool workerFree){
         if(stopped||!acceptsCapture()||!f.id||f.source<=0||f.source>now+maxLead(step)||
@@ -610,12 +627,21 @@ struct Plan {
                  f.source-last.source>=adaptiveMaxSpan||
                  f.arrival-last.arrival>=adaptiveMaxSpan)){
             phase={};cadenceGuard={};mixedCadence={};guardFloor=0;
+            if(stability41){fractional40={};cadence40={};}
             retry=backoff=failures=cool=0;
             realDue=std::max(now,f.source);
             skip=Skip::sourceSlow;
             return Admission::cadence;
         }
         if(!enabled)return Admission::refresh;
+        bool slot41=false;
+        if(stability41){
+            const Us d=f.source-last.source,h=f.arrival-last.arrival;
+            if(f.trusted&&last.trusted&&f.id==last.id+1&&d>0&&d<adaptiveMaxSpan&&h>0){
+                slot41=fractional40.observe41(d,displayPeriod);
+                if(h>=d*2/3&&h<=d*3/2)cadence40.observe(std::min(d,h));
+            }else{fractional40={};cadence40={};}
+        }
         if(replacing)skip=Skip::replace;
         else if(!workerFree)skip=Skip::worker;
         else if(creditMissing&&needsLaunchCredit())skip=Skip::credit;
@@ -631,7 +657,7 @@ struct Plan {
         Us host=f.arrival-last.arrival;
         if(!f.trusted||!last.trusted)skip=Skip::clock;
         else if(f.id!=last.id+1)skip=Skip::sequence;
-        else if(priority40&&displayPeriod>0&&delta<displayPeriod+displayPeriod/16){fractional40.creditUs=0;skip=Skip::sourceFast;}
+        else if(priority40&&displayPeriod>0&&delta<displayPeriod+displayPeriod/16){if(!stability41)fractional40.creditUs=0;skip=Skip::sourceFast;}
         else if(!(priority40&&displayPeriod>0)&&delta<(adaptive?std::max(step*2/3,refreshSpan*9/10):step*2/3))skip=Skip::sourceFast;
         else if(delta>(adaptive?adaptiveMaxSpan:step*3/2))skip=Skip::sourceSlow;
         else if(host<(adaptive?delta*2/3:step/2))skip=Skip::hostFast;
@@ -649,8 +675,8 @@ struct Plan {
         // Base pacing on the source interval. Bound host lag and compressed
         // callbacks. Leave room for real even on a late or jittery tick.
         Us span=adaptive?std::min(delta,host):std::min({step,delta,host});
-        if(priority40)cadence40.observe(span);
-        if(priority40&&displayPeriod>0&&!fractional40.eligible(span,displayPeriod)){
+        if(priority40&&!stability41)cadence40.observe(span);
+        if(priority40&&displayPeriod>0&&!(stability41?slot41:fractional40.eligible(span,displayPeriod))){
             skip=Skip::sourceFast;
             return Admission::cadence;
         }
@@ -787,7 +813,7 @@ struct Plan {
             (span-std::max<Us>(draw+300,span/8)):std::min(span*3/4,step);
         const Us limit=pending.arrival+capSpan;
         targetReal=std::max(pending.source,std::min({targetReal,limit,expiry-minMidGap}));
-        if(priority40&&displayPeriod>0&&cadence40.count>=3&&
+        if(priority40&&!stability41&&displayPeriod>0&&cadence40.count>=3&&
            cadence40.jitter>displayPeriod/2&&cadence40.minSpan<refreshSpan*9/10){
             const Us jitterBound=pending.arrival+std::max<Us>(minMidGap,cadence40.minSpan-draw);
             targetReal=std::max(pending.source,std::min(targetReal,jitterBound));
@@ -798,6 +824,8 @@ struct Plan {
             targetReal=std::min(targetReal,guarded);
         }
         const Us earliest=std::max(now,lastRealPresent+minMidGap);
+        if(stability41&&span<refreshSpan*9/10)
+            cutoff=std::max(cutoff,std::min(pending.arrival+span*2/3,targetReal-minMidGap-draw));
         cutoff=std::min(cutoff,targetReal-minMidGap-draw);
         if(earliest>=cutoff){
             skip=Skip::presentPressure;decision.reason="present_pressure";
@@ -807,7 +835,7 @@ struct Plan {
         const Us center=lastRealPresent+(targetReal-lastRealPresent)/2;
         const Us due=std::clamp(center,earliest,std::max(earliest,cutoff-250));
         balancedShift=due-midDue;midDelayed=due>midDue;midDue=due;
-        const bool fast=paced31&&step<=period(60)&&span<=20000&&
+        const bool fast=paced31&&(stability41||step<=period(60))&&span<=20000&&
                         pending.source-last.source<=20000&&pending.arrival-last.arrival<=20000;
         decision.estimate=fast?budget29.fastEstimate(now):budget29.estimate(now);
         decision.slack=cutoff-now-std::max<Us>(800,decision.estimate+250);

@@ -49,7 +49,7 @@ struct Config {
     bool paced=false,trace=false,stable=false,fastBudget=false,guardedCadence=false,balancedCadence=false,stutterRecovery=false;
     bool workerPhases=false;
     Scale scale=Scale::native;
-    bool recovery27=false,dynamic28=false,pipeline29=false,priority40=false,explicitCap=false;
+    bool recovery27=false,dynamic28=false,pipeline29=false,priority40=false,explicitCap=false,stability41=false;
 };
 struct Average {
     uint64_t n=0;
@@ -115,7 +115,7 @@ struct Metrics {
     Average age,copy,flush,outputFlush,captureFlush,worker,workerSubmitted,flow,submit,backcopy,present,gap,realAge,midAge;
     SyncCounters sync{};
     Us last=0;
-    unsigned hz=0;
+    unsigned hz=0,recommendedCap=0;
 };
 struct ImageSlot {
     com_ptr<ID3D11Texture2D> tex;
@@ -572,6 +572,10 @@ struct IntervalProbe {
             auto value=api.MinUpdateInterval().count();
             before=std::to_string(value);
             if(cfg.pipeline29&&cfg.paced)target=cadence.start(cfg.cap,hz,value,true);
+            if(cfg.stability41&&cfg.paced&&cadence.enabled&&hz){
+                target=std::min<Us>(target,std::max<Us>(10000,(period(hz)-250)*10));
+                cadence.current=cadence.ceiling=target;
+            }
             if(cfg.pipeline29&&cfg.paced&&!cadence.enabled){
                 status=value<0?"invalid":"already_short_enough";
             }else if(changeInterval(cfg.paced,value,target)){
@@ -628,6 +632,8 @@ void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
     interval.readback(s.cfg.paced);
     HANDLE waits[]={s.stop.h.get(),closed->h.get(),arrived->h.get()};
     Source source(s.cfg.cap,true,s.cfg.pipeline29);
+    ProfileMeter profile;
+    if(s.cfg.stability41){source.stability41=true;source.displayPeriod=period(s.snapshot().hz?s.snapshot().hz:120);}
     source.paced31=s.cfg.pipeline29&&s.cfg.paced;
     source.uncapped=s.cfg.mode==Mode::realDiagnostic;
     if(s.cfg.priority40&&!s.cfg.explicitCap&&s.cfg.mode!=Mode::realDiagnostic){
@@ -727,6 +733,13 @@ void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
             }
         });
         priorRaw=stamp>0?stamp:0;priorArrival=active?now:0;
+        if(s.cfg.stability41&&s.cfg.mode==Mode::realDiagnostic){
+            if(!active){profile.reset();}
+            else if(decision!=Source::Take::invalid){
+                auto recommended=profile.observe(stamp,s.snapshot().hz);
+                s.count([&](Metrics& m){m.recommendedCap=recommended;});
+            }
+        }
         if(!active){source.gap();priorDequeued=0;lostFocus();}
         else hadFocus=true;
         if(decision!=Source::Take::frame){

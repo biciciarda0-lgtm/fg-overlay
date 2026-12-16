@@ -1,4 +1,4 @@
-# QWFG 1.1.0 Alpha 4.0 C · dynamic FG and QW presenter
+# QWFG 1.1.0 Alpha 4.1 · stable profiles and dynamic FG
 
 ## Alpha 4.0 Package C architecture
 - **Display-bounded source intake (`priority40` Auto)**: `Source::capInterval` decouples rate limiting (`period(hz)`) from WGC timestamp lead/age validation (`Source::interval = period(autoCap(hz))`), removing the mandatory half-refresh cap in `priority40` Auto while honoring explicit user caps (`explicitCap`) and preserving legacy/Alpha 3.1 behavior.

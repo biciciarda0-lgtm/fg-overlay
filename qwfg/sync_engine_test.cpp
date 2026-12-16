@@ -1,3 +1,4 @@
+#include "stable_profile.h"
 // SPDX-License-Identifier: MIT
 // Deterministic production-code tests for QW Sync Engine (Alpha 4.0 Package C).
 #include "sync_engine.h"
@@ -515,8 +516,54 @@ void testFractionalBudgetBounds() {
     }
 }
 
+void testStability41() {
+    // Quantized WGC: 6.944 ms then 13.888 ms then 13.888 ms.
+    // Preserve fractional opportunity through a single short interval.
+    FractionalBudget b;
+    const Us d=period(144);
+    CHECK(!b.observe41(d+d/2,d));
+    const Us prior=b.creditUs;
+    CHECK(!b.observe41(d,d)&&b.creditUs==prior);
+    CHECK(b.observe41(2*d,d));
+    b.consume(d);
+    CHECK(b.creditUs<d);
+    for(int i=0;i<3;++i)CHECK(!b.observe41(d,d));
+    CHECK(b.creditUs==0);
+    CHECK(!b.observe41(200000,d)&&b.creditUs==0);
+
+    for(unsigned cap:{30u,45u,60u}){
+        Source src(cap,true,true);src.stability41=true;src.displayPeriod=d;
+        Plan plan=make40Plan(true,cap);plan.stability41=true;
+        SyncEngine sync;
+        Us t=t0;unsigned made=0;
+        for(int i=0;i<240;++i,t+=period(cap)){
+            CHECK(src.accept(t,t)==Source::Take::frame);
+            auto a=sync.admit(plan,{src.serial,t,t},t,1,true,false);
+            if(a.decision==Admission::generate){
+                CHECK(plan.cutoff>t&&plan.realDue>plan.midDue);
+                const auto now=std::max(t+500,plan.midDue);
+                CHECK(sync.evaluate(plan,now,1,false,src.serial,0,1,false,0,0).action==Kind::mid);
+                sync.recordDraw(plan,Kind::mid,Draw::ok,now,now+100);
+                ++made;
+            }
+            CHECK(sync.evaluate(plan,plan.realDue,1,false,0,0,0,false,0,0).action==Kind::real);
+            sync.recordDraw(plan,Kind::real,Draw::ok,plan.realDue,plan.realDue+100);
+        }
+        CHECK(sync.counters.presentReal==240&&made>=230);
+    }
+    ProfileMeter meter;
+    unsigned recommended=0;
+    for(unsigned i=0;i<420;++i)recommended=meter.observe(t0+i*period(80),144);
+    CHECK(recommended==60);
+    CHECK(meter.recommendation(90)==45);
+    meter.reset();CHECK(meter.recommendation(144)==0);
+    for(unsigned i=0;i<300;++i)recommended=meter.observe(t0+i*period(50),144);
+    CHECK(recommended==45);
+}
+
 int main() {
     testFractionalBudgetBounds();
+    testStability41();
     for (unsigned fps : {30u, 60u, 72u, 80u, 90u, 120u, 144u, 240u}) {
         runRateScenario(fps, false, false);
     }

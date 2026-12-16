@@ -253,6 +253,12 @@ struct Hud {
              <<L"WGC FPS "<<fmt(sample.capture)<<L"  |  Accepted "<<fmt(sample.accepted)<<L"\n"
              <<L"GPU "<<fmt(sample.gpu)<<L" ms  |  Fence wait "<<fmt(sample.fence)<<L" ms\n"
              <<L"Game FPS N/A  |  Scanout N/A";
+        if(s.cfg.stability41){
+            if(s.cfg.mode==Mode::realDiagnostic){
+                const auto rec=s.snapshot().recommendedCap;
+                value<<L"\nProfile estimate: "<<(rec?std::to_wstring(rec)+L" FPS":L"measuring / insufficient headroom");
+            }else if(s.cfg.explicitCap)value<<L"\nSet in-game cap to "<<s.cfg.cap<<L" FPS (manual)";
+        }
         if(requested==2)value<<L"\nWorker "<<fmt(sample.submitted)<<L" ms   Copy "<<fmt(sample.copy)
             <<L" ms\nPresent "<<fmt(sample.present)<<L" ms   Credit "<<fmt(sample.credit)
             <<L" ms\nPresent gap "<<fmt(sample.gap)<<L" ms  |  Paired "<<fmt(sample.pairedPct)<<L"%"
@@ -281,7 +287,7 @@ struct Hud {
         RECT r{};
         if(FAILED(DwmGetWindowAttribute(s.cfg.target.hwnd,DWMWA_EXTENDED_FRAME_BOUNDS,&r,sizeof(r)))&&
            !GetWindowRect(s.cfg.target.hwnd,&r))return;
-        int width=std::min<int>(390,r.right-r.left),height=requested==2?445:105;
+        int width=std::min<int>(390,r.right-r.left),height=(requested==2?445:105)+(s.cfg.stability41?24:0);
         if(width<=0)return;
         int y=r.top+12;
         if(s.cfg.mode==Mode::preview)y=out.rect.bottom+8;
@@ -296,8 +302,9 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
            s.cfg.balancedCadence,s.cfg.stutterRecovery,s.cfg.recovery27,s.cfg.dynamic28,s.cfg.pipeline29);
     p.paced31=p.a29&&s.cfg.paced;
     p.priority40=s.cfg.priority40;
+    p.stability41=s.cfg.stability41;
     auto* slots=display.trace?&display.trace->phase:nullptr;
-    report("x2_timing=",s.cfg.mode==Mode::realDiagnostic?"real_diagnostic":s.cfg.priority40?"priority_alpha40":p.paced31?"pipeline_alpha31":p.a29?"pipeline_alpha30":p.a28?"dynamic_alpha28":p.a27?"recovery_alpha27":p.a23?"stutter_alpha23":p.a22?"balanced_alpha22":p.a21?"cadence_alpha21":p.a2?"adaptive_alpha2":p.stable?"stable_alpha11":p.enabled?"legacy":"off",
+    report("x2_timing=",s.cfg.mode==Mode::realDiagnostic?"real_diagnostic":s.cfg.stability41?"stability_alpha41":s.cfg.priority40?"priority_alpha40":p.paced31?"pipeline_alpha31":p.a29?"pipeline_alpha30":p.a28?"dynamic_alpha28":p.a27?"recovery_alpha27":p.a23?"stutter_alpha23":p.a22?"balanced_alpha22":p.a21?"cadence_alpha21":p.a2?"adaptive_alpha2":p.stable?"stable_alpha11":p.enabled?"legacy":"off",
            " paced31=",p.paced31," priority40=",p.priority40," explicit_cap=",s.cfg.explicitCap," recovery27=",p.a27," phase_limit_us=",p.stable?RealPhase::limit:0," physical_scanout=unknown");
     unsigned earlyProbes=0,guardClamps=0,balancedShifts=0,spikeProbes=0,boundedProbes=0;
     Real previous,current;
@@ -569,6 +576,7 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                         }
                         m.last=end;
                     });
+                    if(s.cfg.stability41&&mid){worker.cancel();ready=0;} // consumed result, no late-GPU count
                     if(mid&&display.trace&&display.trace->rows.size()<Trace::limit&&!s.newer())
                         display.trace->content.submit(g,previous->tex.get(),current->tex.get(),texture,
                             current->frame.id*2-1,nowUs());
@@ -607,6 +615,7 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
     if(p.a21)report("a21_deadline_clamps=",guardClamps);
     if(p.a22)report("a22_deadline_clamps=",guardClamps," a22_balanced_adjustments=",balancedShifts);
     if(p.a23)report("a23_spike_probes=",spikeProbes," a27_bounded_probes=",boundedProbes);
+    if(s.cfg.stability41)report("recommended_stable_cap=",s.snapshot().recommendedCap," external_game_cap=manual");
     if(end>lastReport)intervalLog(Sample(s.snapshot(),lastReportMetrics,end-lastReport),s.hud.load());
 }
 
@@ -631,12 +640,12 @@ void runSession(Session& s){
     if(s.cfg.mode==Mode::realDiagnostic)s.cfg.cap=autoCap(hz?hz:120);
     else if(automatic)s.cfg.cap=autoCap(hz?hz:120);
     s.count([&](Metrics& m){m.hz=hz;m.frameBytes=uint64_t(g.w)*g.h*4;});
-    report("QWFG 1.1.0 Alpha 4.0 C start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
+    report("QWFG 1.1.0 Alpha 4.1 start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
         " adapter=",winrt::to_string(s.cfg.adapter)," dimensions=",g.w,"x",g.h,
         " frame_payload_bytes=",uint64_t(g.w)*g.h*4," cap=",s.cfg.cap," automatic=",automatic," explicit_cap=",s.cfg.explicitCap," hz=",hz," mode=",s.cfg.mode==Mode::x2?"X2":s.cfg.mode==Mode::preview?"preview":
         s.cfg.mode==Mode::realDiagnostic?"real_diagnostic":s.cfg.mode==Mode::real?"real_only":"capture_only"," qpc_hz=",qpcFrequency()," wgc_tick_ns=100");
     logRefresh(mon);
-    report("priority40=",s.cfg.priority40," explicit_cap=",s.cfg.explicitCap," source_cap_disabled=",s.cfg.mode==Mode::realDiagnostic);
+    report("priority40=",s.cfg.priority40," explicit_cap=",s.cfg.explicitCap," source_cap_disabled=",s.cfg.mode==Mode::realDiagnostic," stability41=",s.cfg.stability41," game_cap_control=manual");
     report("trace_requested=",s.cfg.trace," worker_phases_requested=",s.cfg.workerPhases,
            " game_fps=unknown scanout=unknown");
     Worker worker(s,g);
