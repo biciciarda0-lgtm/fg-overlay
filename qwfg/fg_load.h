@@ -19,7 +19,7 @@ struct LoadControl {
     // Alpha 2.8. Count deadline misses independently of publication.
     // Replacement/focus cancellations before the deadline are inconclusive.
     // Use ratios so that a change of source cadence also changes headroom.
-    bool observeDynamic(double gpu,double fence,double request,double budget,bool delivered,int64_t endUs){
+    bool observeDynamic(double gpu,double fence,double request,double budget,bool delivered,int64_t endUs,bool pipeline29=false){
         reason="none";
         if(!lastCompletion||endUs<=lastCompletion||endUs-lastCompletion>1500000){
             misses=tightJobs=sustained=hot=cool=0;
@@ -46,7 +46,8 @@ struct LoadControl {
             // headroom at that ratio. An isolated moderate job costs some
             // progress, while an overrun resets recovery completely.
             if(late||pressure||request>=budget*.60)cool=0;
-            else if(request<budget*.45&&fence<budget*.30&&gpu<budget*.18)++cool;
+            else if(pipeline29 ? (request+gpu*1.25<budget*.55&&fence<budget*.35&&gpu<budget*.18) :
+                    (request<budget*.45&&fence<budget*.30&&gpu<budget*.18))++cool;
             else cool-=std::min(4u,cool);
             if(cool<90)return false;
             reason="recovered_headroom";
