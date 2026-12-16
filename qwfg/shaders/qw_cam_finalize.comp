@@ -121,7 +121,7 @@ void main() {
         float inlierRatio = sInliers[0] / totalValidTiles;
         float coverage = clamp(sValid[0] / float(pc.tileCount * 128u), 0.0, 1.0);
         float conf = clamp(inlierRatio * (0.4 + 0.6 * coverage), 0.0, 1.0);
-        float active = (conf >= pc.minConf && mag >= 0.25) ? 1.0 : 0.0;
-        camMotion = vec4(active > 0.5 ? cam.x : 0.0, active > 0.5 ? cam.y : 0.0, conf, active);
+        float warpActive = (conf >= pc.minConf && mag >= 0.25) ? 1.0 : 0.0;
+        camMotion = vec4(warpActive > 0.5 ? cam.x : 0.0, warpActive > 0.5 ? cam.y : 0.0, conf, warpActive);
     }
 }

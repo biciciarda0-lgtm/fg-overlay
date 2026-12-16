@@ -272,7 +272,7 @@ struct Bench {
     Texture out;
     // Distinct from the D3D input cache: a canceled upload may never have
     // been resampled. Only a previously submitted B with the exact ID hits.
-    Texture scaledInputs[2],midpoint;
+    Texture scaledInputs[2],midpoint,qwOutput;
     unsigned front=0;
     bool reduced=false;
     Scale scale=Scale::native;
@@ -332,6 +332,7 @@ struct Bench {
             release(out);
             for(auto& t:scaledInputs)release(t);
             release(midpoint);
+            release(qwOutput);
             for(auto& t:spare.inputs)release(t);
             release(spare.mid);
             if (mapped) api.vkUnmapMemory(device,host);
@@ -536,6 +537,7 @@ struct Bench {
             reinterpret_cast<PFN_vkGetDeviceProcAddr>(api.vkGetDeviceProcAddr),
             api.vkGetPhysicalDeviceMemoryProperties,shaderDir)&&qwEngine.resize(w,h);
         if(!useQwEngine)qwEngine.shutdown();
+        else texture(qwOutput,{w,h},VK_FORMAT_R8G8B8A8_UNORM,VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
         return useQwEngine;
     }
     void prepareEngine() {
@@ -668,10 +670,10 @@ struct Bench {
         return step*phases[i%ring];
     }
     VkImageLayout inputLayout()const{
-        return reduced?VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        return reduced&&!useQwEngine?VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     }
     VkImageLayout outputLayout()const{
-        return reduced?VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:VK_IMAGE_LAYOUT_GENERAL;
+        return (reduced||useQwEngine)?VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:VK_IMAGE_LAYOUT_GENERAL;
     }
     void upload() {
         auto r=region();
@@ -794,7 +796,10 @@ struct Bench {
             }else{
                 result.cam_warp_state=qw::CameraWarpState::fallback;
             }
-            require(qwEngine.synthesizePhase(cmd,prev.view,next.view,dst.view,phase),"QW synthesizePhase");
+            transition(qwOutput.desc,VK_IMAGE_LAYOUT_GENERAL);
+            require(qwEngine.synthesizePhase(cmd,prev.view,next.view,qwOutput.desc.view,phase),"QW synthesizePhase");
+            transition(qwOutput.desc,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            linearBlit(qwOutput.desc,dst);
             mark(4);
         }else if(reduced){
             auto& a=scaledInputs[front].desc;

@@ -76,7 +76,7 @@ struct SharedImage {
         mb.image=image;mb.subresourceRange=color;
         auto local=output?b.outputLayout():b.inputLayout();
         auto access=output?VK_ACCESS_TRANSFER_WRITE_BIT:
-            (b.reduced?VK_ACCESS_TRANSFER_READ_BIT:VK_ACCESS_SHADER_READ_BIT);
+            (b.reduced&&!b.useQwEngine?VK_ACCESS_TRANSFER_READ_BIT:VK_ACCESS_SHADER_READ_BIT);
         desc.layout=local;
         // D3D11 implies GENERAL externally, including the first real. Only
         // the first output is allowed to discard undefined contents.
