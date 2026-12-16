@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <optional>
+#include "budget29.h"
 
 namespace qw {
 using Us=int64_t; // QPC microseconds, including projected WGC SystemRelativeTime
@@ -417,18 +418,25 @@ struct Plan {
     RealPhase phase{};
     BudgetRecovery recovery{};
     BudgetDecision decision{};
-    bool stable,a2,a21,a22,a23,a27,a28;
+    bool stable,a2,a21,a22,a23,a27,a28,a29;
+    Budget29 budget29{};
+    Us lifetime()const{return a29?std::clamp<Us>(step*3/2,20000,50000):maxAge(step);}
+    bool acceptsCapture()const{return !a29||!pending.id;}
+    bool needsLaunchCredit()const{return !a29;}
+    bool pairMatches(Id a,Id b)const{
+        return mid&&a&&last.id==a&&pending.id==b&&b==a+1&&!afterMid;
+    }
     FrameBudget frameBudget{};
     Recovery27 recovery27{};
     CadenceGuard cadenceGuard{};
     MixedCadence mixedCadence{};
     SpikeRecovery spikeRecovery{};
     Us guardFloor=0,guardAdvance=0,balancedShift=0;
-    explicit Plan(unsigned cap,unsigned hz,bool x2,bool dynamic=false,bool a1=false,bool fast=false,bool guarded=false,bool balanced=false,bool stutter=false,bool nextRecovery=false,bool dynamicBudget=false):
+    explicit Plan(unsigned cap,unsigned hz,bool x2,bool dynamic=false,bool a1=false,bool fast=false,bool guarded=false,bool balanced=false,bool stutter=false,bool nextRecovery=false,bool dynamicBudget=false,bool pipeline=false):
         step(period(cap)),enabled(x2&&doubleRate(cap,hz)),adaptive(dynamic),
-        refreshSpan(hz?period(hz)*2:step),minMidGap(minPresentGap(hz)),stable(a1&&enabled&&dynamic),a2((fast||guarded||balanced||stutter)&&!stable&&enabled&&dynamic),a21(guarded&&a2),a22((balanced||stutter)&&a2),a23(stutter&&a2),a27(nextRecovery&&a23),a28(dynamicBudget&&a27){}
+        refreshSpan(hz?period(hz)*2:step),minMidGap(minPresentGap(hz)),stable(a1&&enabled&&dynamic),a2((fast||guarded||balanced||stutter)&&!stable&&enabled&&dynamic),a21(guarded&&a2),a22((balanced||stutter)&&a2),a23(stutter&&a2),a27(nextRecovery&&a23),a28(dynamicBudget&&a27),a29(pipeline){}
     void reset(){
-        frameBudget={};
+        budget29={};frameBudget={};
         phase={};recovery={};recovery27={};decision={};cadenceGuard={};mixedCadence={};spikeRecovery={};guardFloor=guardAdvance=balancedShift=0;last={};pending={};mid=creditMissing=afterMid=false;
         retry=cost=cool=sampleEnd=costAt=lastRealPresent=presentCost=presentAt=0;
         probeDelay=transientRetry;overBudget=recoveryProbe=false;
@@ -436,8 +444,15 @@ struct Plan {
         failures=backoff=0;midDelayed=false;
     }
     void stop(){reset();stopped=true;}
-    void sample(Us duration,Us now,Us available=0,bool published=true,Us finished=0,bool changedScale=false){
+    void sample(Us duration,Us now,Us available=0,bool published=true,Us finished=0,bool changedScale=false,RequestCost stages={}){
         if(duration<=0)return;
+        if(a29){
+            sampleEnd=finished?finished:now;
+            if(stages.total()!=duration)stages=RequestCost::split(duration,0,0,0);
+            budget29.observe(stages,available,sampleEnd,changedScale);
+            cost=budget29.estimate(now);costAt=now;
+            return;
+        }
         // Keep the real deadline, credit and fence gates unchanged. After
         // six recent low-cost samples a single spike gets one 100 ms probe;
         // uncertain or repeated overload keeps the conservative backoff.
@@ -477,6 +492,10 @@ struct Plan {
     }
     void samplePresent(Us duration,Us now){
         if(!adaptive||duration<=0)return;
+        if(a29){
+            budget29.draw.add(duration,now);
+            presentCost=budget29.present(now);presentAt=now;return;
+        }
         presentCost=now-presentAt>=presentHistoryAge?duration:std::max(duration,presentCost*3/4);
         presentAt=now;
     }
@@ -484,8 +503,8 @@ struct Plan {
         if(++failures>=2)cool=now+std::max<Us>(100000,step*4);
     }
     Admission take(Frame f,Us now,bool workerFree){
-        if(stopped||!f.id||f.source<=0||f.source>now+maxLead(step)||
-           now-f.source>=maxAge(step)||
+        if(stopped||!acceptsCapture()||!f.id||f.source<=0||f.source>now+maxLead(step)||
+           now-f.source>=lifetime()||
            f.id<=std::max(last.id,pending.id)||f.source<=std::max(last.source,pending.source))
             return Admission::stale;
         decision={};
@@ -507,7 +526,7 @@ struct Plan {
         }
         if(replacing && mid)dropMid(now);
         pending=f;mid=afterMid=false;
-        expiry=f.source+maxAge(step);
+        expiry=f.source+lifetime();
         realDue=std::max(now,f.source);
         midDue=cutoff=0;
         if(stable){
@@ -520,7 +539,7 @@ struct Plan {
         if(!enabled)return Admission::refresh;
         if(replacing)skip=Skip::replace;
         else if(!workerFree)skip=Skip::worker;
-        else if(creditMissing)skip=Skip::credit;
+        else if(creditMissing&&needsLaunchCredit())skip=Skip::credit;
         else if(retry>now)skip=Skip::retry;
         else if(now<cool)skip=Skip::cooldown;
         if(skip!=Skip::none){
@@ -554,6 +573,7 @@ struct Plan {
         midDue=anchor+span/4;
         cutoff=midDue+span/5;
         Us targetReal=stable?realDue:std::max(f.source,midDue+span/2);
+        if(a29)return scheduleOptional(now,span,targetReal);
         if((a21||a22)&&guardFloor>0){
             // Reserve time for dispatch/Present before the earliest recently
             // observed next callback. Use only fresh Present costs. Never
@@ -661,7 +681,44 @@ struct Plan {
         mid=true;
         return Admission::generate;
     }
-    // Output must own an actual credit before launching optional GPU work.
+    // B is already committed. A midpoint may occupy only the free interval
+    // before B. Later captures cannot move that interval or steal this pair.
+    Admission scheduleOptional(Us now,Us span,Us targetReal){
+        decision.present=budget29.present(now);
+        decision.age=sampleEnd?std::max<Us>(0,now-sampleEnd):-1;
+        const Us draw=decision.present?decision.present:600;
+        // Bound long or mixed input gaps. Charge the draw and spacing once
+        // against the real target. No second Present check in the estimator.
+        const Us limit=pending.arrival+std::min(span*3/4,step);
+        targetReal=std::max(pending.source,std::min({targetReal,limit,expiry-minMidGap}));
+        if(guardFloor>0){
+            const Us guarded=std::max(pending.source,pending.arrival+guardFloor-draw);
+            guardAdvance=std::max<Us>(0,targetReal-guarded);
+            targetReal=std::min(targetReal,guarded);
+        }
+        const Us earliest=std::max(now,lastRealPresent+minMidGap);
+        cutoff=std::min(cutoff,targetReal-minMidGap-draw);
+        if(earliest>=cutoff){
+            skip=Skip::presentPressure;decision.reason="present_pressure";
+            return Admission::pressure;
+        }
+        // Aim between real submissions within the original optional window.
+        const Us center=lastRealPresent+(targetReal-lastRealPresent)/2;
+        const Us due=std::clamp(center,earliest,std::max(earliest,cutoff-250));
+        balancedShift=due-midDue;midDelayed=due>midDue;midDue=due;
+        decision.estimate=budget29.estimate(now);
+        decision.slack=cutoff-now-budget29.required(now);
+        if(now<budget29.until||decision.slack<=0){
+            decision.reason=now<budget29.until?"sustained_overload":
+                            cutoff-now<=800?"window_floor":"estimate";
+            skip=Skip::budget;return Admission::budget;
+        }
+        recoveryProbe=sampleEnd&&!decision.estimate;
+        decision.reason=recoveryProbe?"retry_probe":decision.estimate?"fit":"cold";
+        mid=true;realDue=targetReal;
+        return Admission::generate;
+    }
+    // Earlier modes reserve an actual credit before launching optional work.
     // A missing credit is not an interpolation failure.
     void deferForCredit(Us now){
         if(a28)frameBudget={};
@@ -712,7 +769,14 @@ struct Plan {
             backoff=std::clamp(backoff*2,1u,8u);
             // Retry the prepared buffer without another copy or grant.
             // A short first retry leaves room inside a 120+ Hz slot.
-            retry=now+(a28?500:1000)*backoff;return;
+            if(a29){
+                // At most one retry for optional output. Leave a prepared
+                // real intact across retries until expiry or focus loss.
+                retry=now+std::clamp<Us>(minMidGap/3,400,1500)*backoff;
+                if(k==Kind::mid&&(backoff>1||retry>=cutoff))dropMid(now);
+                else if(k==Kind::real)retry=std::min(retry,expiry);
+            }else retry=now+(a28?500:1000)*backoff;
+            return;
         }
         retry=backoff=0;
         if(r==Draw::late){

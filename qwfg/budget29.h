@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+#include <algorithm>
+#include <array>
+#include <cstdint>
+
+namespace qw {
+// Microseconds. Partition one measured enqueue-to-finish interval. GPU
+// timestamps overlap the queue-to-fence span. Treat its unmeasured part
+// (queue delay, external ownership and host wake) as a residual, never as
+// a second GPU charge. Without timestamps the whole span is unclassified.
+struct RequestCost {
+    using Time=int64_t;
+    Time dispatch=0,compute=0,residual=0,host=0;
+    bool measured=false;
+    Time total()const{return dispatch+compute+residual+host;}
+    static RequestCost split(Time duration,Time dispatch,Time completion,Time gpu){
+        dispatch=std::clamp<Time>(dispatch,0,duration);
+        completion=std::clamp<Time>(completion,0,duration-dispatch);
+        const bool valid=gpu>0&&gpu<=completion;
+        return {dispatch,valid?gpu:0,completion-(valid?gpu:0),duration-dispatch-completion,valid};
+    }
+};
+
+struct Budget29 {
+    using Time=int64_t;
+    // Use complete samples instead of adding independently observed peaks.
+    // Trim at most one high tail, and only after four observations.
+    struct History {
+        std::array<Time,6> values{};
+        unsigned n=0,index=0;
+        Time last=0;
+        void add(Time value,Time at){
+            if(!last||at<last||at-last>=500000)n=index=0;
+            last=at;values[index]=value;index=(index+1)%6;n=std::min(6u,n+1);
+        }
+        Time estimate(Time now)const{
+            if(!n||now-last>=500000)return 0;
+            auto sorted=values;
+            std::sort(sorted.begin(),sorted.begin()+n);
+            return sorted[n-1-(n>=4)];
+        }
+    } request,draw;
+    // Preserve the correlation of GPU time with fence residual. The three
+    // disjoint moving averages give a floor when one stage starts drifting.
+    Time dispatch=0,completion=0,host=0;
+    Time until=0;
+    unsigned misses=0,level=0;
+    void observe(RequestCost sample,Time budget,Time end,bool changedScale){
+        if(changedScale){
+            request={};misses=level=0;until=0;return;
+        }
+        const bool cold=!request.last||end-request.last>=500000;
+        if(cold)misses=level=0;
+        auto update=[&](Time& avg,Time value){
+            // Limit a single observation's influence on the floor. Repeated
+            // slow jobs will also raise the untrimmed second-largest value.
+            avg=cold?value:(3*avg+std::min(value,avg*2+250))/4;
+        };
+        update(dispatch,sample.dispatch);
+        update(completion,sample.compute+sample.residual);
+        update(host,sample.host);
+        request.add(sample.total(),end);
+        const bool late=sample.total()>=budget;
+        misses=((misses<<1)|unsigned(late))&15u;
+        if(late&&(misses&(misses-1))){
+            // Two actual overruns in four jobs. A probe that also overruns
+            // extends the hold. Skips never count as new measurements.
+            until=end+(50000LL<<level);
+            level=std::min(3u,level+1);
+        }else if(!late){
+            until=0;
+            if(!misses)level=0;
+        }
+    }
+    Time present(Time now)const{return draw.estimate(now);}
+    Time estimate(Time now)const{
+        // After a sustained-overload hold or a smaller window, allow a
+        // bounded remeasurement. A new submission still needs real slack.
+        if(now>=until&&(until||now-request.last>=100000))return 0;
+        return std::max(request.estimate(now),dispatch+completion+host);
+    }
+    Time required(Time now)const{
+        // Single dispatch-to-publication estimate plus presenter wake slack.
+        return std::max<Time>(800,estimate(now)+250);
+    }
+};
+}
