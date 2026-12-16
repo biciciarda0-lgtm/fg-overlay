@@ -316,7 +316,7 @@ int gui(bool test=false){
         app.init();
         if(test){
             bool defaults=App::selected(app.targets)==0&&App::selected(app.modes)==0&&
-                App::selected(app.timing)==6&&SendMessageW(app.timing,CB_GETCOUNT,0,0)==7&&
+                App::selected(app.timing)==7&&SendMessageW(app.timing,CB_GETCOUNT,0,0)==8&&
                 App::selected(app.options)==0&&SendMessageW(app.options,CB_GETCOUNT,0,0)==5&&
                 App::selected(app.rates)==0&&SendMessageW(app.modes,CB_GETCOUNT,0,0)==10&&!app.session&&
                 App::outputMode(0)==Mode::x2&&App::outputMode(4)==Mode::x2&&
