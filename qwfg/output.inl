@@ -154,12 +154,12 @@ struct Output {
         hr(root->SetRoot(visual.get()),"Visual root");
         place();
     }
-    Draw draw(ID3D11Texture2D* src,Id token,Us deadline,Us& submit,Us commitUntil){
+    Draw draw(ID3D11Texture2D* src,Id token,Us deadline,Us& submit,Us commitUntil,Id epoch){
         auto fresh=[&]{
-            // Finish a real already copied when a producer races the copy.
-            // The new lease stays in the mailbox. Midpoints always yield.
-            const bool committed=s.cfg.dynamic28&&!(token&1)&&prepared==token&&nowUs()<commitUntil;
-            return s.running()&&focused(s.cfg.target)&&(committed||!s.newer())&&copyBudget(nowUs(),deadline);
+            // 2.8 protects the prepared real only. In 2.9 both copies and
+            // retries must still belong to the same active focus epoch.
+            const bool committed=!s.cfg.pipeline29&&s.cfg.dynamic28&&!(token&1)&&prepared==token&&nowUs()<commitUntil;
+            return s.running()&&focused(s.cfg.target)&&(committed||s.ticketValid(epoch))&&copyBudget(nowUs(),deadline);
         };
         auto abandonBeforeCopy=[&]{
             if(prepared!=token)s.count([](Metrics& m){++m.backAvoided;});
@@ -175,7 +175,7 @@ struct Output {
             bool copied=false;
             {
                 ContextGuard guard(mt.get(),copyTiming);
-                if(copyBudget(guard.entered,deadline)&&s.running()&&!s.newer()){
+                if(copyBudget(guard.entered,deadline)&&s.running()&&s.ticketValid(epoch)){
                     g.ctx->CopyResource(back.get(),src);
                     if(trace)trace->marker.put(g,back.get(),token);
                     copied=true;
@@ -279,9 +279,9 @@ struct Hud {
 void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
     bool show=s.cfg.mode!=Mode::captureOnly;
     Plan p(s.cfg.cap,hz,worker.gpu!=nullptr,true,s.cfg.stable,s.cfg.fastBudget,s.cfg.guardedCadence,
-           s.cfg.balancedCadence,s.cfg.stutterRecovery,s.cfg.recovery27,s.cfg.dynamic28);
+           s.cfg.balancedCadence,s.cfg.stutterRecovery,s.cfg.recovery27,s.cfg.dynamic28,s.cfg.pipeline29);
     auto* slots=display.trace?&display.trace->phase:nullptr;
-    report("x2_timing=",p.a28?"dynamic_alpha28":p.a27?"recovery_alpha27":p.a23?"stutter_alpha23":p.a22?"balanced_alpha22":p.a21?"cadence_alpha21":p.a2?"adaptive_alpha2":p.stable?"stable_alpha11":p.enabled?"legacy":"off",
+    report("x2_timing=",p.a29?"pipeline_alpha29":p.a28?"dynamic_alpha28":p.a27?"recovery_alpha27":p.a23?"stutter_alpha23":p.a22?"balanced_alpha22":p.a21?"cadence_alpha21":p.a2?"adaptive_alpha2":p.stable?"stable_alpha11":p.enabled?"legacy":"off",
            " recovery27=",p.a27," phase_limit_us=",p.stable?RealPhase::limit:0," physical_scanout=unknown");
     unsigned earlyProbes=0,guardClamps=0,balancedShifts=0,spikeProbes=0,boundedProbes=0;
     Real previous,current;
@@ -292,10 +292,16 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
     unsigned hudMode=0;
     bool active=false;
     Us validFrom=0;
+    Id epoch=s.focusEpoch.load();
     auto resetFocus=[&](){
+        if(p.a29){
+            epoch=++s.focusEpoch;
+            if(p.mid)s.count([](Metrics& m){++m.cancelFocus;});
+        }
         if(slots)slots->focus();
         display.grant.cancelWait(s);
-        worker.cancel();validFrom=nowUs();display.hide();hud.hide();p.reset();previous.reset();current.reset();s.take();
+        worker.cancel();validFrom=nowUs();display.hide();hud.hide();p.reset();previous.reset();current.reset();
+        if(p.a29)s.clearBuffer();else s.take();
         lastSuccess=0;
         s.count([](Metrics& m){m.last=0;++m.paused;++m.focusReset;});
     };
@@ -322,6 +328,7 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                 require(refresh(display.monitor)==hz,"Refresh rate changed. Restart capture");
             }
         }
+        if(p.a29&&active&&epoch!=s.focusEpoch.load()){resetFocus();active=false;}
         if(!focused(s.cfg.target)){
             if(active){resetFocus();active=false;}
             s.state(L"Paused  /  focus the selected window");
@@ -345,7 +352,9 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
             s.count([](Metrics& m){++m.idleHide;});
             s.state(L"Output hidden  /  waiting for fresh frames");
         }
-        auto next=s.take();
+        // Leave waiting leases in the bounded FIFO while a ticket owns
+        // output. Do not spin on a nonempty queue when waiting for DXGI.
+        auto next=p.acceptsCapture()?s.take():Real{};
         if(next&&!inFocusEpoch(next->frame,validFrom)){
             next.reset();s.count([](Metrics& m){++m.stale;++m.preFocus;});
         }
@@ -365,7 +374,12 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
             bool expired=admission>=p.expiry,missing=p.creditMissing;
             bool hadMid=p.mid,sentMid=p.afterMid;
             auto decision=p.take(next->frame,admission,free);
-            if(decision==Admission::generate&&!display.grant.acquire(display.latency.get())){
+            bool noLaunchCredit=false;
+            if(decision==Admission::generate)
+                noLaunchCredit=!display.grant.acquire(display.latency.get());
+            if(decision==Admission::generate&&p.creditMissing&&!noLaunchCredit)
+                display.grant.received(s,p,true);
+            if(noLaunchCredit&&p.needsLaunchCredit()){
                 p.deferForCredit(nowUs());
                 display.grant.miss(s,false);
                 decision=Admission::pressure;
@@ -379,12 +393,18 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                 auto* phases=slots?slots->begin(p,admission,decision):nullptr;
                 if(replacing)worker.cancel();
                 current=next;
-                if(decision==Admission::generate)
-                    worker.start({previous,current,p.cutoff,phases});
+                if(decision==Admission::generate){
+                    require(previous&&p.pairMatches(previous->frame.id,current->frame.id),"Invalid interpolation pair");
+                    worker.start({previous,current,p.cutoff,phases,0,epoch});
+                }
             }
             s.count([&](Metrics& m){
                 m.pendingSeen+=replacing;
                 if(decision==Admission::stale){++m.stale;m.pendingKept+=replacing;return;}
+                if(p.a29){
+                    m.schedulingDelay.add((admission-next->frame.arrival)/1e3);
+                    m.fgWithoutCredit+=noLaunchCredit;
+                }
                 if(replacing){
                     ++m.abandoned;
                     m.replaceExpired+=expired;
@@ -398,7 +418,8 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                 else if(p.skip!=Skip::none){++m.skipped;++m.skip[size_t(p.skip)];}
             });
         }
-        if(current&&!s.newer()){
+        if(current&&s.ticketValid(epoch)){
+            if(p.a29&&s.newer())s.count([](Metrics& m){++m.bufferedWaits;});
             bool wasMid=p.mid;
             Us actionTime=nowUs();
             bool earlyReject=wasMid&&completion.rejected==p.pending.id&&actionTime<p.cutoff;
@@ -407,6 +428,8 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                 if(slots)slots->drop(earlyReject?"rejected":p.creditMissing?"credit_timeout":"cutoff");
                 worker.cancel();
                 s.count([&](Metrics& m){
+                    if(earlyReject)++m.cancelReject;
+                    else ++m.cancelCutoff;
                     if(earlyReject)++m.earlyMidReject;
                     else ++m.late;
                     m.midLostCredit+=p.creditMissing;
@@ -417,16 +440,26 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                 s.count([](Metrics& m){++m.stale;++m.expiredReal;});current.reset();
             }else if(kind==Kind::mid||kind==Kind::real){
                 bool mid=kind==Kind::mid;
+                if(mid)require(previous&&p.pairMatches(previous->frame.id,current->frame.id),"Obsolete midpoint");
                 auto* texture=mid?worker.gpu->result.get():current->tex.get();
                 Us submit=0;
                 auto drawStart=nowUs();
                 auto result=display.draw(texture,current->frame.id*2-(mid?1:0),mid?p.cutoff:p.expiry,submit,
-                                         p.realDue+p.minMidGap);
+                                         p.realDue+p.minMidGap,epoch);
                 auto end=nowUs();
-                if(result==Draw::ok||result==Draw::drawing)p.samplePresent(end-drawStart,end);
+                if(result==Draw::ok||(!p.a29&&result==Draw::drawing))p.samplePresent(end-drawStart,end);
+                if(p.a29)s.count([&](Metrics& m){
+                    (mid?m.midDelay:m.realDelay).add((drawStart-(mid?p.midDue:p.realDue))/1e3);
+                });
                 if(slots)slots->draw(mid,result,submit,end,p.afterMid);
                 const bool paired=!mid&&p.afterMid;
                 p.result(kind,result,end);
+                if(p.a29&&mid&&result==Draw::drawing&&!p.mid){
+                    worker.cancel();
+                    if(slots)slots->drop("retry_limit");
+                    s.count([](Metrics& m){++m.midRetryDrops;++m.late;});
+                    continue;
+                }
                 if(result==Draw::ok){
                     lastSuccess=end;
                     auto source=mid?(current->frame.source+previous->frame.source)/2:current->frame.source;
@@ -455,17 +488,21 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                         p.enabled?L"Active  /  adaptive X2":
                         s.cfg.mode==Mode::real?L"Active  /  real only":L"Real only  /  refresh below X2 target");
                 }else if(result==Draw::late){
-                    s.count([&](Metrics& m){if(mid)++m.late;else{++m.stale;++m.lateReal;}});
+                    s.count([&](Metrics& m){if(mid){++m.late;++m.cancelLate;}else{++m.stale;++m.lateReal;}});
                     if(mid)worker.cancel();else current.reset();
                     continue;
                 }
             }
         }
+        // Event notifications coalesce. Consume any waiting successor now
+        // instead of sleeping for an event already spent on the active real.
+        if(p.a29&&p.acceptsCapture()&&s.newer())continue;
         const bool credit=p.creditMissing;
         const Us waitBegin=slots?nowUs():0;
         display.grant.wait(s,p,display.latency.get(),timer.get(),ready);
         if(slots)slots->waited(p,waitBegin,nowUs(),credit);
     }
+    if(p.a29&&p.mid)s.count([](Metrics& m){++m.cancelStop;});
     display.grant.cancelWait(s);worker.cancel();p.stop();display.hide();hud.hide();
     auto end=nowUs();
     if(p.a2)report("a2_early_probes=",earlyProbes);

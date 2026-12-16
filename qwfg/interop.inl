@@ -111,7 +111,7 @@ Us consumeOutput(ID3D11DeviceContext* ctx,ID3D11Texture2D* dst,ID3D11Texture2D* 
     if(phases)phases->outputRelease=nowUs()-releaseStart;
     return cost;
 }
-struct Job {Real a,b;Us deadline;WorkerPhases* phases=nullptr;Us enqueued=0;};
+struct Job {Real a,b;Us deadline;WorkerPhases* phases=nullptr;Us enqueued=0;Id epoch=0;};
 struct Interop {
     Bench vk;
     SharedImage input[2]{{vk},{vk}};
@@ -119,6 +119,7 @@ struct Interop {
     com_ptr<ID3D11Texture2D> result;
     InputCache cache;
     SubmitReserve reserve;
+    double lastGpuMs=0;
     com_ptr<ID3D11Multithread> mt;
     void open(Graphics& g,const Config& cfg){
         vk.open();
@@ -168,7 +169,7 @@ struct Interop {
         const Id id=job.b->frame.id;
         auto fresh=[&](Us margin){
             return pub.accepts(id)&&s.running()&&focused(s.cfg.target)&&
-                   !s.newer()&&copyBudget(nowUs(),job.deadline,margin);
+                   s.ticketValid(job.epoch)&&copyBudget(nowUs(),job.deadline,margin);
         };
         const Us remaining=s.cfg.dynamic28?reserve.margin(nowUs(),job.deadline-job.enqueued):300;
         const Us beforeCopy=std::max<Us>(500,remaining);
@@ -202,7 +203,7 @@ struct Interop {
             // The context lock itself can stall behind capture or Present.
             // Only check the clock, publication and stop here; never take a
             // session mutex or wait for a keyed mutex/GPU while holding it.
-            if(copyBudget(guard.entered,job.deadline,beforeCopy)&&pub.accepts(id)&&s.running()&&!s.newer()){
+            if(copyBudget(guard.entered,job.deadline,beforeCopy)&&pub.accepts(id)&&s.running()&&s.ticketValid(job.epoch)){
                 if(!cached)g.ctx->CopyResource(a.tex.get(),job.a->tex.get());
                 g.ctx->CopyResource(b.tex.get(),job.b->tex.get());
                 copyStart=guard.entered;
@@ -266,6 +267,7 @@ struct Interop {
         submitted=true;
         auto duration=vk.execute(a.desc,b.desc,output.desc,true,&k,Transfer::release,&transfer,true,
                                  s.cfg.dynamic28?&retire:nullptr);
+        lastGpuMs=duration.gpu_ms;
         cache.publishB(id,false);
         Us keyStart=nowUs();
         output.lock(1);
@@ -330,15 +332,16 @@ struct Worker {
     bool busy=false;
     Publication pub;
     WorkerSample observed{};
+    Id observedEpoch=0;
     // Called by the presenter under lock or after join. Only submitted
     // requests enter the estimator, including cancelled GPU work.
     void collect(Plan* plan,Us now,PhaseTrace* trace){
         if(!observed.id)return;
         if(trace)trace->completed(observed,plan&&trace->tracks(observed.id)?nowUs():0);
-        if(plan){
+        if(plan&&(!plan->a29||observedEpoch==s.focusEpoch.load())){
             if(observed.submitted)
                 plan->sample(observed.duration,now,observed.budget,
-                             observed.published,observed.finished,observed.changedScale);
+                             observed.published,observed.finished,observed.changedScale,observed.stages);
             else if(plan->a2){
                 plan->recovery={};
                 if(plan->a23)plan->spikeRecovery.clear();
@@ -394,6 +397,10 @@ struct Worker {
                 published=pub.finish(id,ok)&&ok;
                 observed={id,t+took-j.enqueued,j.deadline-j.enqueued,
                           t+took,submitted,published,changedScale};
+                observedEpoch=j.epoch;
+                if(submitted&&s.cfg.pipeline29)
+                    observed.stages=RequestCost::split(observed.duration,t-j.enqueued,
+                        Us((gpu->vk.fenceMs+gpu->vk.overlapMs)*1000),Us(gpu->lastGpuMs*1000));
                 if(j.phases){
                     j.phases->finishLag=nowUs()-observed.finished;
                     j.phases->dispatch=t-j.enqueued;

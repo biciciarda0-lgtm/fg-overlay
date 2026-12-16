@@ -79,6 +79,9 @@ struct Metrics {
     uint64_t notices=0,wakes=0,empty=0,multiple=0;
     uint64_t retained=0,leased=0,pendingQueries=0,mailboxTaken=0;
     uint64_t bufferPeak=0,coalesced=0,focusDiscard=0,intervalChanges=0,intervalErrors=0;
+    uint64_t bufferedWaits=0,fgWithoutCredit=0,midRetryDrops=0;
+    uint64_t cancelFocus=0,cancelCutoff=0,cancelReject=0,cancelLate=0,cancelStop=0;
+    Average schedulingDelay,midDelay,realDelay;
     Average mailboxAge,overwriteAge,sourceInterval,arrivalInterval;
     Average handoff,dispatch,keyIn,keyOut,queue,fence,resultHost,requestCost,requestBudget;
     uint64_t drained=0,evaluated=0,unfocused=0,focusReset=0,idleHide=0,preFocus=0;
@@ -160,6 +163,11 @@ struct Session {
         buffer.clear();
         mailboxFull.store(false,std::memory_order_release);
     }
+    // A queued successor invalidates legacy speculative work only. In 2.9
+    // the presenter owns the active lease until Present, expiry or reset.
+    bool ticketValid(Id epoch)const{
+        return cfg.pipeline29?epoch==focusEpoch.load():!newer();
+    }
     bool newer()const{return mailboxFull.load(std::memory_order_acquire);}
     template<class F> void protect(F fn){
         try{Apartment apt;fn();}
@@ -176,6 +184,12 @@ void summary(Session& s,Us start,const char* label){
     if(s.cfg.pipeline29)report("buffer_capacity=",s.buffer.capacity," buffer_peak=",m.bufferPeak,
         " buffer_coalesced=",m.coalesced," buffer_focus_discard=",m.focusDiscard,
         " wgc_adjustments=",m.intervalChanges," wgc_adjust_errors=",m.intervalErrors);
+    if(s.cfg.pipeline29)report("buffered_while_committed=",m.bufferedWaits,
+        " fg_launched_without_credit=",m.fgWithoutCredit," mid_retry_drops=",m.midRetryDrops,
+        " cancel_focus=",m.cancelFocus," cancel_cutoff=",m.cancelCutoff,
+        " cancel_rejected=",m.cancelReject," cancel_draw_late=",m.cancelLate," cancel_stop=",m.cancelStop,
+        " [n/mean/peak_ms] arrival_to_admit=",m.schedulingDelay,
+        " mid_due_to_draw=",m.midDelay," real_due_to_draw=",m.realDelay);
     report(std::fixed,std::setprecision(3),label," seconds=",seconds,
         " fg_path=",m.work.w?(m.reduced?(m.activeHalf?"half":"balanced"):"native"):"off"," work=",m.work.w,"x",m.work.h," balanced_jobs=",m.balancedJobs," half_jobs=",m.halfJobs," scale_switches=",m.scaleSwitches,
         " downscales=",m.downscales," upscales=",m.upscales,
