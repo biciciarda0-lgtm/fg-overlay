@@ -493,7 +493,7 @@ struct IntervalProbe {
             status="read_failed";
             auto value=api.MinUpdateInterval().count();
             before=std::to_string(value);
-            if(cfg.pipeline29&&cfg.paced)target=cadence.start(cfg.cap,hz,value);
+            if(cfg.pipeline29&&cfg.paced)target=cadence.start(cfg.cap,hz,value,true);
             if(cfg.pipeline29&&cfg.paced&&!cadence.enabled){
                 status=value<0?"invalid":"already_short_enough";
             }else if(changeInterval(cfg.paced,value,target)){
