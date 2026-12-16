@@ -45,6 +45,8 @@ struct SyncCounters {
     uint64_t presentReal = 0;
     uint64_t expiredReal = 0;
     uint64_t stallRecoveries = 0;
+    uint64_t lateGeneratedAllowed = 0;
+    uint64_t repeatedFrames = 0;
 };
 
 struct SyncSnapshot {
@@ -257,6 +259,9 @@ struct SyncEngine {
         }
 
         out.action = plan.action(now, effectiveReady, effectiveRejected);
+        if (plan.alpha50 && out.action == Kind::mid && now > out.snapshot.midDue) {
+            ++counters.lateGeneratedAllowed;
+        }
 
         if (out.wasMid && !plan.mid && !out.preempted) {
             out.cancelWorker = true;
@@ -267,10 +272,12 @@ struct SyncEngine {
                 out.dropReason = "rejected";
             } else if (plan.creditMissing) {
                 ++counters.dropCreditTimeout;
+                plan.lastRejectReason = GenRejectReason::noCredit;
                 out.dropKind = SyncDropKind::creditTimeout;
                 out.dropReason = "credit_timeout";
             } else {
                 ++counters.dropCutoff;
+                plan.lastRejectReason = GenRejectReason::deadlineTooTight;
                 out.dropKind = SyncDropKind::cutoff;
                 out.dropReason = "cutoff";
             }
@@ -300,7 +307,7 @@ struct SyncEngine {
             if (wasMid) ++counters.presentMid;
             else ++counters.presentReal;
         } else if (result == Draw::late) {
-            if (wasMid) ++counters.dropDrawLate;
+            if (wasMid) { ++counters.dropDrawLate; plan.lastRejectReason = GenRejectReason::deadlineTooTight; }
         } else if (wasMid && result == Draw::drawing && !plan.mid) {
             out.retryLimitDrop = true;
             ++counters.dropRetryLimit;

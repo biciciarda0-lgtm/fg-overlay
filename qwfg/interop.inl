@@ -118,7 +118,7 @@ Us consumeOutput(ID3D11DeviceContext* ctx,ID3D11Texture2D* dst,ID3D11Texture2D* 
         return true;
     });
 }
-struct Job {Real a,b;Us deadline;WorkerPhases* phases=nullptr;Us enqueued=0;Id epoch=0;};
+struct Job {Real a,b;Us deadline;WorkerPhases* phases=nullptr;Us enqueued=0;Id epoch=0;float phase=0.5f;unsigned slotIndex=0;bool allowCameraWarp=true;};
 // Only value data crosses the submit/retire boundary. The Win32 key
 // arrays, barrier context and callbacks all expire at QueueSubmit return.
 struct Flight {
@@ -130,6 +130,10 @@ struct Flight {
     Bench::Sample sample{};
     Us key=0,flush=0,context=0;
     bool reuseCanceled=false;
+    unsigned flightSlot=0;
+    bool hasFlightSlot=false;
+    float phase=0.5f;
+    unsigned slotIndex=0;
     void recordInputs(Metrics& m)const{
         m.keyIn.add(key/1e3);m.flush.add(flush/1e3);m.inputContext.add(context/1e3);
         m.inputCopies+=cached?1:2;
@@ -141,9 +145,12 @@ struct Interop {
     SharedImage input[2]{{vk},{vk}};
     SharedImage output{vk};
     com_ptr<ID3D11Texture2D> result;
+    std::array<com_ptr<ID3D11Texture2D>,3> resultRing{};
     InputCache cache;
     SubmitReserve reserve;
     double lastGpuMs=0;
+    BoundedFlightRing<3> flightRing{};
+    SubmissionTiming lastSubmission{};
     com_ptr<ID3D11Multithread> mt;
     void open(Graphics& g,const Config& cfg){
         vk.open();
@@ -166,7 +173,19 @@ struct Interop {
             (vk.reduced?VK_IMAGE_USAGE_TRANSFER_SRC_BIT:0));
         output.create(g.dev.get(),VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
         result=g.texture();
+        for(auto& rt:resultRing)rt=g.texture();
         mt=g.ctx.as<ID3D11Multithread>();
+        if(cfg.alpha50){
+            qw::QwEngineConfig qwCfg{};
+            qwCfg.multiplier=cfg.multiplier;
+            qwCfg.experimentalCameraWarp=cfg.experimentalCameraWarp;
+            if(vk.prepareQwEngine(qwCfg,logPath("shaders"))){
+                report("qw_engine_active=1 multiplier=",multiplierModeName(cfg.multiplier),
+                       " camera_warp=",cfg.experimentalCameraWarp);
+            }else{
+                report("qw_engine_init_failed=1 reason=missing_or_invalid_qw_shaders_or_device fallback=alpha41_zerofg");
+            }
+        }
         vk.prepareEngine();
         report("Vulkan=",vk.gpu.prop.deviceName," driver_raw=",vk.gpu.prop.driverVersion,
             " queue=",vk.gpu.family," timestamp_bits=",vk.gpu.bits,
@@ -252,6 +271,10 @@ struct Interop {
         flight.cached=cached;flight.privateA=privateA;flight.reuseCanceled=reuseCanceled;
         flight.key=lockCost;flight.flush=flushed-before;flight.context=copyTiming.enter;
         bool submit=fresh(remaining);
+        if(submit&&s.cfg.alpha50&&!flightRing.canAcquire()){
+            submit=false;
+            s.count([](Metrics& m){++m.gpuHolds;});
+        }
         Us releaseStart=phases?nowUs():0;
         if(!cached)a.unlock(submit?1:0);
         b.unlock(submit?1:0);
@@ -284,8 +307,19 @@ struct Interop {
             auto& j=*static_cast<Job*>(data);
             j.a.reset();j.b.reset();
         },&job};
-        flight.sample=vk.execute(a.desc,b.desc,output.desc,true,&k,Transfer::release,&transfer,true,
-                                 s.cfg.dynamic28?&retire:nullptr,s.cfg.pipeline29);
+        flight.hasFlightSlot=flightRing.tryAcquire(id,job.epoch,nowUs(),flight.flightSlot);
+        flight.phase=job.phase;
+        flight.slotIndex=job.slotIndex;
+        try{
+            flight.sample=vk.execute(a.desc,b.desc,output.desc,true,&k,Transfer::release,&transfer,true,
+                                     s.cfg.dynamic28?&retire:nullptr,s.cfg.pipeline29,job.phase,job.allowCameraWarp);
+        }catch(...){
+            if(flight.hasFlightSlot){
+                flightRing.retire(flight.flightSlot,id,job.epoch,FenceRetirementState::timedOut);
+                flight.hasFlightSlot=false;
+            }
+            throw;
+        }
         flight.releasedInputs=releasedInputs;
         // Hand off without taking the session metrics lock after submit.
         // finish accounts for these immutable inputs after retirement.
@@ -306,6 +340,10 @@ struct Interop {
         cache.publishB(id,false);
         const double completion=vk.fenceMs+(s.cfg.pipeline29?vk.overlapMs:0.);
         const double gpuMs=s.cfg.pipeline29?lastGpuMs:duration.gpu_ms;
+        if(flight.hasFlightSlot){
+            flightRing.retire(flight.flightSlot,id,job.epoch,
+                vk.uncertain?FenceRetirementState::timedOut:FenceRetirementState::waitedOk);
+        }
         Us keyStart=nowUs();
         output.lock(1);
         Us acquired=nowUs();
@@ -321,11 +359,17 @@ struct Interop {
                 // Do not acquire session/keyed locks or flush while holding it.
                 timely=copyBudget(guard.entered,job.deadline)&&pub.accepts(id)&&
                        s.running()&&s.ticketValid(job.epoch);
-                if(timely)g.ctx->CopyResource(result.get(),output.tex.get());
+                if(timely){
+                    auto* dstTex=resultRing[flight.slotIndex%3].get();
+                    g.ctx->CopyResource(dstTex,output.tex.get());
+                    if(flight.slotIndex==0)g.ctx->CopyResource(result.get(),dstTex);
+                }
                 return timely;
             });
         }else{
-            outputUs=consumeOutput(g.ctx.get(),timely?result.get():nullptr,output.tex.get(),output.mutex.get(),phases);
+            auto* dstTex=resultRing[flight.slotIndex%3].get();
+            outputUs=consumeOutput(g.ctx.get(),timely?dstTex:nullptr,output.tex.get(),output.mutex.get(),phases);
+            if(timely&&flight.slotIndex==0)g.ctx->CopyResource(result.get(),dstTex);
         }
         Us released=nowUs();
         if(phases){
@@ -350,6 +394,32 @@ struct Interop {
             if(outputUs>=0)m.outputFlush.add(outputUs/1000.);
             m.submit.add(duration.host_ms);
             if(gpuMs>0)m.flow.add(gpuMs);
+            if(vk.useQwEngine){
+                m.qwEngineActive=true;
+                m.qwEngineFailed=false;
+                if(!duration.motion_reused&&duration.motion_ms>=0.0)m.motionEst.add(duration.motion_ms);
+                if(duration.synth_ms>=0.0)m.synthesis.add(duration.synth_ms);
+                m.motionReuseHits+=duration.motion_reused;
+                m.lastPhase=flight.phase;
+                m.cameraWarpRequested=vk.qwEngine.config.experimentalCameraWarp;
+                m.cameraWarpDispatched=duration.cam_warp_dispatched;
+                m.cameraWarpState=duration.cam_warp_state;
+                m.cameraWarpFallback=duration.cam_warp_fallback;
+                if(duration.cam_warp_dispatched){
+                    ++m.camWarpDispatchedCount;
+                    if(duration.cam_reduce_ms>=0.0)m.camReduce.add(duration.cam_reduce_ms);
+                    if(duration.cam_warp_ms>=0.0)m.camWarp.add(duration.cam_warp_ms);
+                }else if(m.cameraWarpRequested){
+                    ++m.camWarpFallbackCount;
+                }
+            }else if(s.cfg.alpha50){
+                m.qwEngineActive=false;
+                m.qwEngineFailed=true;
+                m.cameraWarpRequested=s.cfg.experimentalCameraWarp;
+                m.cameraWarpDispatched=false;
+                m.cameraWarpState=s.cfg.experimentalCameraWarp?CameraWarpState::fallback:CameraWarpState::off;
+                m.cameraWarpFallback=s.cfg.experimentalCameraWarp?CameraWarpFallbackReason::unavailable:CameraWarpFallbackReason::disabled;
+            }
             m.downscales+=duration.shrinks;
             m.upscales+=vk.reduced;
             m.work=vk.work;m.activeHalf=vk.activeHalf;
@@ -359,6 +429,33 @@ struct Interop {
             }
         });
         const bool delivered=timely&&fresh();
+        lastSubmission=SubmissionTiming::fromMeasured(
+            flight.picked-job.enqueued,vk.queueMs,
+            s.cfg.pipeline29?vk.overlapMs:0.0,vk.fenceMs,gpuMs,
+            released-keyStart,vk.fenceReady,
+            vk.uncertain?FenceRetirementState::timedOut:FenceRetirementState::waitedOk);
+        if(s.cfg.alpha50){
+            const Us bdgUs=job.deadline-job.enqueued;
+            const bool qpValid=lastSubmission.gpuComputeValid&&lastSubmission.queueDelayValid&&bdgUs>0;
+            const double qp=qpValid?std::clamp(double(lastSubmission.gpuComputeUs+lastSubmission.queueDelayUs)/double(bdgUs),0.0,1.0):-1.0;
+            s.count([&](Metrics& m){
+                m.queuePressureValid=qpValid;
+                m.queuePressure=qp;
+            });
+            if(s.cfg.gpuPriorityMode!=GpuPriorityMode::normal){
+                if(auto dx=g.dev.try_as<IDXGIDevice>()){
+                    const bool ok=s.gpuPriority.applyIfNeeded(
+                        released,lastSubmission.gpuComputeValid,gpuMs,vk.fenceMs,qp,qpValid,
+                        [&](int target){return SUCCEEDED(dx->SetGPUThreadPriority(target));});
+                    if(!ok){
+                        report("gpu_priority_apply_failed=1 requested=",s.gpuPriority.requestedDxgiPriority,
+                               " applied=",s.gpuPriority.appliedDxgiPriority,
+                               " state=",gpuPriorityStateName(s.gpuPriority.appliedState));
+                    }
+                    s.count([&](Metrics& m){m.gpuPriorityState=s.gpuPriority.appliedState;});
+                }
+            }
+        }
         if(s.cfg.dynamic28)reserve.observe(Us(completion*1000),released);
         if(vk.scale!=Scale::adaptive)return delivered;
         const double request=(released-job.enqueued)/1000.,budget=(job.deadline-job.enqueued)/1000.;
@@ -392,6 +489,7 @@ struct Worker {
     WorkerSample observed{};
     Id observedEpoch=0;
     Id activeId=0,activeEpoch=0,resultId=0,resultEpoch=0;
+    unsigned activeSlot=0,resultSlot=0;
     // Called by the presenter under lock or after join. Only submitted
     // requests enter the estimator, including cancelled GPU work.
     void collect(Plan* plan,Us now,PhaseTrace* trace){
@@ -430,13 +528,15 @@ struct Worker {
     }
     struct Snapshot {
         Id ready=0,rejected=0,activeId=0,activeEpoch=0,resultId=0,resultEpoch=0;
+        unsigned activeSlot=0,resultSlot=0;
         bool busy=false,hasGpu=false;
     };
     Snapshot snapshot(Plan& plan,Us now,PhaseTrace* trace){
         std::lock_guard guard(lock);
         collect(&plan,now,trace);
-        return {pub.ready,pub.rejected,activeId,activeEpoch,resultId,resultEpoch,busy,gpu!=nullptr};
+        return {pub.ready,pub.rejected,activeId,activeEpoch,resultId,resultEpoch,activeSlot,resultSlot,busy,gpu!=nullptr};
     }
+    ID3D11Texture2D* resultTexture(unsigned slot)const{return gpu?gpu->resultRing[slot%3].get():nullptr;}
     Completion poll(Plan& plan,Us now,PhaseTrace* trace){
         std::lock_guard guard(lock);
         collect(&plan,now,trace);
@@ -445,7 +545,7 @@ struct Worker {
     void start(Job j){
         std::lock_guard guard(lock);
         require(!busy,"GPU admission invariant");
-        busy=true;activeId=j.b->frame.id;activeEpoch=j.epoch;resultId=0;resultEpoch=0;
+        busy=true;activeId=j.b->frame.id;activeEpoch=j.epoch;activeSlot=j.slotIndex;resultId=0;resultEpoch=0;resultSlot=0;
         pub.arm(activeId);j.enqueued=nowUs();job=std::move(j);request.set();
     }
     void loop(){
@@ -479,14 +579,14 @@ struct Worker {
         Us took=nowUs()-t;
         bool published=false;
         {
-            std::lock_guard guard(lock);busy=false;activeId=0;activeEpoch=0;
+            std::lock_guard guard(lock);busy=false;activeId=0;activeEpoch=0;activeSlot=0;
             const bool sameEpoch=!s.cfg.pipeline29||(j.epoch==s.focusEpoch.load()&&s.ticketValid(j.epoch));
             const bool valid=ok&&(!s.cfg.pipeline29||
                 (s.running()&&sameEpoch&&nowUs()<j.deadline));
-            const bool finished=sameEpoch&&pub.finish(id,valid);
+            const bool finished=sameEpoch&&pub.finish(id,valid,j.slotIndex);
             published=finished&&valid;
-            if(finished){resultId=id;resultEpoch=j.epoch;}
-            else{resultId=0;resultEpoch=0;}
+            if(finished){resultId=id;resultEpoch=j.epoch;resultSlot=j.slotIndex;}
+            else{resultId=0;resultEpoch=0;resultSlot=0;}
             observed={id,t+took-j.enqueued,j.deadline-j.enqueued,
                       t+took,submitted,published,changedScale};
             observedEpoch=j.epoch;

@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: MIT
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uFeatA;
+layout(set = 0, binding = 1) uniform sampler2D uFeatB;
+layout(set = 0, binding = 2) uniform sampler2D uFlow;
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D uOcclusionConf;
+// R = confidence [0..1], G = occA (forward occluded), B = occB (backward occluded), A = hudMask
+
+layout(push_constant) uniform Push {
+    uint width;
+    uint height;
+} pc;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(pc.width) || p.y >= int(pc.height)) return;
+
+    vec2 invSize = 1.0 / vec2(float(pc.width), float(pc.height));
+    vec2 uv = (vec2(p) + 0.5) * invSize;
+
+    vec4 f = texture(uFlow, uv);
+    vec2 fwd = f.rg;
+    vec2 bwd = f.ba;
+
+    vec2 uvB = clamp(uv + fwd * invSize, vec2(0.0), vec2(1.0));
+    vec2 bwdAtB = texture(uFlow, uvB).ba;
+    float fbErr = length(fwd + bwdAtB);
+
+    vec2 uvA = clamp(uv + bwd * invSize, vec2(0.0), vec2(1.0));
+    vec2 fwdAtA = texture(uFlow, uvA).rg;
+    float bfErr = length(bwd + fwdAtA);
+
+    vec4 featA = texture(uFeatA, uv);
+    float photoErr = abs(featA.r - texture(uFeatB, uvB).r);
+
+    float occA = clamp((fbErr - 1.25) / 3.0, 0.0, 1.0);
+    float occB = clamp((bfErr - 1.25) / 3.0, 0.0, 1.0);
+    float conf = clamp(1.0 - 0.5 * (occA + occB) - 1.5 * photoErr, 0.0, 1.0);
+
+    imageStore(uOcclusionConf, p, vec4(conf, occA, occB, featA.a));
+}

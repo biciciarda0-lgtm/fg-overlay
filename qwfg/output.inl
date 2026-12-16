@@ -197,9 +197,13 @@ struct Output {
         auto end=ticksNow();
         if(trace)submit=qpcUs(t,qpcFrequency());
         if(trace)trace->record(chain.get(),token,t,end,rc);
-        s.count([&](Metrics& m){m.present.add(qpcUs(end-t,qpcFrequency())/1e3);});
+        const double presentMs=qpcUs(end-t,qpcFrequency())/1e3;
+        s.count([&](Metrics& m){
+            m.present.add(presentMs);
+            m.presentBlock.add(presentMs);
+        });
         if(rc==DXGI_ERROR_WAS_STILL_DRAWING){
-            s.count([](Metrics& m){++m.drawing;});return Draw::drawing;
+            s.count([](Metrics& m){++m.drawing;++m.repeatedFrames;});return Draw::drawing;
         }
         grant.held=false;prepared=0;
         hr(rc,"Present");
@@ -260,8 +264,20 @@ struct Hud {
             }else if(s.cfg.explicitCap)value<<L"\nSet in-game cap to "<<s.cfg.cap<<L" FPS (manual)";
         }
         if(requested==2)value<<L"\nWorker "<<fmt(sample.submitted)<<L" ms   Copy "<<fmt(sample.copy)
-            <<L" ms\nPresent "<<fmt(sample.present)<<L" ms   Credit "<<fmt(sample.credit)
-            <<L" ms\nPresent gap "<<fmt(sample.gap)<<L" ms  |  Paired "<<fmt(sample.pairedPct)<<L"%"
+            <<L" ms\nPresent "<<fmt(sample.present)<<L" ms   Block "<<fmt(sample.presentBlock)
+            <<L" ms\nSubmit->Fence "<<fmt(sample.fence)<<L" ms   Credit "<<fmt(sample.credit)
+            <<L" ms\nQueue press "<<(sample.queuePressureValid?fmt(sample.queuePressure*100.0)+L"%":L"N/A")<<L"   Gen ratio "<<fmt(sample.actualGenRatio)
+            <<L"\nMult "<<sample.effectiveMultiplier<<L"x/"<<sample.requestedMultiplier<<L"x   Phase "<<fmt(sample.lastPhase)
+            <<L"   CamWarp "<<winrt::to_hstring(cameraWarpStateName(sample.cameraWarpState)).c_str()
+            <<L" ("<<winrt::to_hstring(cameraWarpFallbackName(sample.cameraWarpFallback)).c_str()<<L")"
+            <<(sample.qwEngineFailed?L"  [QW FAILED->4.1]":L"")
+            <<L"\nCamRed "<<fmt(sample.camReduceMs)<<L" ms   CamWarp "<<fmt(sample.camWarpMs)<<L" ms"
+            <<L"\nMotion "<<fmt(sample.motionEstMs)<<L" ms (reuse "<<sample.motionReuseHits
+            <<L")  Synth "<<fmt(sample.synthesisMs)<<L" ms"
+            <<L"\nGen reject "<<winrt::to_hstring(genRejectReasonName(sample.lastRejectReason)).c_str()
+            <<L"\nGPU prio "<<winrt::to_hstring(gpuPriorityStateName(sample.gpuPriorityState)).c_str()
+            <<L"   Repeated "<<sample.repeatedFrames
+            <<L"\nPresent gap "<<fmt(sample.gap)<<L" ms  |  Paired "<<fmt(sample.pairedPct)<<L"%"
             <<L"\nWGC interval "<<fmt(sample.sourceInterval)<<L" ms  |  Cap skips "<<sample.limited
             <<L"\nDrained "<<sample.extra<<L"  Invalid "<<sample.invalid<<L"  Pool busy "<<sample.busy
             <<L"\nMailbox lost "<<sample.mailbox<<L"  Copy expired "<<sample.expiredCopy
@@ -287,7 +303,7 @@ struct Hud {
         RECT r{};
         if(FAILED(DwmGetWindowAttribute(s.cfg.target.hwnd,DWMWA_EXTENDED_FRAME_BOUNDS,&r,sizeof(r)))&&
            !GetWindowRect(s.cfg.target.hwnd,&r))return;
-        int width=std::min<int>(390,r.right-r.left),height=(requested==2?445:105)+(s.cfg.stability41?24:0);
+        int width=std::min<int>(410,r.right-r.left),height=(requested==2?585:105)+(s.cfg.stability41?24:0);
         if(width<=0)return;
         int y=r.top+12;
         if(s.cfg.mode==Mode::preview)y=out.rect.bottom+8;
@@ -303,8 +319,11 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
     p.paced31=p.a29&&s.cfg.paced;
     p.priority40=s.cfg.priority40;
     p.stability41=s.cfg.stability41;
+    p.alpha50=s.cfg.alpha50;
+    p.requestedMultiplier=s.cfg.multiplier;
+    p.maxGeneratedPerInterval=maxGeneratedForMode(s.cfg.multiplier);
     auto* slots=display.trace?&display.trace->phase:nullptr;
-    report("x2_timing=",s.cfg.mode==Mode::realDiagnostic?"real_diagnostic":s.cfg.stability41?"stability_alpha41":s.cfg.priority40?"priority_alpha40":p.paced31?"pipeline_alpha31":p.a29?"pipeline_alpha30":p.a28?"dynamic_alpha28":p.a27?"recovery_alpha27":p.a23?"stutter_alpha23":p.a22?"balanced_alpha22":p.a21?"cadence_alpha21":p.a2?"adaptive_alpha2":p.stable?"stable_alpha11":p.enabled?"legacy":"off",
+    report("x2_timing=",s.cfg.mode==Mode::realDiagnostic?"real_diagnostic":s.cfg.alpha50?"adaptive_alpha50":s.cfg.stability41?"stability_alpha41":s.cfg.priority40?"priority_alpha40":p.paced31?"pipeline_alpha31":p.a29?"pipeline_alpha30":p.a28?"dynamic_alpha28":p.a27?"recovery_alpha27":p.a23?"stutter_alpha23":p.a22?"balanced_alpha22":p.a21?"cadence_alpha21":p.a2?"adaptive_alpha2":p.stable?"stable_alpha11":p.enabled?"legacy":"off",
            " paced31=",p.paced31," priority40=",p.priority40," explicit_cap=",s.cfg.explicitCap," recovery27=",p.a27," phase_limit_us=",p.stable?RealPhase::limit:0," physical_scanout=unknown");
     unsigned earlyProbes=0,guardClamps=0,balancedShifts=0,spikeProbes=0,boundedProbes=0;
     Real previous,current;
@@ -319,6 +338,15 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
     SyncEngine sync;
     auto resetFocus=[&](){
         if(s.cfg.priority40){sync.onFocusReset();s.count([&](Metrics& m){m.sync=sync.counters;});}
+        if(s.cfg.alpha50){
+            if(auto dx=g.dev.try_as<IDXGIDevice>()){
+                if(!s.gpuPriority.restore([&](int orig){return SUCCEEDED(dx->SetGPUThreadPriority(orig));})){
+                    report("gpu_priority_focus_restore_failed=1 applied=",s.gpuPriority.appliedDxgiPriority,
+                           " retries=",s.gpuPriority.restoreRetries);
+                }
+                s.count([&](Metrics& m){m.gpuPriorityState=s.gpuPriority.appliedState;});
+            }
+        }
         if(p.a29){
             epoch=++s.focusEpoch;
             if(p.mid)s.count([](Metrics& m){++m.cancelFocus;});
@@ -446,8 +474,8 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                 current=next;
                 if(decision==Admission::generate){
                     require(previous&&p.pairMatches(previous->frame.id,current->frame.id),"Invalid interpolation pair");
-                    worker.start({previous,current,p.cutoff,phases,0,epoch});
-                    if(s.cfg.priority40){ws.busy=true;ws.activeId=current->frame.id;ws.activeEpoch=epoch;ws.ready=0;ws.rejected=0;}
+                    worker.start({previous,current,p.cutoff,phases,0,epoch,p.activePhase,p.schedule50.cursor,p.cameraWarpAllowed});
+                    if(s.cfg.priority40){ws.busy=true;ws.activeId=current->frame.id;ws.activeEpoch=epoch;ws.activeSlot=p.schedule50.cursor;ws.ready=0;ws.rejected=0;}
                 }
             }
             s.count([&](Metrics& m){
@@ -479,6 +507,12 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
             });
         }
         if(current&&s.ticketValid(epoch)){
+            if(p.alpha50&&p.mid&&!s.newer()&&previous&&p.pairMatches(previous->frame.id,current->frame.id)&&
+               p.schedule50.hasActiveSlot()&&ws.hasGpu&&!ws.busy&&
+               ws.ready!=current->frame.id&&ws.rejected!=current->frame.id){
+                worker.start({previous,current,p.cutoff,nullptr,0,epoch,p.activePhase,p.schedule50.cursor,p.cameraWarpAllowed});
+                if(s.cfg.priority40){ws.busy=true;ws.activeId=current->frame.id;ws.activeEpoch=epoch;ws.activeSlot=p.schedule50.cursor;ws.ready=0;ws.rejected=0;}
+            }
             if(p.a29&&s.newer())s.count([](Metrics& m){++m.bufferedWaits;});
             bool wasMid=p.mid;
             Us actionTime=nowUs();
@@ -530,7 +564,7 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
             }else if(kind==Kind::mid||kind==Kind::real){
                 bool mid=kind==Kind::mid;
                 if(mid)require(previous&&p.pairMatches(previous->frame.id,current->frame.id),"Obsolete midpoint");
-                auto* texture=mid?worker.gpu->result.get():current->tex.get();
+                auto* texture=mid?(s.cfg.alpha50?worker.resultTexture(ws.resultSlot):worker.gpu->result.get()):current->tex.get();
                 Us submit=0;
                 auto drawStart=nowUs();
                 auto result=display.draw(texture,current->frame.id*2-(mid?1:0),mid?p.cutoff:p.expiry,submit,
@@ -564,6 +598,7 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                     auto source=mid?(current->frame.source+previous->frame.source)/2:current->frame.source;
                     s.count([&](Metrics& m){
                         if(s.cfg.priority40)m.sync=sync.counters;
+                        if(s.cfg.alpha50){m.requestedMultiplier=multiplierFactor(p.requestedMultiplier);m.effectiveMultiplier=p.effectiveMultiplier+1;m.lastPhase=p.activePhase;m.lastRejectReason=p.lastRejectReason;}
                         if(mid){++m.mid;m.midAge.add((end-source)/1e3);}
                         else{++m.real;m.paired+=paired;m.realAge.add((end-source)/1e3);}
                         if(m.last){
@@ -576,7 +611,7 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                         }
                         m.last=end;
                     });
-                    if(s.cfg.stability41&&mid){worker.cancel();ready=0;} // consumed result, no late-GPU count
+                    if((s.cfg.stability41||s.cfg.alpha50)&&mid){worker.cancel();ready=0;} // consumed result, no late-GPU count
                     if(mid&&display.trace&&display.trace->rows.size()<Trace::limit&&!s.newer())
                         display.trace->content.submit(g,previous->tex.get(),current->tex.get(),texture,
                             current->frame.id*2-1,nowUs());
@@ -631,6 +666,24 @@ void runSession(Session& s){
     require(size.Width>=64&&size.Height>=64&&size.Width<=3840&&size.Height<=2160,"Use a 64x64 to 3840x2160 SDR window");
     Graphics g;
     g.w=size.Width;g.h=size.Height;g.open(s.cfg);
+    if(auto dx=g.dev.try_as<IDXGIDevice>()){
+        INT origPrio=0;
+        if(SUCCEEDED(dx->GetGPUThreadPriority(&origPrio)))s.gpuPriority.recordOriginal(origPrio);
+    }
+    struct GpuPriorityRestorer {
+        Session& s;
+        Graphics& g;
+        ~GpuPriorityRestorer(){
+            if(!s.cfg.alpha50)return;
+            if(auto dx=g.dev.try_as<IDXGIDevice>()){
+                if(!s.gpuPriority.restore([&](int orig){return SUCCEEDED(dx->SetGPUThreadPriority(orig));})){
+                    report("gpu_priority_guard_restore_failed=1 applied=",s.gpuPriority.appliedDxgiPriority,
+                           " retries=",s.gpuPriority.restoreRetries);
+                }
+                s.count([&](Metrics& m){m.gpuPriorityState=s.gpuPriority.appliedState;});
+            }
+        }
+    } priorityGuard{s,g};
     HMONITOR mon=MonitorFromWindow(s.cfg.target.hwnd,MONITOR_DEFAULTTONEAREST);
     unsigned hz=refresh(mon);
     bool automatic=s.cfg.cap==0;
@@ -652,7 +705,11 @@ void runSession(Session& s){
     if((s.cfg.mode==Mode::x2||s.cfg.mode==Mode::preview)&&doubleRate(s.cfg.cap,hz)){
         worker.gpu=std::make_unique<Interop>();
         worker.gpu->open(g,s.cfg);
-        s.count([&](Metrics& m){m.work=worker.gpu->vk.work;m.reduced=worker.gpu->vk.reduced;m.activeHalf=worker.gpu->vk.activeHalf;});
+        s.count([&](Metrics& m){
+            m.work=worker.gpu->vk.work;m.reduced=worker.gpu->vk.reduced;m.activeHalf=worker.gpu->vk.activeHalf;
+            m.qwEngineActive=worker.gpu->vk.useQwEngine;
+            m.qwEngineFailed=s.cfg.alpha50&&!worker.gpu->vk.useQwEngine;
+        });
     }
     if(!s.running())return;
     Output display(s,g);
@@ -661,6 +718,13 @@ void runSession(Session& s){
     std::thread producer,compute,completion;
     auto finish=[&]{
         s.stop.set();display.hide();
+        if(auto dx=g.dev.try_as<IDXGIDevice>()){
+            if(!s.gpuPriority.restore([&](int orig){return SUCCEEDED(dx->SetGPUThreadPriority(orig));})){
+                report("gpu_priority_shutdown_restore_failed=1 applied=",s.gpuPriority.appliedDxgiPriority,
+                       " retries=",s.gpuPriority.restoreRetries);
+            }
+            s.count([&](Metrics& m){m.gpuPriorityState=s.gpuPriority.appliedState;});
+        }
         if(producer.joinable())producer.join();
         if(compute.joinable())compute.join();
         if(completion.joinable()){

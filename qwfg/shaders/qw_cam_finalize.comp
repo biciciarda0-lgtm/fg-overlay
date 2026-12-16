@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: MIT
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+struct TileStat {
+    vec4 sumVxVyValidTotal; // x=sumVx, y=sumVy, z=validCount, w=totalCount
+    vec4 diffAndPixels;     // x=sumAbsDiff, y=pixelCount, z=0, w=0
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer TileStatsBuffer {
+    TileStat tiles[];
+};
+
+layout(std430, set = 0, binding = 1) writeonly buffer CameraMotionBuffer {
+    vec4 camMotion; // x=camDx, y=camDy, z=camConf, w=activeFlag (1.0 or 0.0)
+    vec4 sceneInfo; // x=meanDiff, y=sceneCutFlag (1.0 or 0.0), z=0, w=0
+};
+
+layout(push_constant) uniform Push {
+    uint tileCount;
+    float minConf;
+    float maxCorrectionPx;
+    float enabled;
+    float sceneCutThreshold;
+    float outlierThresholdPx;
+} pc;
+
+shared float sSumX[256];
+shared float sSumY[256];
+shared float sValid[256];
+shared float sInliers[256];
+shared float sTotalTiles[256];
+shared float sDiff[256];
+shared float sPix[256];
+
+void reduceArrays(uint lid) {
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (lid < stride) {
+            sSumX[lid] += sSumX[lid + stride];
+            sSumY[lid] += sSumY[lid + stride];
+            sValid[lid] += sValid[lid + stride];
+            sInliers[lid] += sInliers[lid + stride];
+            sTotalTiles[lid] += sTotalTiles[lid + stride];
+            sDiff[lid] += sDiff[lid + stride];
+            sPix[lid] += sPix[lid + stride];
+        }
+        barrier();
+    }
+}
+
+void main() {
+    uint lid = gl_LocalInvocationIndex;
+
+    // Pass 1: Initial global average across all valid background tiles + scene-cut luma diff.
+    float lx = 0.0, ly = 0.0, lv = 0.0, lt = 0.0, ld = 0.0, lp = 0.0;
+    for (uint i = lid; i < pc.tileCount; i += 256u) {
+        vec4 t = tiles[i].sumVxVyValidTotal;
+        vec4 d = tiles[i].diffAndPixels;
+        ld += d.x;
+        lp += d.y;
+        if (t.z >= 16.0) { // require >= 16 valid background pixels in tile
+            lx += t.x;
+            ly += t.y;
+            lv += t.z;
+            lt += 1.0;
+        }
+    }
+    sSumX[lid] = lx;
+    sSumY[lid] = ly;
+    sValid[lid] = lv;
+    sInliers[lid] = lt;
+    sTotalTiles[lid] = lt;
+    sDiff[lid] = ld;
+    sPix[lid] = lp;
+    reduceArrays(lid);
+
+    float initMeanX = (sValid[0] > 0.0) ? (sSumX[0] / sValid[0]) : 0.0;
+    float initMeanY = (sValid[0] > 0.0) ? (sSumY[0] / sValid[0]) : 0.0;
+    float totalValidTiles = max(sTotalTiles[0], 1.0);
+    float meanDiff = (sPix[0] > 0.0) ? (sDiff[0] / sPix[0]) : 0.0;
+    bool isSceneCut = (meanDiff >= pc.sceneCutThreshold);
+    barrier();
+
+    // Pass 2: Outlier rejection (IRLS) — reject tiles dominated by independently moving objects.
+    lx = 0.0; ly = 0.0; lv = 0.0;
+    float inlierTiles = 0.0;
+    for (uint i = lid; i < pc.tileCount; i += 256u) {
+        vec4 t = tiles[i].sumVxVyValidTotal;
+        if (t.z >= 16.0) {
+            vec2 tileMean = t.xy / t.z;
+            float dist = length(tileMean - vec2(initMeanX, initMeanY));
+            if (dist <= pc.outlierThresholdPx) {
+                lx += t.x;
+                ly += t.y;
+                lv += t.z;
+                inlierTiles += 1.0;
+            }
+        }
+    }
+    sSumX[lid] = lx;
+    sSumY[lid] = ly;
+    sValid[lid] = lv;
+    sInliers[lid] = inlierTiles;
+    sTotalTiles[lid] = 0.0;
+    sDiff[lid] = 0.0;
+    sPix[lid] = 0.0;
+    reduceArrays(lid);
+
+    if (lid == 0u) {
+        sceneInfo = vec4(meanDiff, isSceneCut ? 1.0 : 0.0, 0.0, 0.0);
+        if (pc.enabled < 0.5 || isSceneCut || pc.tileCount == 0u || sValid[0] < 64.0) {
+            camMotion = vec4(0.0, 0.0, 0.0, 0.0);
+            return;
+        }
+        vec2 cam = vec2(sSumX[0], sSumY[0]) / sValid[0];
+        float mag = length(cam);
+        if (mag > pc.maxCorrectionPx && mag > 1e-4) {
+            cam *= pc.maxCorrectionPx / mag;
+        }
+        float inlierRatio = sInliers[0] / totalValidTiles;
+        float coverage = clamp(sValid[0] / float(pc.tileCount * 128u), 0.0, 1.0);
+        float conf = clamp(inlierRatio * (0.4 + 0.6 * coverage), 0.0, 1.0);
+        float active = (conf >= pc.minConf && mag >= 0.25) ? 1.0 : 0.0;
+        camMotion = vec4(active > 0.5 ? cam.x : 0.0, active > 0.5 ? cam.y : 0.0, conf, active);
+    }
+}

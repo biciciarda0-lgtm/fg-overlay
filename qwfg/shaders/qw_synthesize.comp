@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: MIT
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uFrameA;
+layout(set = 0, binding = 1) uniform sampler2D uFrameB;
+layout(set = 0, binding = 2) uniform sampler2D uFlow;
+layout(set = 0, binding = 3) uniform sampler2D uOccConf;
+layout(set = 0, binding = 4, rgba8) uniform writeonly image2D uSynth;
+
+layout(std430, set = 0, binding = 5) readonly buffer CameraMotionBuffer {
+    vec4 camMotion; // x=camDx, y=camDy, z=camConf, w=activeFlag
+    vec4 sceneInfo; // x=meanDiff, y=sceneCutFlag
+};
+
+layout(push_constant) uniform Push {
+    uint width;
+    uint height;
+    float phase;      // arbitrary phase t in (0, 1)
+    float flowScale;  // flow pixel scale from flow resolution to full resolution
+    uint sceneCut;
+    float maxCorrectionPx;
+} pc;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(pc.width) || p.y >= int(pc.height)) return;
+
+    vec2 invSize = 1.0 / vec2(float(pc.width), float(pc.height));
+    vec2 uv = (vec2(p) + 0.5) * invSize;
+
+    vec4 oc = texture(uOccConf, uv);
+    float conf = oc.r;
+    float occA = oc.g;
+    float occB = oc.b;
+    float hud = oc.a;
+
+    // Static HUD or scene-cut fallback: never apply camera warp or optical warp.
+    if (hud > 0.5) {
+        vec4 a = texture(uFrameA, uv);
+        vec4 b = texture(uFrameB, uv);
+        imageStore(uSynth, p, mix(a, b, pc.phase));
+        return;
+    }
+    if (pc.sceneCut != 0u || sceneInfo.y > 0.5) {
+        vec4 src = (pc.phase < 0.5) ? texture(uFrameA, uv) : texture(uFrameB, uv);
+        imageStore(uSynth, p, src);
+        return;
+    }
+
+    vec4 flow = texture(uFlow, uv) * pc.flowScale;
+
+    // Phase-dependent, bounded camera compensation for unreliable background/border regions.
+    // Avoids double compensation by convexly blending flow toward camMotion rather than adding.
+    vec2 fwdFull = flow.rg;
+    vec2 bwdFull = flow.ba;
+    if (camMotion.w > 0.5 && conf < 0.70) {
+        vec2 cam = camMotion.xy;
+        float mag = length(cam);
+        if (mag > pc.maxCorrectionPx && mag > 1e-4) {
+            cam *= pc.maxCorrectionPx / mag;
+        }
+        vec2 borderDist = min(uv, 1.0 - uv);
+        float edgeFade = clamp(min(borderDist.x, borderDist.y) / 0.03, 0.0, 1.0);
+        float wCam = camMotion.z * (1.0 - conf) * edgeFade * 0.35;
+        fwdFull = mix(fwdFull, cam, wCam);
+        bwdFull = mix(bwdFull, -cam, wCam);
+    }
+
+    vec2 uvFromA = clamp(uv - fwdFull * pc.phase * invSize, vec2(0.0), vec2(1.0));
+    vec2 uvFromB = clamp(uv - bwdFull * (1.0 - pc.phase) * invSize, vec2(0.0), vec2(1.0));
+
+    vec4 colA = texture(uFrameA, uvFromA);
+    vec4 colB = texture(uFrameB, uvFromB);
+
+    // Occlusion-aware bidirectional weights.
+    float wA = (1.0 - pc.phase) * (1.0 - 0.85 * occA);
+    float wB = pc.phase * (1.0 - 0.85 * occB);
+    float wSum = wA + wB;
+    vec4 blended = (wSum > 1e-4) ? (wA * colA + wB * colB) / wSum : mix(colA, colB, pc.phase);
+
+    // Confidence-blended fallback toward crisp endpoint when motion is unreliable.
+    vec4 endpoint = mix(texture(uFrameA, uv), texture(uFrameB, uv), pc.phase);
+    vec4 outCol = mix(endpoint, blended, clamp(conf + 0.25, 0.0, 1.0));
+    imageStore(uSynth, p, outCol);
+}

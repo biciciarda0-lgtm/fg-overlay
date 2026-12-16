@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: MIT
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uFeatA;
+layout(set = 0, binding = 1) uniform sampler2D uFeatB;
+layout(set = 0, binding = 2) uniform sampler2D uCoarseFlow; // RG = fwd, BA = bwd (ignored on coarsest)
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D uOutFlow;
+
+layout(push_constant) uniform Push {
+    uint width;
+    uint height;
+    int searchRadius;
+    uint hasCoarse;
+} pc;
+
+float blockSad(vec2 uvA, vec2 uvB, vec2 invSize) {
+    float err = 0.0;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            vec2 off = vec2(float(dx), float(dy)) * invSize;
+            vec3 a = texture(uFeatA, uvA + off).rgb;
+            vec3 b = texture(uFeatB, uvB + off).rgb;
+            err += abs(a.x - b.x) + 0.35 * (abs(a.y - b.y) + abs(a.z - b.z));
+        }
+    }
+    return err;
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(pc.width) || p.y >= int(pc.height)) return;
+
+    vec2 invSize = 1.0 / vec2(float(pc.width), float(pc.height));
+    vec2 uv = (vec2(p) + 0.5) * invSize;
+
+    vec2 baseFwd = vec2(0.0);
+    vec2 baseBwd = vec2(0.0);
+    if (pc.hasCoarse != 0u) {
+        vec4 c = texture(uCoarseFlow, uv);
+        baseFwd = c.rg * 2.0;
+        baseBwd = c.ba * 2.0;
+    }
+
+    vec2 bestFwd = baseFwd;
+    float bestFwdErr = 1e9;
+    vec2 bestBwd = baseBwd;
+    float bestBwdErr = 1e9;
+
+    int r = pc.searchRadius;
+    for (int dy = -r; dy <= r; ++dy) {
+        for (int dx = -r; dx <= r; ++dx) {
+            vec2 candFwd = baseFwd + vec2(float(dx), float(dy));
+            float ef = blockSad(uv, clamp(uv + candFwd * invSize, vec2(0.0), vec2(1.0)), invSize);
+            ef += 0.0008 * dot(candFwd, candFwd);
+            if (ef < bestFwdErr) {
+                bestFwdErr = ef;
+                bestFwd = candFwd;
+            }
+
+            vec2 candBwd = baseBwd + vec2(float(dx), float(dy));
+            float eb = blockSad(clamp(uv + candBwd * invSize, vec2(0.0), vec2(1.0)), uv, invSize);
+            eb += 0.0008 * dot(candBwd, candBwd);
+            if (eb < bestBwdErr) {
+                bestBwdErr = eb;
+                bestBwd = candBwd;
+            }
+        }
+    }
+
+    imageStore(uOutFlow, p, vec4(bestFwd, bestBwd));
+}

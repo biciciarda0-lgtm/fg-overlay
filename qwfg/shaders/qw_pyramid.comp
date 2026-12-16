@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: MIT
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uSrc;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D uDst;
+
+layout(push_constant) uniform Push {
+    uint dstWidth;
+    uint dstHeight;
+} pc;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(pc.dstWidth) || p.y >= int(pc.dstHeight)) return;
+
+    vec2 invDst = 1.0 / vec2(float(pc.dstWidth), float(pc.dstHeight));
+    vec2 uv = (vec2(p) + 0.5) * invDst;
+    vec2 d = 0.25 * invDst;
+
+    vec4 s0 = texture(uSrc, uv + vec2(-d.x, -d.y));
+    vec4 s1 = texture(uSrc, uv + vec2( d.x, -d.y));
+    vec4 s2 = texture(uSrc, uv + vec2(-d.x,  d.y));
+    vec4 s3 = texture(uSrc, uv + vec2( d.x,  d.y));
+
+    vec4 avg = 0.25 * (s0 + s1 + s2 + s3);
+    avg.a = max(max(s0.a, s1.a), max(s2.a, s3.a));
+    imageStore(uDst, p, avg);
+}

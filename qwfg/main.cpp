@@ -52,6 +52,9 @@
 #include "session_zip.h"
 #include "real_audit.h"
 #include "sync_engine.h"
+#include "gpu_scheduling.h"
+#include "gpu_sync.h"
+#include "qw_vulkan_backend.h"
 #include "stable_profile.h"
 namespace {
 using namespace std::string_view_literals;
@@ -293,7 +296,8 @@ struct Bench {
         std::swap(work,spare.size);std::swap(front,spare.front);
         activeHalf=half;
     }
-    unsigned queryCount()const{return reduced?4:2;}
+    static constexpr unsigned kMaxQueries=8;
+    unsigned queryCount()const{return useQwEngine?5:reduced?4:2;}
     void configure(unsigned width,unsigned height,Scale kind){
         w=width;h=height;scale=kind;reduced=kind!=Scale::native;activeHalf=kind==Scale::half;
         work=!reduced?WorkSize{w,h}:activeHalf?reducedSize(w,h):balancedSize(w,h);
@@ -315,6 +319,8 @@ struct Bench {
 
     ~Bench() {
         if (device) {
+            if (!uncertain && api.vkDeviceWaitIdle) api.vkDeviceWaitIdle(device);
+            qwEngine.shutdown();
             if (pool) api.vkDestroyCommandPool(device,pool,nullptr);
             engine.reset();spare.engine.reset();
             auto release=[&](Texture& t){
@@ -502,7 +508,7 @@ struct Bench {
         check(api.vkCreateFence(device,&fi,nullptr,&fence),"CreateFence");
         if (gpu.bits && gpu.prop.limits.timestampPeriod>0) {
             VkQueryPoolCreateInfo query{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
-            query.queryType=VK_QUERY_TYPE_TIMESTAMP; query.queryCount=queryCount();
+            query.queryType=VK_QUERY_TYPE_TIMESTAMP; query.queryCount=kMaxQueries;
             check(api.vkCreateQueryPool(device,&query,nullptr,&queries),"CreateQueryPool");
         }
     }
@@ -521,6 +527,16 @@ struct Bench {
         for(auto& t:frames)texture(t,{w,h},format,base|(reduced?VK_IMAGE_USAGE_TRANSFER_SRC_BIT:0));
         texture(out,{w,h},format,base|VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
         prepareEngine();
+    }
+    qw::QwVulkanEngine qwEngine;
+    bool useQwEngine=false;
+    bool prepareQwEngine(const qw::QwEngineConfig& qwCfg,const std::filesystem::path& shaderDir){
+        qwEngine.config=qwCfg;
+        useQwEngine=qwEngine.initialize(gpu.id,device,
+            reinterpret_cast<PFN_vkGetDeviceProcAddr>(api.vkGetDeviceProcAddr),
+            api.vkGetPhysicalDeviceMemoryProperties,shaderDir)&&qwEngine.resize(w,h);
+        if(!useQwEngine)qwEngine.shutdown();
+        return useQwEngine;
     }
     void prepareEngine() {
         preparePath(engine,scaledInputs,midpoint,work);
@@ -721,7 +737,12 @@ struct Bench {
     }
     struct Sample {
         double gpu_ms{},host_ms{},down{},core{},up{};
-        unsigned shrinks{};
+        double motion_ms=-1.0,synth_ms=-1.0,cam_reduce_ms=-1.0,cam_warp_ms=-1.0;
+        unsigned shrinks=0,query_count=0;
+        bool motion_reused=false,cam_warp_dispatched=false;
+        qw::CameraWarpState cam_warp_state=qw::CameraWarpState::off;
+        qw::CameraWarpFallbackReason cam_warp_fallback=qw::CameraWarpFallbackReason::disabled;
+        float phase=0.5f;
     };
     Sample pair(unsigned a,unsigned b,uint64_t sequence,bool measure=false) {
         auto prev=frames[a].desc, next=frames[b].desc;
@@ -737,7 +758,7 @@ struct Bench {
     }
     Sample execute(const zerofg::Image& prev,const zerofg::Image& next,const zerofg::Image& dst,
                    bool measure,const void* keys=nullptr,void (*release)(void*)=nullptr,void* context=nullptr,
-                   bool scratchOrdered=false,const QueuedWork* workWhileQueued=nullptr,bool defer=false){
+                   bool scratchOrdered=false,const QueuedWork* workWhileQueued=nullptr,bool defer=false,float phase=0.5f,bool allowCameraWarp=true){
         // Both live and offline records have the same device memory dependency.
         // Imported-image ownership and host fence completion do not cover the
         // engine's private pyramid, flow history and indirect scratch buffers.
@@ -747,28 +768,47 @@ struct Bench {
             api.vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                                      0,1,&reuse,0,nullptr,0,nullptr);
         }
-        const bool stamps=queries && measure;
+        const unsigned nq=queryCount();
+        const bool stamps=queries && measure && nq<=kMaxQueries;
         if (stamps) {
-            api.vkCmdResetQueryPool(cmd,queries,0,queryCount());
+            api.vkCmdResetQueryPool(cmd,queries,0,nq);
             api.vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,queries,0);
         }
         Sample result;
+        result.query_count=stamps?nq:0;
         auto mark=[&](unsigned i){
-            if(stamps)api.vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,queries,i);
+            if(stamps && i<nq)api.vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,queries,i);
         };
-        if(reduced){
+        result.phase=phase;
+        if(useQwEngine&&qwEngine.isAvailable()){
+            const uint64_t prevHits=qwEngine.motionReuseHits;
+            qw::QwTimestampHook tsHook{stamps?queries:VK_NULL_HANDLE,stamps?api.vkCmdWriteTimestamp:nullptr,1};
+            require(qwEngine.preparePair(cmd,prev.view,next.view,prev.sequence,next.sequence,allowCameraWarp,&tsHook),"QW preparePair");
+            result.motion_reused=(qwEngine.motionReuseHits>prevHits);
+            result.cam_warp_dispatched=qwEngine.lastCameraWarpDispatched;
+            result.cam_warp_fallback=qwEngine.lastCameraWarpFallback;
+            if(!qwEngine.config.experimentalCameraWarp){
+                result.cam_warp_state=qw::CameraWarpState::off;
+            }else if(qwEngine.lastCameraWarpDispatched){
+                result.cam_warp_state=qw::CameraWarpState::dispatched;
+            }else{
+                result.cam_warp_state=qw::CameraWarpState::fallback;
+            }
+            require(qwEngine.synthesizePhase(cmd,prev.view,next.view,dst.view,phase),"QW synthesizePhase");
+            mark(4);
+        }else if(reduced){
             auto& a=scaledInputs[front].desc;
             auto& b=scaledInputs[front^1].desc;
             auto& mid=midpoint.desc;
             result.shrinks=prepareInputs(prev,next);
             mark(1);
-            check(engine->Interpolate(cmd,0,a,b,0.5f,mid),"Reduced Interpolate");
+            check(engine->Interpolate(cmd,0,a,b,phase,mid),"Reduced Interpolate");
             mark(2);
             transition(mid,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
             linearBlit(mid,dst);
             mark(3);
         }else{
-            check(engine->Interpolate(cmd,0,prev,next,0.5f,dst),"Interpolate");
+            check(engine->Interpolate(cmd,0,prev,next,phase,dst),"Interpolate");
             mark(1);
         }
         if(release)release(context);
@@ -783,17 +823,30 @@ struct Bench {
     }
     Sample finishSample(Sample result,bool stamps){
         if(reduced)front^=1;
-        if(stamps){
-            // Missing timestamps are unknown, not a measurement from a prior job.
+        if(stamps && result.query_count>=2 && result.query_count<=kMaxQueries){
+            // Missing or unavailable timestamps remain unknown (-1.0 for QW stages, 0 for total).
             result.gpu_ms=result.down=result.core=result.up=0;
-            uint64_t ticks[4]{};
-            auto rc=api.vkGetQueryPoolResults(device,queries,0,queryCount(),sizeof(ticks),ticks,sizeof(uint64_t),VK_QUERY_RESULT_64_BIT);
+            result.motion_ms=result.synth_ms=result.cam_reduce_ms=result.cam_warp_ms=-1.0;
+            uint64_t ticks[kMaxQueries*2]{};
+            auto rc=api.vkGetQueryPoolResults(device,queries,0,result.query_count,sizeof(ticks),ticks,sizeof(uint64_t)*2,
+                VK_QUERY_RESULT_64_BIT|VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
             if(rc==VK_SUCCESS){
-                auto ms=[&](unsigned a,unsigned b){
-                    return elapsed(ticks[a],ticks[b],gpu.bits,gpu.prop.limits.timestampPeriod,result.host_ms);
-                };
-                result.gpu_ms=ms(0,queryCount()-1);
-                if(reduced){result.down=ms(0,1);result.core=ms(1,2);result.up=ms(2,3);}
+                bool allAvail=true;
+                for(unsigned i=0;i<result.query_count;++i)if(ticks[i*2+1]==0){allAvail=false;break;}
+                if(allAvail){
+                    auto ms=[&](unsigned a,unsigned b){
+                        return elapsed(ticks[a*2],ticks[b*2],gpu.bits,gpu.prop.limits.timestampPeriod,result.host_ms);
+                    };
+                    result.gpu_ms=ms(0,result.query_count-1);
+                    if(useQwEngine&&qwEngine.isAvailable()&&result.query_count>=5){
+                        if(!result.motion_reused)result.motion_ms=ms(0,1);
+                        if(result.cam_warp_dispatched){
+                            result.cam_reduce_ms=ms(1,2);
+                            result.cam_warp_ms=ms(2,3);
+                        }
+                        result.synth_ms=ms(3,4);
+                    }else if(reduced&&result.query_count>=4){result.down=ms(0,1);result.core=ms(1,2);result.up=ms(2,3);}
+                }
             }else if(rc!=VK_NOT_READY)check(rc,"GetQueryPoolResults");
         }
         return result;

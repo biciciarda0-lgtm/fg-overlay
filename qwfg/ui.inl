@@ -6,10 +6,10 @@ constexpr COLORREF ink=RGB(233,244,247),muted=RGB(160,184,196),mint=RGB(99,232,1
 constexpr COLORREF amber=RGB(255,183,114),blue=RGB(126,192,255);
 }
 struct App {
-    HWND window{},targets{},devices{},modes{},rates{},options{},timing{},toggle{},reload{};
+    HWND window{},targets{},devices{},modes{},rates{},options{},timing{},camWarp{},toggle{},reload{};
     int dpi=96;
     HFONT normal{},bold{},large{},numbers{};
-    HBRUSH brush=CreateSolidBrush(skin::panel);
+    HBRUSH brush=CreateSolidBrush(skin::panel),bgBrush=CreateSolidBrush(skin::bg);
     std::vector<Target> choices;
     struct Device {std::wstring name;LUID luid;};
     std::vector<Device> adapters;
@@ -22,7 +22,7 @@ struct App {
         if(session)session->stop.set();
         if(thread.joinable())thread.join();
         for(auto f:{normal,bold,large,numbers})if(f)DeleteObject(f);
-        DeleteObject(brush);
+        DeleteObject(brush);DeleteObject(bgBrush);
     }
     int px(int n)const{return MulDiv(n,dpi,96);}
     RECT box(int x,int y,int w,int h)const{return {px(x),px(y),px(x+w),px(y+h)};}
@@ -107,21 +107,28 @@ struct App {
         add(timing,L"X2 pipeline / Alpha 3.1");
         add(timing,L"X2 real priority / 4.0 C");
         add(timing,L"Stability / Alpha 4.1");
-        SendMessageW(timing,CB_SETCURSEL,10,0);
-        toggle=control(6,32,601,636,51,true);
+        add(timing,L"Adaptive / Alpha 5.0");
+        SendMessageW(timing,CB_SETCURSEL,11,0);
+        camWarp=CreateWindowExW(0,L"BUTTON",L"Camera Warp (Experimental)  \x2014  global motion compensation (off by default)",
+            WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_AUTOCHECKBOX,px(32),px(384),px(636),px(24),
+            window,reinterpret_cast<HMENU>(INT_PTR(9)),GetModuleHandleW(nullptr),nullptr);
+        require(camWarp!=nullptr,"Checkbox creation failed");
+        SendMessageW(camWarp,WM_SETFONT,WPARAM(normal),TRUE);
+        SendMessageW(camWarp,BM_SETCHECK,BST_UNCHECKED,0);
+        toggle=control(6,32,628,636,51,true);
         for(auto name:{L"X2   /   Game overlay   /   Native",L"X2   /   Corner preview   /   Native",
                        L"Real only   /   Game overlay",L"Capture only   /   No output",
                        L"X2   /   Game overlay   /   Half FG",L"X2   /   Corner preview   /   Half FG",
                        L"X2   /   Game overlay   /   Balanced 75%",L"X2   /   Corner preview   /   Balanced 75%",
                        L"X2   /   Game overlay   /   Adaptive FG",L"X2   /   Corner preview   /   Adaptive FG",L"Real diagnostic / No FG source cap"})add(modes,name);
-        for(auto name:{L"Auto   /   Dynamic X2",L"Stable 30 (game cap 30)",L"Stable 60 (game cap 60)",L"72 FPS source max",L"Stable 45 (game cap 45)"})add(rates,name);
+        for(auto name:{L"Dynamic 2x (Default)",L"Dynamic 3x (Experimental)",L"Dynamic 4x (Experimental)"})add(rates,name);
         SendMessageW(modes,CB_SETCURSEL,0,0);SendMessageW(rates,CB_SETCURSEL,0,0);
         SetWindowTextW(toggle,L"Start capture");SetWindowTextW(reload,L"Refresh");
         refreshList();
         require(SetTimer(window,1,350,nullptr)!=0,"UI timer");
     }
     void controls(bool enable){
-        for(auto w:{targets,devices,modes,rates,options,timing,reload})EnableWindow(w,enable);
+        for(auto w:{targets,devices,modes,rates,options,timing,camWarp,reload})EnableWindow(w,enable);
         SetWindowTextW(toggle,enable?L"Start capture":L"Stop capture   ·   Ctrl + Shift + F11");
         EnableWindow(toggle,!disabled);
         InvalidateRect(window,nullptr,FALSE);
@@ -157,27 +164,37 @@ struct App {
                 WritePrivateProfileStringW(key.c_str(),names[i],value.c_str(),path.c_str());
             }else{
                 const auto value=GetPrivateProfileIntW(key.c_str(),names[i],-1,path.c_str());
-                if(value<UINT(SendMessageW(combos[i],CB_GETCOUNT,0,0)))
-                    SendMessageW(combos[i],CB_SETCURSEL,value,0);
+                const auto count=UINT(SendMessageW(combos[i],CB_GETCOUNT,0,0));
+                if(value<count)SendMessageW(combos[i],CB_SETCURSEL,value,0);
+                else if(i==1&&value!=UINT(-1))SendMessageW(combos[i],CB_SETCURSEL,0,0); // Alpha 4.1 Stable 30/45/60 -> Dynamic 2x
             }
+        }
+        if(save){
+            const auto cw=SendMessageW(camWarp,BM_GETCHECK,0,0)==BST_CHECKED?L"1":L"0";
+            WritePrivateProfileStringW(key.c_str(),L"cam_warp",cw,path.c_str());
+        }else{
+            const auto cw=GetPrivateProfileIntW(key.c_str(),L"cam_warp",0,path.c_str());
+            SendMessageW(camWarp,BM_SETCHECK,cw==1?BST_CHECKED:BST_UNCHECKED,0);
         }
     }
     void start(){
         if(session||disabled)return;
         int src=selected(targets)-1,dev=selected(devices),mode=selected(modes),rate=selected(rates);
         require(src>=0&&size_t(src)<choices.size()&&exists(choices[src]),"Select a visible game window. Refresh if it changed.");
-        require(dev>=0&&size_t(dev)<adapters.size()&&mode>=0&&mode<11&&rate>=0&&rate<5,"Select an adapter, mode and cap");
+        require(dev>=0&&size_t(dev)<adapters.size()&&mode>=0&&mode<11&&rate>=0&&rate<3,"Select an adapter, mode and multiplier");
         int option=selected(options);
         require(option>=0&&option<5,"Choose a WGC mode");
-        static constexpr unsigned caps[]={0,30,60,72,45};
         if(mode!=10)profile(true); // do not overwrite game settings with diagnostic mode
         auto selectedDevice=adapters[dev];
-        auto run=std::make_shared<Session>(Config{choices[src],outputMode(mode),caps[rate],selectedDevice.luid,
+        Config cfg{choices[src],outputMode(mode),0,selectedDevice.luid,
             selectedDevice.name,bool(option&1),option>=2,selected(timing)==1,selected(timing)==2,
             selected(timing)==3,selected(timing)==4,selected(timing)>=5,option==4,
             mode==10?Scale::native:mode>=8?Scale::adaptive:mode>=6?Scale::balanced:mode>=4?Scale::half:Scale::native,
             selected(timing)>=6,selected(timing)>=7,selected(timing)>=8||mode==10,
-            mode==10||(selected(timing)>=9&&mode!=3),false,selected(timing)==10});
+            mode==10||(selected(timing)>=9&&mode!=3),false,selected(timing)>=10,selected(timing)==11};
+        cfg.multiplier=MultiplierMode(rate);
+        cfg.experimentalCameraWarp=(SendMessageW(camWarp,BM_GETCHECK,0,0)==BST_CHECKED);
+        auto run=std::make_shared<Session>(std::move(cfg));
         require(RegisterHotKey(window,11,MOD_CONTROL|MOD_SHIFT|MOD_NOREPEAT,VK_F11)!=0,
                 "Ctrl + Shift + F11 is already in use. Capture did not start.");
         run->hudPlain=RegisterHotKey(window,10,MOD_NOREPEAT,VK_F10)!=0;
@@ -267,25 +284,25 @@ struct App {
         text(dc,box(32,258,388,23),L"Output mode",bold,muted);
         text(dc,box(442,258,226,23),L"Source cap / profile",bold,muted);
 
-        fill(dc,box(32,385,636,142),panel);
+        fill(dc,box(32,414,636,142),panel);
         auto cell=[&](int col,int y,const wchar_t* name,std::wstring value,COLORREF c){
             text(dc,box(51+col*208,y,192,22),name,normal,muted);
             text(dc,box(51+col*208,y+20,192,35),value,numbers,c);
         };
-        cell(0,395,L"WGC received",std::to_wstring(last.captured),ink);
-        cell(1,395,L"Real submits",std::to_wstring(last.real),blue);
-        cell(2,395,L"FG submits",std::to_wstring(last.mid),mint);
+        cell(0,424,L"WGC received",std::to_wstring(last.captured),ink);
+        cell(1,424,L"Real submits",std::to_wstring(last.real),blue);
+        cell(2,424,L"FG submits",std::to_wstring(last.mid),mint);
         auto ms=[](Average metric){
             if(!metric.n)return std::wstring(L"—");
             std::wostringstream line;line<<std::fixed<<std::setprecision(2)<<metric.mean()<<L" ms";return line.str();
         };
-        cell(0,462,L"Capture copy  ·  CPU",ms(last.copy),ink);
-        cell(1,462,L"Interpolation  ·  GPU",ms(last.flow),ink);
-        cell(2,462,L"Present call  ·  CPU",ms(last.present),ink);
-        text(dc,box(32,536,636,25),status,bold,bad?amber:mint);
+        cell(0,491,L"Capture copy  ·  CPU",ms(last.copy),ink);
+        cell(1,491,L"Interpolation  ·  GPU",ms(last.flow),ink);
+        cell(2,491,L"Present call  ·  CPU",ms(last.present),ink);
+        text(dc,box(32,565,636,25),status,bold,bad?amber:mint);
         std::wstring display=last.hz?std::to_wstring(last.hz)+L" Hz   /   ":L"";
-        text(dc,box(32,563,636,24),display+L"Session counts and means   ·   Presents may include identical images",normal,muted);
-        text(dc,box(32,662,636,29),
+        text(dc,box(32,592,636,24),display+L"Session counts and means   \x00b7   Presents may include identical images",normal,muted);
+        text(dc,box(32,689,636,29),
              session&&!hudKey?L"HUD hotkey unavailable   ·   Ctrl+Shift+F11: Stop":
              session&&!session->hudPlain?L"Ctrl+Shift+F10: HUD   ·   Ctrl+Shift+F11: Stop":
              L"F10: HUD   ·   Ctrl+Shift+F11: Stop   ·   Local metrics",normal,muted,DT_CENTER);
@@ -305,6 +322,11 @@ struct App {
             case WM_MEASUREITEM:reinterpret_cast<MEASUREITEMSTRUCT*>(l)->itemHeight=a->px(32);return TRUE;
             case WM_DRAWITEM:a->owner(*reinterpret_cast<DRAWITEMSTRUCT*>(l));return TRUE;
             case WM_CTLCOLORLISTBOX:return LRESULT(a->brush);
+            case WM_CTLCOLORSTATIC:case WM_CTLCOLORBTN:{
+                auto hdc=reinterpret_cast<HDC>(w);
+                SetTextColor(hdc,skin::ink);SetBkColor(hdc,skin::bg);
+                return LRESULT(a->bgBrush);
+            }
             case WM_PAINT:a->paint();return 0;
             case WM_COMMAND:
                 if(LOWORD(w)==6){if(a->session)a->stop();else a->start();}
@@ -312,7 +334,7 @@ struct App {
                 if(LOWORD(w)==1&&HIWORD(w)==CBN_SELCHANGE&&!a->session)a->profile(false);
                 if(LOWORD(w)==5&&HIWORD(w)==CBN_SELCHANGE&&!a->session){
                     const int r=selected(a->rates);
-                    a->status=r==0?L"Dynamic: no game cap is applied.":L"Set the matching FPS limit in the game before Start.";
+                    a->status=r==0?L"Dynamic 2x: default adaptive generation.":r==1?L"Dynamic 3x (Experimental): up to 2 generated frames per interval.":L"Dynamic 4x (Experimental): up to 3 generated frames per interval.";
                 }
                 InvalidateRect(hwnd,nullptr,FALSE);return 0;
             case WM_TIMER:a->tick();return 0;
@@ -347,9 +369,9 @@ int gui(bool test=false){
         RECT area{};
         if(SystemParametersInfoW(SPI_GETWORKAREA,0,&area,0)){
             auto usable=std::min<LONG>(area.right-area.left-30,area.bottom-area.top-72);
-            app.dpi=std::clamp(int(usable*96/708),72,app.dpi);
+            app.dpi=std::clamp(int(usable*96/736),72,app.dpi);
         }
-        RECT r=app.box(0,0,700,708);
+        RECT r=app.box(0,0,700,736);
         DWORD style=WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX;
         AdjustWindowRectExForDpi(&r,style,FALSE,0,app.dpi);
         auto h=CreateWindowExW(0,wc.lpszClassName,L"QWFG 1.1.0 Alpha 4.1   /   External frame generation",
@@ -358,9 +380,10 @@ int gui(bool test=false){
         app.init();
         if(test){
             bool defaults=App::selected(app.targets)==0&&App::selected(app.modes)==0&&
-                App::selected(app.timing)==10&&SendMessageW(app.timing,CB_GETCOUNT,0,0)==11&&SendMessageW(app.rates,CB_GETCOUNT,0,0)==5&&
+                App::selected(app.timing)==11&&SendMessageW(app.timing,CB_GETCOUNT,0,0)==12&&SendMessageW(app.rates,CB_GETCOUNT,0,0)==3&&
                 App::selected(app.options)==0&&SendMessageW(app.options,CB_GETCOUNT,0,0)==5&&
-                App::selected(app.rates)==0&&SendMessageW(app.modes,CB_GETCOUNT,0,0)==11&&!app.session&&
+                App::selected(app.rates)==0&&SendMessageW(app.modes,CB_GETCOUNT,0,0)==11&&
+                SendMessageW(app.camWarp,BM_GETCHECK,0,0)==BST_UNCHECKED&&!app.session&&
                 App::outputMode(0)==Mode::x2&&App::outputMode(4)==Mode::x2&&
                 App::outputMode(1)==Mode::preview&&App::outputMode(5)==Mode::preview&&
                 App::outputMode(6)==Mode::x2&&App::outputMode(7)==Mode::preview&&

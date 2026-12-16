@@ -6,6 +6,10 @@
 #include <cstring>
 #include <optional>
 #include "budget29.h"
+#include "adaptive_timing.h"
+#include "dynamic_budget.h"
+#include "presentation_scheduler.h"
+#include "qw_engine.h"
 
 namespace qw {
 using Us=int64_t; // QPC microseconds, including projected WGC SystemRelativeTime
@@ -498,7 +502,20 @@ struct Plan {
     bool paced31=false; // configuration survives focus resets
     bool priority40=false; // configuration survives focus resets
     bool stability41=false;
-    Us lifetime()const{return a29?std::clamp<Us>(step*3/2,20000,50000):maxAge(step);}
+    bool alpha50=false;
+    unsigned maxGeneratedPerInterval=1;
+    MultiplierMode requestedMultiplier=MultiplierMode::dynamic2x;
+    unsigned effectiveMultiplier=1;
+    float activePhase=0.5f;
+    GenRejectReason lastRejectReason=GenRejectReason::none;
+    bool cameraWarpAllowed=true;
+    CadencePll pll50{};
+    DynamicGpuBudget budget50{};
+    IntervalSchedule schedule50{};
+    Us lifetime()const{
+        if(alpha50)return std::clamp<Us>(step*2,30000,60000);
+        return a29?std::clamp<Us>(step*3/2,20000,50000):maxAge(step);
+    }
     bool acceptsCapture()const{return !a29||!pending.id;}
     bool needsLaunchCredit()const{return !a29;}
     bool pairMatches(Id a,Id b)const{
@@ -514,7 +531,8 @@ struct Plan {
         step(period(cap)),enabled(x2&&doubleRate(cap,hz)),adaptive(dynamic),
         refreshSpan(hz?period(hz)*2:step),minMidGap(minPresentGap(hz)),displayPeriod(hz?period(hz):0),stable(a1&&enabled&&dynamic),a2((fast||guarded||balanced||stutter)&&!stable&&enabled&&dynamic),a21(guarded&&a2),a22((balanced||stutter)&&a2),a23(stutter&&a2),a27(nextRecovery&&a23),a28(dynamicBudget&&a27),a29(pipeline){}
     void reset(){
-        budget29={};cadence40={};fractional40={};frameBudget={};
+        budget29={};cadence40={};fractional40={};frameBudget={};pll50={};budget50={};schedule50={};
+        effectiveMultiplier=1;activePhase=0.5f;lastRejectReason=GenRejectReason::none;cameraWarpAllowed=true;
         phase={};recovery={};recovery27={};decision={};cadenceGuard={};mixedCadence={};spikeRecovery={};guardFloor=guardAdvance=balancedShift=0;last={};pending={};mid=creditMissing=afterMid=false;
         retry=cost=cool=sampleEnd=costAt=lastRealPresent=presentCost=presentAt=0;
         probeDelay=transientRetry;overBudget=recoveryProbe=false;
@@ -534,7 +552,13 @@ struct Plan {
                stages.residual<0||stages.host<0))return;
             sampleEnd=changedScale?0:end;
             budget29.observe(stages,available,end,changedScale,published);
-            cost=budget29.estimate(now);costAt=now;
+            if(alpha50){
+                budget50.observeJob(stages.measured?stages.compute:-1,stages.measured?stages.residual:-1,duration,available,end,published,changedScale,stages.measured);
+                cost=budget50.estimateRequestCostUs(now);
+            }else{
+                cost=budget29.estimate(now);
+            }
+            costAt=now;
             return;
         }
         // Keep the real deadline, credit and fence gates unchanged. After
@@ -578,7 +602,9 @@ struct Plan {
         if(!adaptive||duration<=0)return;
         if(a29){
             budget29.draw.add(duration,now);
-            presentCost=budget29.present(now);presentAt=now;return;
+            if(alpha50)budget50.observePresent(duration,now);
+            presentCost=alpha50?budget50.estimatePresentCostUs(now):budget29.present(now);
+            presentAt=now;return;
         }
         presentCost=now-presentAt>=presentHistoryAge?duration:std::max(duration,presentCost*3/4);
         presentAt=now;
@@ -628,6 +654,7 @@ struct Plan {
                  f.arrival-last.arrival>=adaptiveMaxSpan)){
             phase={};cadenceGuard={};mixedCadence={};guardFloor=0;
             if(stability41){fractional40={};cadence40={};}
+            if(alpha50){pll50.onStall(f.source,f.id);schedule50.clear();}
             retry=backoff=failures=cool=0;
             realDue=std::max(now,f.source);
             skip=Skip::sourceSlow;
@@ -635,6 +662,9 @@ struct Plan {
         }
         if(!enabled)return Admission::refresh;
         bool slot41=false;
+        if(alpha50){
+            pll50.observe(f.source,f.id,f.trusted);
+        }
         if(stability41){
             const Us d=f.source-last.source,h=f.arrival-last.arrival;
             if(f.trusted&&last.trusted&&f.id==last.id+1&&d>0&&d<adaptiveMaxSpan&&h>0){
@@ -684,10 +714,10 @@ struct Plan {
         midDue=anchor+span/4;
         cutoff=midDue+span/5;
         Us targetReal=stable?realDue:
-            (priority40&&span<refreshSpan*9/10)?std::max(f.source,anchor+span-std::max<Us>(900,span/8)):
+            ((alpha50&&displayPeriod>0)||(priority40&&span<refreshSpan*9/10))?std::max(f.source,anchor+span-std::max<Us>(900,span/8)):
             std::max(f.source,midDue+span/2);
         if(a29){
-            const Admission ad=scheduleOptional(now,span,targetReal);
+            const Admission ad=alpha50?scheduleAlpha50(now,span,targetReal):scheduleOptional(now,span,targetReal);
             if(priority40){
                 if(ad==Admission::generate)fractional40.consume(displayPeriod);
                 else if(displayPeriod>0)fractional40.creditUs=std::min(fractional40.creditUs,displayPeriod);
@@ -803,6 +833,73 @@ struct Plan {
     }
     // B is already committed. A midpoint may occupy only the free interval
     // before B. Later captures cannot move that interval or steal this pair.
+    Admission scheduleAlpha50(Us now,Us span,Us targetReal){
+        decision.present=budget50.estimatePresentCostUs(now);
+        decision.age=sampleEnd?std::max<Us>(0,now-sampleEnd):-1;
+        const Us draw=std::max<Us>(250,decision.present);
+        const Us pllSpan=(pll50.locked&&pll50.safeIntervalUs()>0)?std::min(span,pll50.safeIntervalUs()):span;
+        const Us capSpan=((alpha50&&displayPeriod>0)||(priority40&&pllSpan<refreshSpan*9/10))?
+            (pllSpan-std::max<Us>(draw+300,pllSpan/8)):std::min(pllSpan*3/4,step);
+        const Us limit=pending.arrival+capSpan;
+        targetReal=std::max(pending.source,std::min({targetReal,limit,expiry-minMidGap}));
+        if(guardFloor>0){
+            const Us guarded=std::max(pending.source,pending.arrival+guardFloor-draw);
+            guardAdvance=std::max<Us>(0,targetReal-guarded);
+            targetReal=std::min(targetReal,guarded);
+        }
+        const Us earliest=std::max(now,lastRealPresent+minMidGap);
+        const Us safeDeadline=targetReal-minMidGap-draw;
+        if(earliest>=safeDeadline){
+            effectiveMultiplier=0;
+            lastRejectReason=GenRejectReason::deadlineTooTight;
+            skip=Skip::presentPressure;decision.reason="present_pressure";
+            return Admission::pressure;
+        }
+        unsigned budgetMaxGen=0;
+        const Us available=safeDeadline-now;
+        decision.estimate=budget50.estimateRequestCostUs(now);
+        decision.slack=available-std::max<Us>(800,decision.estimate+DynamicGpuBudget::kMinSafetyMarginUs);
+        if(!budget50.allowsGeneration(now,available,budgetMaxGen)){
+            effectiveMultiplier=0;cameraWarpAllowed=false;
+            lastRejectReason=(budget50.state==BudgetState::overloadHold)?GenRejectReason::budgetHold:GenRejectReason::deadlineTooTight;
+            decision.reason=(budget50.state==BudgetState::overloadHold)?"overload_hold":
+                            (available<=800)?"window_floor":"estimate";
+            skip=Skip::budget;return Admission::budget;
+        }
+        cameraWarpAllowed=budget50.allowsCameraWarp(now,available);
+        const unsigned maxReq=std::max(maxGeneratedPerInterval,maxGeneratedForMode(requestedMultiplier));
+        unsigned targetGen=std::min(maxReq,budgetMaxGen);
+        if(pll50.locked&&displayPeriod>0){
+            if(pll50.spareDisplaySlots(displayPeriod)<=0.0){
+                effectiveMultiplier=0;
+                lastRejectReason=GenRejectReason::refreshLimited;
+                skip=Skip::sourceFast;decision.reason="refresh_limited";
+                return Admission::cadence;
+            }
+            const unsigned pllGen=pll50.targetGeneratedCount(displayPeriod,targetGen);
+            targetGen=std::min(targetGen,std::max(1u,pllGen));
+        }
+        schedule50.build(last.id,pending.id,now,lastRealPresent,targetReal,expiry,
+                         minMidGap,draw,targetGen);
+        if(!schedule50.hasActiveSlot()){
+            effectiveMultiplier=0;
+            lastRejectReason=GenRejectReason::deadlineTooTight;
+            skip=Skip::presentPressure;decision.reason="present_pressure";
+            return Admission::pressure;
+        }
+        const auto* slot=schedule50.currentSlot();
+        effectiveMultiplier=schedule50.count;
+        activePhase=slot->phase;
+        lastRejectReason=GenRejectReason::none;
+        balancedShift=slot->idealTimeUs-midDue;
+        midDelayed=slot->idealTimeUs>midDue;
+        midDue=slot->idealTimeUs;
+        cutoff=slot->safeDeadlineUs;
+        recoveryProbe=(budget50.state==BudgetState::recovering);
+        decision.reason=recoveryProbe?"recovery_probe":decision.estimate?"fit":"cold";
+        mid=true;realDue=targetReal;
+        return Admission::generate;
+    }
     Admission scheduleOptional(Us now,Us span,Us targetReal){
         decision.present=budget29.present(now);
         decision.age=sampleEnd?std::max<Us>(0,now-sampleEnd):-1;
@@ -865,12 +962,14 @@ struct Plan {
     bool prioritizeReal(Us now,bool queued){
         if(!queued||!a29||!mid||!pending.id||now>=expiry)return false;
         mid=false;retry=backoff=0;
+        if(alpha50){schedule50.preemptForReal();lastRejectReason=GenRejectReason::realWaiting;}
         realDue=std::max(now,pending.source);
         return true;
     }
     void dropMid(Us now){
         if(!mid)return;
         pressure(now);mid=false;retry=backoff=0;
+        if(alpha50){schedule50.clear();lastRejectReason=(now>=cutoff)?GenRejectReason::deadlineTooTight:GenRejectReason::lateGpu;}
         if(!stable)realDue=std::max(now,pending.source);
     }
     void grant(){creditMissing=false;}
@@ -883,7 +982,7 @@ struct Plan {
         if(creditMissing||now<retry)return Kind::wait;
         if(a29&&mid&&completed==pending.id&&now>=midDue){
             // A late optional draw must still leave room for the real.
-            const Us draw=std::max<Us>(600,budget29.present(now));
+            const Us draw=alpha50?std::max<Us>(250,budget50.estimatePresentCostUs(now)):std::max<Us>(600,budget29.present(now));
             if(now+draw+minMidGap>=realDue)dropMid(now);
         }
         if(mid)return now>=midDue && completed==pending.id?Kind::mid:Kind::wait;
@@ -929,6 +1028,18 @@ struct Plan {
             return;
         }
         if(k==Kind::mid){
+            if(alpha50){
+                schedule50.markPresented();
+                if(schedule50.hasActiveSlot()){
+                    const auto* nextSlot=schedule50.currentSlot();
+                    midDue=nextSlot->idealTimeUs;
+                    cutoff=nextSlot->safeDeadlineUs;
+                    activePhase=nextSlot->phase;
+                    mid=true;
+                    afterMid=true;
+                    return;
+                }
+            }
             mid=false;afterMid=true;
             // A slow native Present must not slide the real deadline.
             // A new grant is still required for the real.

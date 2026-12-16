@@ -1,0 +1,55 @@
+// SPDX-License-Identifier: MIT
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uFlow;
+layout(set = 0, binding = 1) uniform sampler2D uOccConf;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D uWarpedFlow;
+
+layout(std430, set = 0, binding = 3) readonly buffer CameraMotionBuffer {
+    vec4 camMotion; // x=camDx (full-res px), y=camDy, z=camConf, w=activeFlag
+    vec4 sceneInfo; // x=meanDiff, y=sceneCutFlag
+};
+
+layout(push_constant) uniform Push {
+    uint width;
+    uint height;
+    float maxCorrectionPx;
+    float enabled;
+} pc;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(pc.width) || p.y >= int(pc.height)) return;
+
+    vec2 invSize = 1.0 / vec2(float(pc.width), float(pc.height));
+    vec2 uv = (vec2(p) + 0.5) * invSize;
+    vec4 flow = texture(uFlow, uv);
+    vec4 oc = texture(uOccConf, uv);
+
+    // Read GPU-reduced camera motion and scene-cut flag directly from SSBO.
+    // Never double-compensate: convexly blend low-confidence background vectors
+    // toward bounded half-res camera motion while preserving HUD and screen borders.
+    if (pc.enabled > 0.5 && camMotion.w > 0.5 && sceneInfo.y < 0.5 && oc.a < 0.5) {
+        vec2 camFull = camMotion.xy;
+        float mag = length(camFull);
+        if (mag > pc.maxCorrectionPx && mag > 1e-4) {
+            camFull *= pc.maxCorrectionPx / mag;
+        }
+        vec2 camHalf = camFull * 0.5; // uFlow is in half-res pixels
+
+        // Attenuate near screen boundaries to avoid edge stretching/bleeding.
+        vec2 borderDist = min(uv, 1.0 - uv);
+        float edgeFade = clamp(min(borderDist.x, borderDist.y) / 0.03, 0.0, 1.0);
+
+        // Only regularize uncertain/occluded background regions; keep crisp foreground flow intact.
+        float distFromCam = length(flow.rg - camHalf);
+        float bgAgree = 1.0 - clamp((distFromCam - 1.5) / 4.0, 0.0, 1.0);
+        float blend = clamp(camMotion.z, 0.0, 1.0) * (1.0 - oc.r * 0.85) * bgAgree * edgeFade * 0.45;
+
+        flow.rg = mix(flow.rg, camHalf, blend);
+        flow.ba = mix(flow.ba, -camHalf, blend);
+    }
+
+    imageStore(uWarpedFlow, p, flow);
+}

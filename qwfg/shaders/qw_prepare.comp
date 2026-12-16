@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: MIT
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uFrameA;
+layout(set = 0, binding = 1) uniform sampler2D uFrameB;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D uFeatA; // R=luma, G=gx, B=gy, A=hudMask
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D uFeatB; // R=luma, G=gx, B=gy, A=unused
+
+layout(push_constant) uniform Push {
+    uint width;
+    uint height;
+    float hudThreshold;
+    float pad;
+} pc;
+
+float luma(vec3 c) {
+    return dot(c, vec3(0.299, 0.587, 0.114));
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(pc.width) || p.y >= int(pc.height)) return;
+
+    vec2 invSize = 1.0 / vec2(float(pc.width), float(pc.height));
+    vec2 uv = (vec2(p) + 0.5) * invSize;
+
+    float yA = luma(texture(uFrameA, uv).rgb);
+    float yB = luma(texture(uFrameB, uv).rgb);
+
+    float yAx0 = luma(texture(uFrameA, uv - vec2(invSize.x, 0.0)).rgb);
+    float yAx1 = luma(texture(uFrameA, uv + vec2(invSize.x, 0.0)).rgb);
+    float yAy0 = luma(texture(uFrameA, uv - vec2(0.0, invSize.y)).rgb);
+    float yAy1 = luma(texture(uFrameA, uv + vec2(0.0, invSize.y)).rgb);
+
+    float yBx0 = luma(texture(uFrameB, uv - vec2(invSize.x, 0.0)).rgb);
+    float yBx1 = luma(texture(uFrameB, uv + vec2(invSize.x, 0.0)).rgb);
+    float yBy0 = luma(texture(uFrameB, uv - vec2(0.0, invSize.y)).rgb);
+    float yBy1 = luma(texture(uFrameB, uv + vec2(0.0, invSize.y)).rgb);
+
+    float gxA = 0.5 * (yAx1 - yAx0);
+    float gyA = 0.5 * (yAy1 - yAy0);
+    float gxB = 0.5 * (yBx1 - yBx0);
+    float gyB = 0.5 * (yBy1 - yBy0);
+
+    // HUD / static crisp UI detection: near-zero temporal difference with crisp spatial gradient.
+    float diff = abs(yA - yB);
+    float gradA = abs(gxA) + abs(gyA);
+    float gradB = abs(gxB) + abs(gyB);
+    float staticMask = (diff < pc.hudThreshold && min(gradA, gradB) > 0.05) ? 1.0 : 0.0;
+
+    imageStore(uFeatA, p, vec4(yA, gxA, gyA, staticMask));
+    imageStore(uFeatB, p, vec4(yB, gxB, gyB, 0.0));
+}

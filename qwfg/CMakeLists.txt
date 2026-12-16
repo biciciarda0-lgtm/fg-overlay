@@ -51,6 +51,54 @@ endif()
 if(MSVC)
   target_compile_options(QWFG PRIVATE /bigobj /utf-8)
 endif()
+
+# Alpha 5.0: require compilation and packaging of all 10 QW Engine GLSL compute shaders.
+find_program(QW_GLSLC glslc HINTS "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/bin")
+find_program(QW_GLSLANG glslangValidator HINTS "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/bin")
+if(NOT QW_GLSLC AND NOT QW_GLSLANG)
+  message(FATAL_ERROR "Alpha 5.0 requires glslc or glslangValidator (Vulkan SDK) to compile all 10 QW Engine shaders.")
+endif()
+set(QW_REQUIRED_SHADERS
+  qw_prepare.comp
+  qw_pyramid.comp
+  qw_motion_est.comp
+  qw_motion_refine.comp
+  qw_occlusion.comp
+  qw_cam_reduce.comp
+  qw_cam_finalize.comp
+  qw_camera_warp.comp
+  qw_synthesize.comp
+  qw_reconstruct.comp
+)
+set(QW_SHADER_SPVS "")
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/shaders")
+foreach(SHADER_NAME ${QW_REQUIRED_SHADERS})
+  set(SHADER "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${SHADER_NAME}")
+  if(NOT EXISTS "${SHADER}")
+    message(FATAL_ERROR "Missing required QW Engine shader: ${SHADER}")
+  endif()
+  set(SPV_OUT "${CMAKE_CURRENT_BINARY_DIR}/shaders/${SHADER_NAME}.spv")
+  if(QW_GLSLC)
+    add_custom_command(OUTPUT "${SPV_OUT}"
+      COMMAND "${QW_GLSLC}" --target-env=vulkan1.3 -O "${SHADER}" -o "${SPV_OUT}"
+      DEPENDS "${SHADER}"
+      COMMENT "Compiling QW shader ${SHADER_NAME}")
+  else()
+    add_custom_command(OUTPUT "${SPV_OUT}"
+      COMMAND "${QW_GLSLANG}" -V --target-env vulkan1.3 "${SHADER}" -o "${SPV_OUT}"
+      DEPENDS "${SHADER}"
+      COMMENT "Compiling QW shader ${SHADER_NAME}")
+  endif()
+  list(APPEND QW_SHADER_SPVS "${SPV_OUT}")
+endforeach()
+add_custom_target(qw_shaders ALL DEPENDS ${QW_SHADER_SPVS})
+add_dependencies(QWFG qw_shaders)
+add_custom_command(TARGET QWFG POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:QWFG>/shaders"
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different ${QW_SHADER_SPVS} "$<TARGET_FILE_DIR:QWFG>/shaders"
+  COMMENT "Staging compiled QW Engine SPIR-V shaders alongside QWFG")
+install(FILES ${QW_SHADER_SPVS} DESTINATION shaders)
+
 enable_testing()
 find_package(Threads REQUIRED)
 add_executable(sync_engine_test sync_engine_test.cpp)
@@ -126,6 +174,16 @@ add_executable(recovery_replay recovery_replay.cpp)
 target_compile_features(recovery_replay PRIVATE cxx_std_20)
 target_include_directories(recovery_replay PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 add_test(NAME transient_recovery COMMAND recovery_replay)
+add_executable(alpha50_package_a_test alpha50_package_a_test.cpp)
+target_compile_features(alpha50_package_a_test PRIVATE cxx_std_20)
+target_include_directories(alpha50_package_a_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+add_test(NAME alpha50_package_a COMMAND alpha50_package_a_test)
+set_tests_properties(alpha50_package_a PROPERTIES TIMEOUT 15)
+add_executable(alpha50_package_b_test alpha50_package_b_test.cpp)
+target_compile_features(alpha50_package_b_test PRIVATE cxx_std_20)
+target_include_directories(alpha50_package_b_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+add_test(NAME alpha50_package_b COMMAND alpha50_package_b_test)
+set_tests_properties(alpha50_package_b PROPERTIES TIMEOUT 15)
 add_executable(budget_replay budget_replay.cpp)
 target_compile_features(budget_replay PRIVATE cxx_std_20)
 target_include_directories(budget_replay PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")

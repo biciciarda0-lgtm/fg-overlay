@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: MIT
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uSynth;
+layout(set = 0, binding = 1) uniform sampler2D uFrameA;
+layout(set = 0, binding = 2) uniform sampler2D uFrameB;
+layout(set = 0, binding = 3) uniform sampler2D uOccConf;
+layout(set = 0, binding = 4, rgba8) uniform writeonly image2D uOutput;
+
+layout(push_constant) uniform Push {
+    uint width;
+    uint height;
+    float phase;
+    float clampStrength;
+} pc;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(pc.width) || p.y >= int(pc.height)) return;
+
+    vec2 invSize = 1.0 / vec2(float(pc.width), float(pc.height));
+    vec2 uv = (vec2(p) + 0.5) * invSize;
+
+    vec4 center = texture(uSynth, uv);
+    vec4 oc = texture(uOccConf, uv);
+    if (oc.a > 0.5) {
+        imageStore(uOutput, p, center);
+        return;
+    }
+
+    // Soft neighborhood anti-ghosting clamp from source endpoints.
+    vec4 a = texture(uFrameA, uv);
+    vec4 b = texture(uFrameB, uv);
+    vec4 lo = min(a, b);
+    vec4 hi = max(a, b);
+    vec4 margin = vec4(0.06 * (1.0 - oc.r * 0.5));
+    vec4 clamped = clamp(center, lo - margin, hi + margin);
+    vec4 finalCol = mix(center, clamped, pc.clampStrength * (1.0 - oc.r));
+    finalCol.a = 1.0;
+
+    imageStore(uOutput, p, finalCol);
+}

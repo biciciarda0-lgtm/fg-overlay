@@ -49,7 +49,11 @@ struct Config {
     bool paced=false,trace=false,stable=false,fastBudget=false,guardedCadence=false,balancedCadence=false,stutterRecovery=false;
     bool workerPhases=false;
     Scale scale=Scale::native;
-    bool recovery27=false,dynamic28=false,pipeline29=false,priority40=false,explicitCap=false,stability41=false;
+    bool recovery27=false,dynamic28=false,pipeline29=false,priority40=false,explicitCap=false,stability41=false,alpha50=false;
+    GpuPriorityMode gpuPriorityMode=GpuPriorityMode::normal;
+    bool explicitRealtimePriority=false;
+    MultiplierMode multiplier=MultiplierMode::dynamic2x;
+    bool experimentalCameraWarp=false;
 };
 struct Average {
     uint64_t n=0;
@@ -114,6 +118,21 @@ struct Metrics {
     Average creditMid,creditReal,inputContext,backContext;
     Average age,copy,flush,outputFlush,captureFlush,worker,workerSubmitted,flow,submit,backcopy,present,gap,realAge,midAge;
     SyncCounters sync{};
+    Average presentBlock;
+    double queuePressure=-1.0;
+    bool queuePressureValid=false;
+    GpuPriorityState gpuPriorityState=GpuPriorityState::normal;
+    uint64_t repeatedFrames=0,motionReuseHits=0;
+    Average motionEst,synthesis;
+    float lastPhase=0.5f;
+    unsigned requestedMultiplier=2,effectiveMultiplier=2;
+    GenRejectReason lastRejectReason=GenRejectReason::none;
+    bool qwEngineActive=false,qwEngineFailed=false;
+    bool cameraWarpRequested=false,cameraWarpDispatched=false;
+    CameraWarpState cameraWarpState=CameraWarpState::off;
+    CameraWarpFallbackReason cameraWarpFallback=CameraWarpFallbackReason::disabled;
+    Average camReduce,camWarp;
+    uint64_t camWarpDispatchedCount=0,camWarpFallbackCount=0;
     Us last=0;
     unsigned hz=0,recommendedCap=0;
 };
@@ -132,6 +151,7 @@ struct Session {
     std::mutex mutex;
     Metrics totals;
     RealAudit audit;
+    GpuPriorityController gpuPriority;
     void terminal(const Real& r,Outcome why,Us at){
         if(!cfg.priority40||!r)return;
         std::lock_guard guard(mutex);
@@ -144,7 +164,12 @@ struct Session {
     std::atomic<bool> mailboxFull{false};
     std::wstring status=L"Preparing capture";
     std::string error;
-    explicit Session(Config c):cfg(std::move(c)),audit(cfg.priority40),buffer(cfg.pipeline29){}
+    explicit Session(Config c):cfg(std::move(c)),audit(cfg.priority40),buffer(cfg.pipeline29){
+        if(!gpuPriority.configure(cfg.gpuPriorityMode,cfg.explicitRealtimePriority)){
+            report("gpu_priority_unsupported=1 reason=realtime_or_invalid_mode_fallback_normal");
+            totals.gpuPriorityState=GpuPriorityState::unsupported;
+        }
+    }
     bool running()const{return !stop.signaled();}
     void fail(std::string e){
         {std::lock_guard g(mutex);if(error.empty())error=std::move(e);}
@@ -158,7 +183,8 @@ struct Session {
         if(!buffer.count)return {};
         const Us now=nowUs();
         const Us behindStep=(cfg.priority40&&!cfg.explicitCap&&totals.hz)?period(totals.hz):period(cfg.cap);
-        if(buffer.behind(now,behindStep)){
+        const Us coalesceStep=cfg.alpha50?std::max<Us>(behindStep,period(cfg.cap)):behindStep;
+        if(buffer.behind(now,coalesceStep)){
             auto old=buffer.pop();
             if(cfg.priority40)audit.finish(old.lease->frame.rawId,Outcome::coalesced,now,old.lease->frame.id);
             totals.overwriteAge.add((now-old.at)/1e3);++totals.coalesced;
@@ -282,6 +308,19 @@ void summary(Session& s,Us start,const char* label){
         " output_flush=",m.outputFlush," capture_flush=",m.captureFlush," worker=",m.worker," worker_submitted=",m.workerSubmitted," interpolate_gpu=",m.flow," submit_fence_host=",m.submit,
         " input_context_enter=",m.inputContext," back_context_enter=",m.backContext," back_copy_host=",m.backcopy," Present_host=",m.present," gap=",m.gap,
         " credit_wait_mid=",m.creditMid," credit_wait_real=",m.creditReal,
+        " present_block=",m.presentBlock," queue_pressure=",m.queuePressure,
+        " gpu_priority_state=",gpuPriorityStateName(m.gpuPriorityState),
+        " repeated_frames=",m.repeatedFrames,
+        " actual_gen_ratio=",(m.real?double(m.mid)/double(m.real):0.0),
+        " requested_mult=",m.requestedMultiplier," effective_mult=",m.effectiveMultiplier,
+        " phase=",m.lastPhase," motion_est_ms=",m.motionEst," synth_ms=",m.synthesis,
+        " qw_engine=",(m.qwEngineActive?"active":m.qwEngineFailed?"FAILED(alpha41_fallback)":"off"),
+        " motion_reuse=",m.motionReuseHits," gen_reject=",genRejectReasonName(m.lastRejectReason),
+        " camera_warp_req=",m.cameraWarpRequested," camera_warp_dispatched=",m.cameraWarpDispatched,
+        " camera_warp_state=",cameraWarpStateName(m.cameraWarpState),
+        " camera_warp_fallback=",cameraWarpFallbackName(m.cameraWarpFallback),
+        " cam_reduce_ms=",m.camReduce," cam_warp_ms=",m.camWarp,
+        " cam_warp_dispatches=",m.camWarpDispatchedCount," cam_warp_skips=",m.camWarpFallbackCount,
         " real_age=",m.realAge," mid_age=",m.midAge);
 }
 // Interval deltas, not session averages. The HUD and interval log share the
@@ -309,7 +348,20 @@ struct Sample {
     uint64_t admitSeed=0,admitGenerate=0,admitCadence=0,admitPressure=0,admitBudget=0,admitRefresh=0,admitStale=0;
     uint64_t preemptCapture=0,dropCutoff=0,dropLateGpu=0,dropCreditTimeout=0,dropRejected=0,dropDrawLate=0,dropRetryLimit=0,dropFocus=0,dropStop=0;
     uint64_t stallRecoveries=0,coalesced=0,bufferedWaits=0,bufferPeak=0,scaleSwitches=0;
-    double admitDelay=-1;
+    double admitDelay=-1,presentBlock=-1,queuePressure=-1.0,actualGenRatio=0.0;
+    bool queuePressureValid=false;
+    GpuPriorityState gpuPriorityState=GpuPriorityState::normal;
+    uint64_t repeatedFrames=0,motionReuseHits=0;
+    double motionEstMs=-1.0,synthesisMs=-1.0;
+    float lastPhase=0.5f;
+    unsigned requestedMultiplier=2,effectiveMultiplier=2;
+    GenRejectReason lastRejectReason=GenRejectReason::none;
+    bool qwEngineActive=false,qwEngineFailed=false;
+    bool cameraWarpRequested=false,cameraWarpDispatched=false;
+    CameraWarpState cameraWarpState=CameraWarpState::off;
+    CameraWarpFallbackReason cameraWarpFallback=CameraWarpFallbackReason::disabled;
+    double camReduceMs=-1.0,camWarpMs=-1.0;
+    uint64_t camWarpDispatchedCount=0,camWarpFallbackCount=0;
     static double mean(const Average& a,const Average& b){
         return a.n>b.n?(a.sum-b.sum)/(a.n-b.n):-1.;
     }
@@ -383,6 +435,29 @@ struct Sample {
         bufferPeak=a.bufferPeak;
         scaleSwitches=a.scaleSwitches-b.scaleSwitches;
         admitDelay=mean(a.schedulingDelay,b.schedulingDelay);
+        presentBlock=mean(a.presentBlock,b.presentBlock);
+        queuePressure=a.queuePressureValid?a.queuePressure:-1.0;
+        queuePressureValid=a.queuePressureValid;
+        gpuPriorityState=a.gpuPriorityState;
+        repeatedFrames=a.repeatedFrames-b.repeatedFrames;
+        motionReuseHits=a.motionReuseHits-b.motionReuseHits;
+        motionEstMs=mean(a.motionEst,b.motionEst);
+        synthesisMs=mean(a.synthesis,b.synthesis);
+        lastPhase=a.lastPhase;
+        requestedMultiplier=a.requestedMultiplier;
+        effectiveMultiplier=a.effectiveMultiplier;
+        lastRejectReason=a.lastRejectReason;
+        qwEngineActive=a.qwEngineActive;
+        qwEngineFailed=a.qwEngineFailed;
+        cameraWarpRequested=a.cameraWarpRequested;
+        cameraWarpDispatched=a.cameraWarpDispatched;
+        cameraWarpState=a.cameraWarpState;
+        cameraWarpFallback=a.cameraWarpFallback;
+        camReduceMs=mean(a.camReduce,b.camReduce);
+        camWarpMs=mean(a.camWarp,b.camWarp);
+        camWarpDispatchedCount=a.camWarpDispatchedCount-b.camWarpDispatchedCount;
+        camWarpFallbackCount=a.camWarpFallbackCount-b.camWarpFallbackCount;
+        actualGenRatio=real>0?mid/real:0.0;
     }
 };
 void intervalLog(const Sample& v,unsigned hud){
@@ -426,6 +501,18 @@ void intervalLog(const Sample& v,unsigned hud){
         " drop_focus=",v.dropFocus," drop_stop=",v.dropStop," stall_recoveries=",v.stallRecoveries,
         " buffer_coalesced=",v.coalesced," buffered_waits=",v.bufferedWaits," buffer_peak=",v.bufferPeak,
         " scale_switches=",v.scaleSwitches," admit_delay_ms=",v.admitDelay,
+        " present_block_ms=",v.presentBlock," queue_pressure=",v.queuePressure,
+        " gpu_priority_state=",gpuPriorityStateName(v.gpuPriorityState),
+        " requested_mult=",v.requestedMultiplier," effective_mult=",v.effectiveMultiplier,
+        " phase=",v.lastPhase," motion_est_ms=",v.motionEstMs," synth_ms=",v.synthesisMs,
+        " qw_engine=",(v.qwEngineActive?"active":v.qwEngineFailed?"FAILED(alpha41_fallback)":"off"),
+        " motion_reuse=",v.motionReuseHits," gen_reject=",genRejectReasonName(v.lastRejectReason),
+        " camera_warp_req=",v.cameraWarpRequested," camera_warp_dispatched=",v.cameraWarpDispatched,
+        " camera_warp_state=",cameraWarpStateName(v.cameraWarpState),
+        " camera_warp_fallback=",cameraWarpFallbackName(v.cameraWarpFallback),
+        " cam_reduce_ms=",v.camReduceMs," cam_warp_ms=",v.camWarpMs,
+        " cam_warp_dispatches=",v.camWarpDispatchedCount," cam_warp_skips=",v.camWarpFallbackCount,
+        " actual_gen_ratio=",v.actualGenRatio," repeated_frames=",v.repeatedFrames,
         " logical_copy_mib_s=",v.logicalCopyMiBs," stale_copies_avoided=",v.avoided," canceled_input_reused=",v.reused," hud=",hud);
 }
 unsigned refresh(HMONITOR monitor){

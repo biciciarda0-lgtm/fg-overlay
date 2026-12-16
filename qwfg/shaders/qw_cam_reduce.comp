@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: MIT
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uFlow;    // half-res RG=fwd, BA=bwd
+layout(set = 0, binding = 1) uniform sampler2D uOccConf; // full-res R=conf, G=occA, B=occB, A=hud
+layout(set = 0, binding = 2) uniform sampler2D uHalfA;   // half-res R=lumaA
+layout(set = 0, binding = 3) uniform sampler2D uHalfB;   // half-res R=lumaB
+
+struct TileStat {
+    vec4 sumVxVyValidTotal; // x=sumVx, y=sumVy, z=validCount, w=totalCount
+    vec4 diffAndPixels;     // x=sumAbsDiff, y=pixelCount, z=0, w=0
+};
+
+layout(std430, set = 0, binding = 4) writeonly buffer TileStatsBuffer {
+    TileStat tiles[];
+};
+
+layout(push_constant) uniform Push {
+    uint halfWidth;
+    uint halfHeight;
+    uint groupsX;
+    float minPixelConf;
+} pc;
+
+shared float sVx[256];
+shared float sVy[256];
+shared uint  sValid[256];
+shared float sDiff[256];
+shared uint  sPix[256];
+
+void main() {
+    uint lid = gl_LocalInvocationIndex;
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+
+    float vx = 0.0;
+    float vy = 0.0;
+    uint valid = 0u;
+    float diff = 0.0;
+    uint pix = 0u;
+
+    if (p.x < int(pc.halfWidth) && p.y < int(pc.halfHeight)) {
+        vec2 uv = (vec2(p) + 0.5) / vec2(float(pc.halfWidth), float(pc.halfHeight));
+        vec4 fl = texture(uFlow, uv);
+        vec4 oc = texture(uOccConf, uv);
+        float yA = texture(uHalfA, uv).r;
+        float yB = texture(uHalfB, uv).r;
+
+        diff = abs(yA - yB);
+        pix = 1u;
+
+        float conf = oc.r;
+        float occA = oc.g;
+        float occB = oc.b;
+        float hud  = oc.a;
+        float fbErr = length(fl.rg + fl.ba);
+
+        // Reject HUD elements, occluded regions, low-confidence vectors, and inconsistent flow.
+        if (hud < 0.5 && occA <= 0.35 && occB <= 0.35 && conf >= pc.minPixelConf && fbErr <= 1.5) {
+            vx = fl.r * 2.0; // convert half-res pixels to full-res pixels
+            vy = fl.g * 2.0;
+            valid = 1u;
+        }
+    }
+
+    sVx[lid] = vx;
+    sVy[lid] = vy;
+    sValid[lid] = valid;
+    sDiff[lid] = diff;
+    sPix[lid] = pix;
+    barrier();
+
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (lid < stride) {
+            sVx[lid] += sVx[lid + stride];
+            sVy[lid] += sVy[lid + stride];
+            sValid[lid] += sValid[lid + stride];
+            sDiff[lid] += sDiff[lid + stride];
+            sPix[lid] += sPix[lid + stride];
+        }
+        barrier();
+    }
+
+    if (lid == 0u) {
+        uint tileIdx = gl_WorkGroupID.y * pc.groupsX + gl_WorkGroupID.x;
+        tiles[tileIdx].sumVxVyValidTotal = vec4(sVx[0], sVy[0], float(sValid[0]), float(sPix[0]));
+        tiles[tileIdx].diffAndPixels = vec4(sDiff[0], float(sPix[0]), 0.0, 0.0);
+    }
+}
