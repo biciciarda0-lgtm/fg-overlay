@@ -46,6 +46,8 @@ void capture(){
     c.gap();
     CHECK(!c.observe(t,t));
     CHECK(c.start(60,0,25000)==25000);
+    CHECK(c.start(60,144,5000)==5000&&!c.enabled);
+    CHECK(c.start(60,144,-1)==-1&&!c.enabled);
     CHECK(!changeInterval(false,200000,ceiling));
     Source src(72,true);
     CHECK(src.accept(start,start)==Source::Take::frame);
@@ -162,7 +164,13 @@ void budgets(){
     now+=step;b.observe(spike,6000,now,false);b.draw.add(12000,now);
     CHECK(!b.until&&b.required(now)<6000&&b.present(now)==500);
     now+=step;b.observe(spike,6000,now,false);
-    CHECK(b.until>now&&b.estimate(b.until)==0);
+    CHECK(!b.gpuOverload()&&b.until>now&&b.estimate(b.until)==0);
+    Budget29 compute;
+    auto heavy=RequestCost::split(8000,200,7000,6500);
+    compute.observe(heavy,6000,now-step,false);
+    CHECK(!compute.gpuOverload()&&!compute.until);
+    compute.observe(heavy,6000,now,false);
+    CHECK(compute.gpuOverload()&&compute.until==now+100000);
     now=b.until+step;b.observe(spike,6000,now,false);
     CHECK(b.until>=now+100000);
     now=b.until+step;b.observe(cost,6000,now,true);

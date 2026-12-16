@@ -31,7 +31,7 @@ struct Budget29 {
         unsigned n=0,index=0;
         Time last=0;
         void add(Time value,Time at){
-            if(!last||at<last||at-last>=500000)n=index=0;
+            if(!last||at<last||at-last>=1000000)n=index=0;
             last=at;values[index]=value;index=(index+1)%6;n=std::min(6u,n+1);
         }
         Time estimate(Time now)const{
@@ -45,13 +45,14 @@ struct Budget29 {
     // disjoint moving averages give a floor when one stage starts drifting.
     Time dispatch=0,completion=0,host=0;
     Time until=0;
-    unsigned misses=0,level=0;
+    unsigned misses=0,gpuMisses=0,level=0;
+    bool gpuOverload()const{return (gpuMisses&(gpuMisses-1))!=0;}
     void observe(RequestCost sample,Time budget,Time end,bool changedScale){
         if(changedScale){
-            request={};misses=level=0;until=0;return;
+            request={};misses=gpuMisses=level=0;until=dispatch=completion=host=0;return;
         }
-        const bool cold=!request.last||end-request.last>=500000;
-        if(cold)misses=level=0;
+        const bool cold=!request.last||end-request.last>=1000000;
+        if(cold)misses=gpuMisses=level=0;
         auto update=[&](Time& avg,Time value){
             // Limit a single observation's influence on the floor. Repeated
             // slow jobs will also raise the untrimmed second-largest value.
@@ -63,10 +64,15 @@ struct Budget29 {
         request.add(sample.total(),end);
         const bool late=sample.total()>=budget;
         misses=((misses<<1)|unsigned(late))&15u;
+        // Timestamped compute must itself consume most of the window
+        // before attributing a miss to GPU load. Queue and wake delays
+        // alone are insufficient evidence, even with a long fence wait.
+        const bool gpuLate=late&&sample.measured&&sample.compute*4>=budget*3;
+        gpuMisses=((gpuMisses<<1)|unsigned(gpuLate))&15u;
         if(late&&(misses&(misses-1))){
             // Two actual overruns in four jobs. A probe that also overruns
             // extends the hold. Skips never count as new measurements.
-            until=end+(50000LL<<level);
+            until=end+((gpuOverload()?100000LL:50000LL)<<level);
             level=std::min(3u,level+1);
         }else if(!late){
             until=0;

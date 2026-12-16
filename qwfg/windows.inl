@@ -79,6 +79,7 @@ struct Metrics {
     uint64_t notices=0,wakes=0,empty=0,multiple=0;
     uint64_t retained=0,leased=0,pendingQueries=0,mailboxTaken=0;
     uint64_t bufferPeak=0,coalesced=0,focusDiscard=0,intervalChanges=0,intervalErrors=0;
+    uint64_t gpuHolds=0,requestHolds=0;
     uint64_t bufferedWaits=0,fgWithoutCredit=0,midRetryDrops=0;
     uint64_t cancelFocus=0,cancelCutoff=0,cancelReject=0,cancelLate=0,cancelStop=0;
     Average schedulingDelay,midDelay,realDelay,submitToFence;
@@ -186,6 +187,7 @@ void summary(Session& s,Us start,const char* label){
         " buffer_coalesced=",m.coalesced," buffer_focus_discard=",m.focusDiscard,
         " wgc_adjustments=",m.intervalChanges," wgc_adjust_errors=",m.intervalErrors);
     if(s.cfg.pipeline29)report("buffered_while_committed=",m.bufferedWaits,
+        " gpu_overload_skips=",m.gpuHolds," request_overload_skips=",m.requestHolds,
         " fg_launched_without_credit=",m.fgWithoutCredit," mid_retry_drops=",m.midRetryDrops,
         " async_fence_waits=",m.fenceWaitFallback," drained_without_copy=",m.canceledDrains,
         " cancel_focus=",m.cancelFocus," cancel_cutoff=",m.cancelCutoff,
@@ -492,7 +494,9 @@ struct IntervalProbe {
             auto value=api.MinUpdateInterval().count();
             before=std::to_string(value);
             if(cfg.pipeline29&&cfg.paced)target=cadence.start(cfg.cap,hz,value);
-            if(changeInterval(cfg.paced,value,target)){
+            if(cfg.pipeline29&&cfg.paced&&!cadence.enabled){
+                status=value<0?"invalid":"already_short_enough";
+            }else if(changeInterval(cfg.paced,value,target)){
                 status="set_failed";
                 api.MinUpdateInterval(winrt::Windows::Foundation::TimeSpan{target});
                 status="requested";

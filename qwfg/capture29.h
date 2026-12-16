@@ -15,10 +15,14 @@ struct CaptureInterval {
     bool enabled=false;
 
     Us start(unsigned cap,unsigned hz,Us before){
+        *this={};
+        // Leave an existing sub-millisecond interval untouched even though
+        // QWFG never requests one itself.
+        if(before<0||(before>0&&before<10000))return before;
         const Us display=hz?period(hz):period(cap);
         ceiling=std::max<Us>(1000,std::min(display,period(cap)*3/4))*10;
         if(before>=10000)ceiling=std::min(before,ceiling);
-        enabled=before>=0;
+        enabled=true;
         current=ceiling;
         return current;
     }

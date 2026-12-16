@@ -379,6 +379,12 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                 noLaunchCredit=!display.grant.acquire(display.latency.get());
             if(decision==Admission::generate&&p.creditMissing&&!noLaunchCredit)
                 display.grant.received(s,p,true);
+            if(noLaunchCredit&&p.a29&&!p.creditMissing){
+                // Wait for credit and worker completion concurrently. A grant
+                // is latched by the chain and survives a dropped midpoint.
+                p.creditMissing=true;
+                display.grant.miss(s,true);
+            }
             if(noLaunchCredit&&p.needsLaunchCredit()){
                 p.deferForCredit(nowUs());
                 display.grant.miss(s,false);
@@ -404,6 +410,10 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                 if(p.a29){
                     m.schedulingDelay.add((admission-next->frame.arrival)/1e3);
                     m.fgWithoutCredit+=noLaunchCredit;
+                    if(decision==Admission::budget&&admission<p.budget29.until){
+                        if(p.budget29.gpuOverload())++m.gpuHolds;
+                        else ++m.requestHolds;
+                    }
                 }
                 if(replacing){
                     ++m.abandoned;

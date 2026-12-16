@@ -709,7 +709,7 @@ struct Plan {
         decision.estimate=budget29.estimate(now);
         decision.slack=cutoff-now-budget29.required(now);
         if(now<budget29.until||decision.slack<=0){
-            decision.reason=now<budget29.until?"sustained_overload":
+            decision.reason=now<budget29.until?(budget29.gpuOverload()?"gpu_overload":"request_overload"):
                             cutoff-now<=800?"window_floor":"estimate";
             skip=Skip::budget;return Admission::budget;
         }
