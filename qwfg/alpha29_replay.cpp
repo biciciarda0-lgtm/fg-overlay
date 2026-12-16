@@ -204,6 +204,37 @@ void patchARecovery(){
     CHECK(isolated.estimate(start+49999)>0);
     CHECK(isolated.estimate(start+50000)==0);
 }
+void patchBSourceLimiter(){
+    for(unsigned fps:{30u,60u,72u}){
+        Source src(fps,true,true);
+        const Us dt=period(fps);
+        const Us jitter[]={0,-dt/7,dt/5,-dt/8,dt/6,0};
+        for(unsigned i=0;i<fps*2;++i){
+            const Us t=start+Us(i)*dt+jitter[i%6];
+            CHECK(src.accept(t,t)==Source::Take::frame);
+        }
+    }
+    Source old(72,true), modern(72,true,true);
+    CHECK(old.accept(start,start)==Source::Take::frame);
+    CHECK(modern.accept(start,start)==Source::Take::frame);
+    CHECK(old.accept(start+period(72)-1500,start+period(72))==Source::Take::limited);
+    CHECK(modern.accept(start+period(72)-1500,start+period(72))==Source::Take::frame);
+    for(unsigned cap:{30u,60u,72u}){
+        for(unsigned fps:{144u,240u,360u}){
+            Source src(cap,true,true);
+            unsigned n=0;
+            Us prev=0;
+            for(unsigned i=0;i<fps*2;++i){
+                Us t=start+Us(i)*period(fps);
+                if(src.accept(t,t)==Source::Take::frame){
+                    if(prev)CHECK(t-prev>=period(cap)*2/3);
+                    prev=t;++n;
+                }
+            }
+            CHECK(n<=cap*2+1&&n>=cap*2-2);
+        }
+    }
+}
 void drainAndCancel(){
     using Lease=std::shared_ptr<Frame>;
     CompletionSlot<Lease> slot;
@@ -243,5 +274,5 @@ void drainAndCancel(){
 }
 }
 int main(){
-    capture();buffering();orderedTickets();presentation();budgets();patchARecovery();drainAndCancel();
+    capture();buffering();orderedTickets();presentation();budgets();patchARecovery();patchBSourceLimiter();drainAndCancel();
 }
