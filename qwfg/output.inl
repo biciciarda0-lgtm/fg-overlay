@@ -749,7 +749,10 @@ void warpTest(unsigned width,unsigned height){
         hr(writer->ReleaseSync(1),"WARP release 1");
         require(reader->AcquireSync(1,1000)==S_OK,"WARP key 1");
         WorkerPhases phases;
-        auto copied=consumeOutput(other.get(),pass?nullptr:destination.get(),remote.get(),reader.get(),&phases);
+        // Exercise the checked copy gate on the canceled pass as well as
+        // the original helper. Rejecting the copy must still return key 0.
+        auto copied=pass?consumeOutputChecked(other.get(),reader.get(),&phases,[]{return false;}):
+            consumeOutput(other.get(),destination.get(),remote.get(),reader.get(),&phases);
         require((copied>=0)==(pass==0)&&phases.outputFlush==copied&&
                 (phases.outputCopy>=0)==(pass==0)&&phases.outputRelease>=0,"Keyed output copy/drain phases");
         // Replacing the shared bytes must not change the private result.

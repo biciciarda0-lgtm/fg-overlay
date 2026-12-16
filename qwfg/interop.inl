@@ -97,12 +97,11 @@ struct SharedImage {
 // All accesses to a shared texture are bracketed by the keyed mutex.
 // Flush submits the read on the D3D queue. The keyed handoff, not Flush,
 // orders the next writer. Only the worker may execute this transaction.
-Us consumeOutput(ID3D11DeviceContext* ctx,ID3D11Texture2D* dst,ID3D11Texture2D* shared,IDXGIKeyedMutex* mutex,
-                 WorkerPhases* phases=nullptr){
+template<class Copy>
+Us consumeOutputChecked(ID3D11DeviceContext* ctx,IDXGIKeyedMutex* mutex,WorkerPhases* phases,Copy copy){
     Us cost=-1;
-    if(dst){
-        Us start=phases?nowUs():0;
-        ctx->CopyResource(dst,shared);
+    Us start=phases?nowUs():0;
+    if(copy()){
         Us t=nowUs();ctx->Flush();cost=nowUs()-t;
         if(phases){phases->outputCopy=t-start;phases->outputFlush=cost;}
     }
@@ -110,6 +109,14 @@ Us consumeOutput(ID3D11DeviceContext* ctx,ID3D11Texture2D* dst,ID3D11Texture2D* 
     hr(mutex->ReleaseSync(0),"Output key release");
     if(phases)phases->outputRelease=nowUs()-releaseStart;
     return cost;
+}
+Us consumeOutput(ID3D11DeviceContext* ctx,ID3D11Texture2D* dst,ID3D11Texture2D* shared,IDXGIKeyedMutex* mutex,
+                 WorkerPhases* phases=nullptr){
+    return consumeOutputChecked(ctx,mutex,phases,[&]{
+        if(!dst)return false;
+        ctx->CopyResource(dst,shared);
+        return true;
+    });
 }
 struct Job {Real a,b;Us deadline;WorkerPhases* phases=nullptr;Us enqueued=0;Id epoch=0;};
 // Only value data crosses the submit/retire boundary. The Win32 key
@@ -294,7 +301,9 @@ struct Interop {
             return pub.accepts(id)&&s.running()&&focused(s.cfg.target)&&
                    s.ticketValid(job.epoch)&&copyBudget(nowUs(),job.deadline);
         };
-        lastGpuMs=duration.gpu_ms;
+        // A timestamp outside the full submit/wait interval is not trustworthy.
+        lastGpuMs=std::isfinite(duration.gpu_ms)&&duration.gpu_ms>0&&
+            duration.gpu_ms<=duration.host_ms+0.25?duration.gpu_ms:0;
         cache.publishB(id,false);
         const double completion=vk.fenceMs+(s.cfg.pipeline29?vk.overlapMs:0.);
         Us keyStart=nowUs();
@@ -303,7 +312,21 @@ struct Interop {
         // Only expose a normal D3D texture. The presenter never waits on
         // an external mutex and never holds one while calling DXGI.
         bool timely=fresh();
-        Us outputUs=consumeOutput(g.ctx.get(),timely?result.get():nullptr,output.tex.get(),output.mutex.get(),phases);
+        Us outputUs;
+        if(s.cfg.pipeline29&&timely){
+            outputUs=consumeOutputChecked(g.ctx.get(),output.mutex.get(),phases,[&]{
+                CopyTiming copyTiming;
+                ContextGuard guard(mt.get(),copyTiming);
+                // Revalidate after potentially waiting for the context.
+                // Do not acquire session/keyed locks or flush while holding it.
+                timely=copyBudget(guard.entered,job.deadline)&&pub.accepts(id)&&
+                       s.running()&&s.ticketValid(job.epoch);
+                if(timely)g.ctx->CopyResource(result.get(),output.tex.get());
+                return timely;
+            });
+        }else{
+            outputUs=consumeOutput(g.ctx.get(),timely?result.get():nullptr,output.tex.get(),output.mutex.get(),phases);
+        }
         Us released=nowUs();
         if(phases){
             phases->vulkan(keyStart-flight.releasedInputs,vk.queueMs,vk.fenceMs,duration.gpu_ms);
@@ -452,7 +475,9 @@ struct Worker {
             observedEpoch=j.epoch;
             if(submitted&&s.cfg.pipeline29)
                 observed.stages=RequestCost::split(observed.duration,t-j.enqueued,
-                    Us((gpu->vk.fenceMs+gpu->vk.overlapMs)*1000),Us(gpu->lastGpuMs*1000));
+                    // GPU work may begin before vkQueueSubmit returns.
+                    Us((gpu->vk.queueMs+gpu->vk.fenceMs+gpu->vk.overlapMs)*1000),
+                    Us(gpu->lastGpuMs*1000));
             if(j.phases){
                 j.phases->finishLag=nowUs()-observed.finished;
                 j.phases->dispatch=t-j.enqueued;

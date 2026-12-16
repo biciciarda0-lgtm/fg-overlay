@@ -235,6 +235,44 @@ void patchBSourceLimiter(){
         }
     }
 }
+void patchCTiming(){
+    auto c=RequestCost::split(2860,200,2360,300);
+    CHECK(c.measured&&c.dispatch==200&&c.compute==300&&c.residual==2060&&c.host==300&&c.total()==2860);
+    c=RequestCost::split(1000,200,300,305);
+    CHECK(c.measured&&c.compute==300&&c.residual==0&&c.total()==1000);
+    for(Us gpu:{0,-1,600}){
+        c=RequestCost::split(1000,200,300,gpu);
+        CHECK(!c.measured&&!c.compute&&c.residual==300&&c.total()==1000);
+    }
+    c=RequestCost::split(1000,1000,300,5);
+    CHECK(!c.measured&&!c.compute&&!c.residual&&c.total()==1000);
+    c=RequestCost::split(1000,200,10,50);
+    CHECK(!c.measured&&c.residual==10&&c.total()==1000);
+    c=RequestCost::split(4000,200,3200,3000);
+    CHECK(c.measured&&c.dispatch==200&&c.compute==3000&&c.residual==200&&c.host==600);
+    // A successful remeasurement must never rewrite previous observations.
+    Budget29 b;
+    const auto healthy=RequestCost::split(2600,200,2100,300);
+    const auto spike=RequestCost::split(11000,200,10200,300);
+    Us t=start;
+    for(unsigned i=0;i<4;++i){b.observe(healthy,7000,t,false);t+=step;}
+    b.observe(spike,7000,t,false);t+=step;
+    b.observe(spike,7000,t,false);
+    CHECK(!b.gpuOverload()&&b.until==t+50000);
+    const auto stored=b.request.values;
+    t=b.until+2600;b.observe(healthy,7000,t,false);
+    CHECK(!b.until&&b.request.values[4]==stored[4]&&b.request.values[5]==stored[5]);
+    t+=50000;b.observe(healthy,7000,t,false);
+    CHECK(b.request.values[4]==stored[4]&&b.request.values[5]==stored[5]);
+    t+=step;b.observe(spike,7000,t,false);
+    CHECK(b.until==t+100000);
+    // finish(false) acknowledges a matching ticket but never publishes it.
+    Publication pub;
+    pub.arm(10);
+    CHECK(pub.finish(10,false)&&pub.rejected==10&&!pub.ready);
+    pub.cancel();
+    CHECK(!pub.finish(10,true)&&!pub.ready);
+}
 void drainAndCancel(){
     using Lease=std::shared_ptr<Frame>;
     CompletionSlot<Lease> slot;
@@ -274,5 +312,5 @@ void drainAndCancel(){
 }
 }
 int main(){
-    capture();buffering();orderedTickets();presentation();budgets();patchARecovery();patchBSourceLimiter();drainAndCancel();
+    capture();buffering();orderedTickets();presentation();budgets();patchARecovery();patchBSourceLimiter();patchCTiming();drainAndCancel();
 }

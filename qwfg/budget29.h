@@ -6,7 +6,7 @@
 
 namespace qw {
 // Microseconds. Partition one measured enqueue-to-finish interval. GPU
-// timestamps overlap the queue-to-fence span. Treat its unmeasured part
+// timestamps overlap the submit-through-fence span. Treat its unmeasured part
 // (queue delay, external ownership and host wake) as a residual, never as
 // a second GPU charge. Without timestamps the whole span is unclassified.
 struct RequestCost {
@@ -18,8 +18,12 @@ struct RequestCost {
         if(duration<=0)return {};
         dispatch=std::clamp<Time>(dispatch,0,duration);
         completion=std::clamp<Time>(completion,0,duration-dispatch);
-        const bool valid=gpu>0&&gpu<=completion;
-        return {dispatch,valid?gpu:0,completion-(valid?gpu:0),duration-dispatch-completion,valid};
+        // The CPU and GPU clocks can disagree slightly. Never count a zero
+        // span as measured, and bound tolerance both absolutely and relatively.
+        const bool valid=completion>0&&gpu>0&&
+            gpu-completion<=std::min<Time>(250,completion/8);
+        const Time compute=valid?std::min(gpu,completion):0;
+        return {dispatch,compute,completion-compute,duration-dispatch-completion,valid};
     }
 };
 

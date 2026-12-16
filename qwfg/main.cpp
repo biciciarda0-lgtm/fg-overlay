@@ -581,6 +581,9 @@ struct Bench {
         }
         return completeSubmission(next!=nullptr,timeout,workWhileQueued,false);
     }
+    static constexpr bool shouldPollFence(Clock::duration age){
+        return age>=std::chrono::microseconds(50);
+    }
     double completeSubmission(bool live,uint64_t timeout,const QueuedWork* workWhileQueued,bool deferred){
         const auto queued=queuedAt;
         // Only independent host work may overlap this submission. Never
@@ -589,7 +592,8 @@ struct Bench {
         VkResult rc=VK_NOT_READY;
         if(deferred){
             waitStart=Clock::now();
-            rc=api.vkGetFenceStatus(device,fence);
+            if(shouldPollFence(waitStart-queued))
+                rc=api.vkGetFenceStatus(device,fence);
         }else if(workWhileQueued){
             workWhileQueued->run(workWhileQueued->data);
             waitStart=Clock::now();
@@ -777,6 +781,8 @@ struct Bench {
     Sample finishSample(Sample result,bool stamps){
         if(reduced)front^=1;
         if(stamps){
+            // Missing timestamps are unknown, not a measurement from a prior job.
+            result.gpu_ms=result.down=result.core=result.up=0;
             uint64_t ticks[4]{};
             auto rc=api.vkGetQueryPoolResults(device,queries,0,queryCount(),sizeof(ticks),ticks,sizeof(uint64_t),VK_QUERY_RESULT_64_BIT);
             if(rc==VK_SUCCESS){

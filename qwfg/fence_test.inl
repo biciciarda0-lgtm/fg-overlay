@@ -14,7 +14,22 @@ struct FenceReplay {
         ++waits;
         return all&&timeout==3'000'000'000ull?completion:VK_ERROR_UNKNOWN;
     }
+    static VkResult VKAPI_CALL notReady(VkDevice,VkQueryPool,uint32_t,uint32_t,size_t,void*,VkDeviceSize,VkQueryResultFlags flags){
+        require(flags==VK_QUERY_RESULT_64_BIT,"Timestamp read must not block");
+        return VK_NOT_READY;
+    }
     static void run(){
+        require(!Bench::shouldPollFence(std::chrono::microseconds(0))&&
+                !Bench::shouldPollFence(std::chrono::microseconds(49))&&
+                Bench::shouldPollFence(std::chrono::microseconds(50)),"Fence poll threshold");
+        {
+            Bench b;
+            b.reduced=true;
+            b.api.vkGetQueryPoolResults=notReady;
+            auto sample=b.finishSample({1,2,3,4,5,0},true);
+            require(!sample.gpu_ms&&!sample.down&&!sample.core&&!sample.up&&sample.host_ms==2,
+                    "Unavailable GPU query retained stale timing");
+        }
         for(auto result:{VK_SUCCESS,VK_NOT_READY,VK_TIMEOUT,VK_ERROR_DEVICE_LOST}){
             Bench b;
             b.api.vkEndCommandBuffer=end;
@@ -31,6 +46,8 @@ struct FenceReplay {
             bool blocked=false;
             try{b.begin();}catch(const std::logic_error&){blocked=true;}
             require(blocked,"In-flight pool reset allowed");
+            // Deterministically exercise the poll path, independent of CPU speed.
+            b.queuedAt=Clock::now()-std::chrono::microseconds(100);
             bool failed=false;
             try{b.retire({});}catch(const std::runtime_error&){failed=true;}
             require(polls==1&&waits==unsigned(status==VK_NOT_READY),"Unexpected fence waits");
