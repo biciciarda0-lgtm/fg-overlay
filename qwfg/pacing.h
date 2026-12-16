@@ -73,6 +73,7 @@ struct Source {
     bool limiter29;
     bool paced31=false;
     bool uncapped=false; // diagnostic only; timestamp validation remains active
+    Us capInterval=0; // when nonzero, decouples rate-limit interval from timestamp validation interval
     unsigned fastRun=0;
     enum class Take {frame,invalid,limited};
     enum class Reject {none,zero,duplicate,backward,future,old};
@@ -93,19 +94,20 @@ struct Source {
         if(stamp<last)return reject(Reject::backward);
         if(stamp>now+maxLead(interval))return reject(Reject::future);
         if(now-stamp>=maxAge(interval))return reject(Reject::old);
+        const Us rateInterval=capInterval?capInterval:interval;
         const Us raw=stamp-last;
-        if(paced31)fastRun=last&&raw>=interval*4/5&&raw<=interval*6/5?std::min(4u,fastRun+1):0;
+        if(paced31)fastRun=last&&raw>=rateInterval*4/5&&raw<=rateInterval*6/5?std::min(4u,fastRun+1):0;
         last=stamp;
         // Allow at most one third of a period of phase lead at high rates.
         // A single short callback after a slow stream must not change policy.
-        const bool fast=fastRun==4&&paced31&&limiter29&&interval<=period(60)&&target&&accepted&&
-                        stamp-accepted<=interval*2;
-        const Us tolerance=fast?interval/3:limiter29?interval/6:interval/12;
-        if(!uncapped && limiter29 && target && accepted && stamp-accepted<interval*2/3)return Take::limited;
+        const bool fast=fastRun==4&&paced31&&limiter29&&rateInterval<=period(60)&&target&&accepted&&
+                        stamp-accepted<=rateInterval*2;
+        const Us tolerance=fast?rateInterval/3:limiter29?rateInterval/6:rateInterval/12;
+        if(!uncapped && limiter29 && target && accepted && stamp-accepted<rateInterval*2/3)return Take::limited;
         if(!uncapped && target && stamp+tolerance<target)return Take::limited;
         // Only a confirmed break in accepted timestamps or a lost lease/focus
         // creates a sequence hole. Never replay old frames after a clock jump.
-        jumped=accepted && stamp-accepted>(adaptive?adaptiveMaxSpan:interval*3/2);
+        jumped=accepted && stamp-accepted>(adaptive?adaptiveMaxSpan:rateInterval*3/2);
         if(jumped)target=0;
         if(serial && (jumped||interrupted))++serial;
         interrupted=false;
@@ -115,11 +117,11 @@ struct Source {
         bad=0;accepted=stamp;
         // Advance one whole slot even on an early acceptance. Keep only
         // 1/6 period of late credit, so a stall cannot fund a burst.
-        if(fast&&!jumped)target=std::max(target,stamp-interval/6);
-        else if(!target || stamp-target>=(limiter29?interval:interval/2))target=stamp;
-        else if(limiter29 && stamp>target && stamp-target>interval/3)
-            target+=std::min(stamp-target-interval/3,interval/8);
-        target+=interval;
+        if(fast&&!jumped)target=std::max(target,stamp-rateInterval/6);
+        else if(!target || stamp-target>=(limiter29?rateInterval:rateInterval/2))target=stamp;
+        else if(limiter29 && stamp>target && stamp-target>rateInterval/3)
+            target+=std::min(stamp-target-rateInterval/3,rateInterval/8);
+        target+=rateInterval;
         ++serial;
         return Take::frame;
     }
@@ -417,6 +419,44 @@ struct MixedCadence {
         return std::min(shortArrival[1],std::max(shortArrival[0],shortSpan-std::max<Us>(2000,shortSpan/8)));
     }
 };
+// Bounded fractional slot budget for Alpha 4.0 dynamic midpoint scheduling.
+// Accumulates spare display-slot time (span - displayPeriod) capped at one
+// displayPeriod so high-rate streams (e.g. 80/90/120 FPS @ 144 Hz) generate
+// only as many midpoints as spare display slots safely allow.
+struct FractionalBudget {
+    Us creditUs=0;
+    bool eligible(Us span,Us displayPeriod){
+        if(displayPeriod<=0||span<=displayPeriod+displayPeriod/16){
+            creditUs=0;
+            return false;
+        }
+        const Us spare=std::min(span-displayPeriod,displayPeriod);
+        if(creditUs<displayPeriod)creditUs=std::min(displayPeriod*2-1,creditUs+spare);
+        return creditUs>=displayPeriod;
+    }
+    void consume(Us displayPeriod){
+        creditUs=displayPeriod>0&&creditUs>=displayPeriod?creditUs-displayPeriod:0;
+    }
+};
+// Recent cadence & jitter window for Alpha 4.0 dynamic midpoint scheduling.
+struct CadenceWindow {
+    static constexpr unsigned history=8;
+    Us samples[history]{};
+    unsigned count=0,cursor=0;
+    Us minSpan=0,maxSpan=0,jitter=0;
+    void observe(Us span){
+        if(span<=0)return;
+        samples[cursor]=span;
+        cursor=(cursor+1)%history;
+        count=std::min(history,count+1);
+        minSpan=maxSpan=samples[0];
+        for(unsigned i=1;i<count;++i){
+            minSpan=std::min(minSpan,samples[i]);
+            maxSpan=std::max(maxSpan,samples[i]);
+        }
+        jitter=maxSpan-minSpan;
+    }
+};
 // Exactly one ordered output ticket. The worker's result is identified by B.
 // A worker completion cannot itself advance the presentation cursor.
 struct Plan {
@@ -430,14 +470,17 @@ struct Plan {
     Frame last{}, pending{};
     Skip skip=Skip::none;
     bool mid=false,creditMissing=false,enabled,stopped=false,afterMid=false;
-    bool adaptive; Us refreshSpan,minMidGap;
+    bool adaptive; Us refreshSpan,minMidGap,displayPeriod;
     bool midDelayed=false,overBudget=false,recoveryProbe=false;
     RealPhase phase{};
     BudgetRecovery recovery{};
     BudgetDecision decision{};
     bool stable,a2,a21,a22,a23,a27,a28,a29;
     Budget29 budget29{};
+    CadenceWindow cadence40{};
+    FractionalBudget fractional40{};
     bool paced31=false; // configuration survives focus resets
+    bool priority40=false; // configuration survives focus resets
     Us lifetime()const{return a29?std::clamp<Us>(step*3/2,20000,50000):maxAge(step);}
     bool acceptsCapture()const{return !a29||!pending.id;}
     bool needsLaunchCredit()const{return !a29;}
@@ -452,9 +495,9 @@ struct Plan {
     Us guardFloor=0,guardAdvance=0,balancedShift=0;
     explicit Plan(unsigned cap,unsigned hz,bool x2,bool dynamic=false,bool a1=false,bool fast=false,bool guarded=false,bool balanced=false,bool stutter=false,bool nextRecovery=false,bool dynamicBudget=false,bool pipeline=false):
         step(period(cap)),enabled(x2&&doubleRate(cap,hz)),adaptive(dynamic),
-        refreshSpan(hz?period(hz)*2:step),minMidGap(minPresentGap(hz)),stable(a1&&enabled&&dynamic),a2((fast||guarded||balanced||stutter)&&!stable&&enabled&&dynamic),a21(guarded&&a2),a22((balanced||stutter)&&a2),a23(stutter&&a2),a27(nextRecovery&&a23),a28(dynamicBudget&&a27),a29(pipeline){}
+        refreshSpan(hz?period(hz)*2:step),minMidGap(minPresentGap(hz)),displayPeriod(hz?period(hz):0),stable(a1&&enabled&&dynamic),a2((fast||guarded||balanced||stutter)&&!stable&&enabled&&dynamic),a21(guarded&&a2),a22((balanced||stutter)&&a2),a23(stutter&&a2),a27(nextRecovery&&a23),a28(dynamicBudget&&a27),a29(pipeline){}
     void reset(){
-        budget29={};frameBudget={};
+        budget29={};cadence40={};fractional40={};frameBudget={};
         phase={};recovery={};recovery27={};decision={};cadenceGuard={};mixedCadence={};spikeRecovery={};guardFloor=guardAdvance=balancedShift=0;last={};pending={};mid=creditMissing=afterMid=false;
         retry=cost=cool=sampleEnd=costAt=lastRealPresent=presentCost=presentAt=0;
         probeDelay=transientRetry;overBudget=recoveryProbe=false;
@@ -588,7 +631,8 @@ struct Plan {
         Us host=f.arrival-last.arrival;
         if(!f.trusted||!last.trusted)skip=Skip::clock;
         else if(f.id!=last.id+1)skip=Skip::sequence;
-        else if(delta<(adaptive?std::max(step*2/3,refreshSpan*9/10):step*2/3))skip=Skip::sourceFast;
+        else if(priority40&&displayPeriod>0&&delta<displayPeriod+displayPeriod/16){fractional40.creditUs=0;skip=Skip::sourceFast;}
+        else if(!(priority40&&displayPeriod>0)&&delta<(adaptive?std::max(step*2/3,refreshSpan*9/10):step*2/3))skip=Skip::sourceFast;
         else if(delta>(adaptive?adaptiveMaxSpan:step*3/2))skip=Skip::sourceSlow;
         else if(host<(adaptive?delta*2/3:step/2))skip=Skip::hostFast;
         else if(host>(adaptive?delta*3/2:step*7/4))skip=Skip::hostSlow;
@@ -605,11 +649,25 @@ struct Plan {
         // Base pacing on the source interval. Bound host lag and compressed
         // callbacks. Leave room for real even on a late or jittery tick.
         Us span=adaptive?std::min(delta,host):std::min({step,delta,host});
+        if(priority40)cadence40.observe(span);
+        if(priority40&&displayPeriod>0&&!fractional40.eligible(span,displayPeriod)){
+            skip=Skip::sourceFast;
+            return Admission::cadence;
+        }
         Us anchor=std::min(f.arrival,f.source+step/2);
         midDue=anchor+span/4;
         cutoff=midDue+span/5;
-        Us targetReal=stable?realDue:std::max(f.source,midDue+span/2);
-        if(a29)return scheduleOptional(now,span,targetReal);
+        Us targetReal=stable?realDue:
+            (priority40&&span<refreshSpan*9/10)?std::max(f.source,anchor+span-std::max<Us>(900,span/8)):
+            std::max(f.source,midDue+span/2);
+        if(a29){
+            const Admission ad=scheduleOptional(now,span,targetReal);
+            if(priority40){
+                if(ad==Admission::generate)fractional40.consume(displayPeriod);
+                else if(displayPeriod>0)fractional40.creditUs=std::min(fractional40.creditUs,displayPeriod);
+            }
+            return ad;
+        }
         if((a21||a22)&&guardFloor>0){
             // Reserve time for dispatch/Present before the earliest recently
             // observed next callback. Use only fresh Present costs. Never
@@ -725,8 +783,15 @@ struct Plan {
         const Us draw=decision.present?decision.present:600;
         // Bound long or mixed input gaps. Charge the draw and spacing once
         // against the real target. No second Present check in the estimator.
-        const Us limit=pending.arrival+std::min(span*3/4,step);
+        const Us capSpan=(priority40&&span<refreshSpan*9/10)?
+            (span-std::max<Us>(draw+300,span/8)):std::min(span*3/4,step);
+        const Us limit=pending.arrival+capSpan;
         targetReal=std::max(pending.source,std::min({targetReal,limit,expiry-minMidGap}));
+        if(priority40&&displayPeriod>0&&cadence40.count>=3&&
+           cadence40.jitter>displayPeriod/2&&cadence40.minSpan<refreshSpan*9/10){
+            const Us jitterBound=pending.arrival+std::max<Us>(minMidGap,cadence40.minSpan-draw);
+            targetReal=std::max(pending.source,std::min(targetReal,jitterBound));
+        }
         if(guardFloor>0){
             const Us guarded=std::max(pending.source,pending.arrival+guardFloor-draw);
             guardAdvance=std::max<Us>(0,targetReal-guarded);

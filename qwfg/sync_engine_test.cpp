@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Deterministic production-code tests for QW Sync Engine (Alpha 4.0 Package B).
+// Deterministic production-code tests for QW Sync Engine (Alpha 4.0 Package C).
 #include "sync_engine.h"
 #include "capture29.h"
 #include "completion_slot.h"
@@ -20,17 +20,23 @@ namespace {
 constexpr Us t0 = 1000000;
 constexpr unsigned displayHz = 144;
 
-Plan make40Plan(bool x2 = true) {
-    Plan p(autoCap(displayHz), displayHz, x2, true, false, false, false, false, true, true, true, true);
+Plan make40Plan(bool x2 = true, unsigned cap = 0) {
+    const unsigned effectiveCap = cap ? cap : autoCap(displayHz);
+    Plan p(effectiveCap, displayHz, x2, true, false, false, false, false, true, true, true, true);
     p.paced31 = true;
+    p.priority40 = true;
     return p;
 }
 
-void runRateScenario(unsigned fps, bool variable68to90, bool uncappedDiag) {
-    Source src(autoCap(displayHz), true, true);
+void runRateScenario(unsigned fps, bool variable68to90, bool uncappedDiag, unsigned explicitCap = 0) {
+    const unsigned effectiveCap = explicitCap ? explicitCap : autoCap(displayHz);
+    Source src(effectiveCap, true, true);
     src.paced31 = true;
     src.uncapped = uncappedDiag;
-    Plan plan = make40Plan(!uncappedDiag);
+    if (!uncappedDiag && !explicitCap) {
+        src.capInterval = period(displayHz);
+    }
+    Plan plan = make40Plan(!uncappedDiag, explicitCap);
     SyncEngine sync;
     RealAudit audit(true);
 
@@ -133,11 +139,30 @@ void runRateScenario(unsigned fps, bool variable68to90, bool uncappedDiag) {
 
     CHECK(sync.counters.presentReal == accepted);
     CHECK(sync.counters.expiredReal == 0);
-    if (!uncappedDiag) {
-        CHECK(sync.counters.presentMid > 0);
-    } else {
+    if (uncappedDiag) {
         CHECK(sync.counters.presentMid == 0 && sync.counters.admitGenerate == 0);
         if (variable68to90) CHECK(accepted == 240);
+    } else if (!variable68to90 && !explicitCap && fps >= displayHz) {
+        if (fps == displayHz) {
+            CHECK(accepted == 240);
+            CHECK(sync.counters.presentMid == 0);
+        } else {
+            CHECK(accepted <= 150);
+            CHECK(sync.counters.presentMid <= 25);
+        }
+    } else if (!variable68to90 && !explicitCap && fps > autoCap(displayHz)) {
+        CHECK(accepted == 240);
+        if (fps == 80) CHECK(sync.counters.presentMid >= 180 && sync.counters.presentMid <= 195);
+        else if (fps == 90) CHECK(sync.counters.presentMid >= 135 && sync.counters.presentMid <= 148);
+        else if (fps == 120) CHECK(sync.counters.presentMid >= 40 && sync.counters.presentMid <= 52);
+        else CHECK(sync.counters.presentMid > 0);
+    } else {
+        if (variable68to90) {
+            CHECK(accepted == 240);
+            CHECK(sync.counters.presentMid >= 100);
+        }
+        if (explicitCap && fps > explicitCap) CHECK(accepted <= 125);
+        CHECK(sync.counters.presentMid > 0);
     }
 
     std::ostringstream oss;
@@ -467,10 +492,35 @@ void testCentralizedCoordination() {
 }
 }
 
+void testFractionalBudgetBounds() {
+    FractionalBudget fb;
+    const Us disp = period(144);
+    // At display rate, credit resets and never grants midpoints
+    CHECK(!fb.eligible(disp, disp));
+    CHECK(fb.creditUs == 0);
+    // At 120 FPS (8333 us), 1 in 5 pairs is eligible
+    unsigned hits120 = 0;
+    for (int i = 0; i < 100; ++i) {
+        if (fb.eligible(period(120), disp)) {
+            ++hits120;
+            fb.consume(disp);
+        }
+        CHECK(fb.creditUs < disp);
+    }
+    CHECK(hits120 == 20);
+    // Credit remains strictly bounded (< 2*displayPeriod) even if not consumed
+    for (int i = 0; i < 10; ++i) {
+        CHECK(fb.eligible(period(30), disp));
+        CHECK(fb.creditUs <= 2 * disp - 1);
+    }
+}
+
 int main() {
-    for (unsigned fps : {30u, 60u, 72u}) {
+    testFractionalBudgetBounds();
+    for (unsigned fps : {30u, 60u, 72u, 80u, 90u, 120u, 144u, 240u}) {
         runRateScenario(fps, false, false);
     }
+    runRateScenario(120u, false, false, /*explicitCap=*/60u);
     runRateScenario(0, true, false);
     runRateScenario(0, true, true);
     testEarlyAndLateGpuResults();
@@ -482,6 +532,6 @@ int main() {
     testPreemptionFocusAndShutdown();
     testCompletedResultIdentityAndEpochGuard();
     testCentralizedCoordination();
-    std::cout << "sync_engine_test: 30/60/72/68-90 FPS @ 144 Hz, early/late GPU, full slot, 18/35 ms GPU, 50/120/200 ms stalls, cancel, shutdown, epoch/identity guard & centralized coordination passed\n";
+    std::cout << "sync_engine_test: 30/60/72/80/90/120/144/240 FPS (fractional FG), explicit 60 cap, 68-90 jitter @ 144 Hz, early/late GPU, full slot, 18/35 ms GPU, 50/120/200 ms stalls, cancel, shutdown, epoch/identity guard & centralized coordination passed\n";
     return 0;
 }

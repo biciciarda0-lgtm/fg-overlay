@@ -1,4 +1,11 @@
-# QWFG 1.1.0 Alpha 2.7 · bounded recovery and interop
+# QWFG 1.1.0 Alpha 4.0 C · dynamic FG and QW presenter
+
+## Alpha 4.0 Package C architecture
+- **Display-bounded source intake (`priority40` Auto)**: `Source::capInterval` decouples rate limiting (`period(hz)`) from WGC timestamp lead/age validation (`Source::interval = period(autoCap(hz))`), removing the mandatory half-refresh cap in `priority40` Auto while honoring explicit user caps (`explicitCap`) and preserving legacy/Alpha 3.1 behavior.
+- **Fractional, jitter- and slot-aware midpoint scheduling**: `Plan` owns all timing deadlines (`realDue`, `midDue`, `cutoff`, `expiry`, `retry`), tracks recent cadence/jitter via `CadenceWindow` (`cadence40`), and gates optional midpoints above half-refresh using a bounded `FractionalBudget` (`fractional40`, accumulating `span - displayPeriod` capped at one `displayPeriod`). On 144 Hz, this targets up to 30+30, 60+60, 72+72, 80+64, 90+54, 120+24, and 144+0 while preserving real-frame priority, GPU budget gates, and bounded latency.
+- **Single coordination & observability**: `SyncEngine` coordinates admission, slot/epoch validation, preemption, and draw outcomes on one snapshot without duplicating `Plan` deadlines. `Sample`, `intervalLog()`, and F10 `Hud::update` report admission, queue pressure, preemption, adaptive switches, sync drops, and `Scanout N/A` / `physical_scanout=unknown`.
+
+## Alpha 2.7 architecture (historical baseline)
 
 ## Alpha 2.7 architecture
 The new recovery policy is enabled by the separate Alpha 2.7 timing option.

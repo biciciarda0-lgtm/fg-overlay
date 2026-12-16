@@ -49,7 +49,7 @@ struct Config {
     bool paced=false,trace=false,stable=false,fastBudget=false,guardedCadence=false,balancedCadence=false,stutterRecovery=false;
     bool workerPhases=false;
     Scale scale=Scale::native;
-    bool recovery27=false,dynamic28=false,pipeline29=false,priority40=false;
+    bool recovery27=false,dynamic28=false,pipeline29=false,priority40=false,explicitCap=false;
 };
 struct Average {
     uint64_t n=0;
@@ -157,7 +157,8 @@ struct Session {
         std::lock_guard g(mutex);
         if(!buffer.count)return {};
         const Us now=nowUs();
-        if(buffer.behind(now,period(cfg.cap))){
+        const Us behindStep=(cfg.priority40&&!cfg.explicitCap&&totals.hz)?period(totals.hz):period(cfg.cap);
+        if(buffer.behind(now,behindStep)){
             auto old=buffer.pop();
             if(cfg.priority40)audit.finish(old.lease->frame.rawId,Outcome::coalesced,now,old.lease->frame.id);
             totals.overwriteAge.add((now-old.at)/1e3);++totals.coalesced;
@@ -305,6 +306,10 @@ struct Sample {
     CopyCounts copies{};
     uint64_t avoided=0,reused=0;
     double logicalCopyMiBs=0;
+    uint64_t admitSeed=0,admitGenerate=0,admitCadence=0,admitPressure=0,admitBudget=0,admitRefresh=0,admitStale=0;
+    uint64_t preemptCapture=0,dropCutoff=0,dropLateGpu=0,dropCreditTimeout=0,dropRejected=0,dropDrawLate=0,dropRetryLimit=0,dropFocus=0,dropStop=0;
+    uint64_t stallRecoveries=0,coalesced=0,bufferedWaits=0,bufferPeak=0,scaleSwitches=0;
+    double admitDelay=-1;
     static double mean(const Average& a,const Average& b){
         return a.n>b.n?(a.sum-b.sum)/(a.n-b.n):-1.;
     }
@@ -356,6 +361,28 @@ struct Sample {
         avoided=(a.inputAvoided-b.inputAvoided)+(a.backAvoided-b.backAvoided);
         reused=a.cacheReuseAfterCancel-b.cacheReuseAfterCancel;
         logicalCopyMiBs=copies.logicalMiBs(a.frameBytes,seconds);
+        admitSeed=a.sync.admitSeed-b.sync.admitSeed;
+        admitGenerate=a.sync.admitGenerate-b.sync.admitGenerate;
+        admitCadence=a.sync.admitCadence-b.sync.admitCadence;
+        admitPressure=a.sync.admitPressure-b.sync.admitPressure;
+        admitBudget=a.sync.admitBudget-b.sync.admitBudget;
+        admitRefresh=a.sync.admitRefresh-b.sync.admitRefresh;
+        admitStale=a.sync.admitStale-b.sync.admitStale;
+        preemptCapture=a.sync.preemptCaptureWaiting-b.sync.preemptCaptureWaiting;
+        dropCutoff=a.sync.dropCutoff-b.sync.dropCutoff;
+        dropLateGpu=a.sync.dropLateGpu-b.sync.dropLateGpu;
+        dropCreditTimeout=a.sync.dropCreditTimeout-b.sync.dropCreditTimeout;
+        dropRejected=a.sync.dropRejected-b.sync.dropRejected;
+        dropDrawLate=a.sync.dropDrawLate-b.sync.dropDrawLate;
+        dropRetryLimit=a.sync.dropRetryLimit-b.sync.dropRetryLimit;
+        dropFocus=a.sync.dropFocus-b.sync.dropFocus;
+        dropStop=a.sync.dropStop-b.sync.dropStop;
+        stallRecoveries=a.sync.stallRecoveries-b.sync.stallRecoveries;
+        coalesced=a.coalesced-b.coalesced;
+        bufferedWaits=a.bufferedWaits-b.bufferedWaits;
+        bufferPeak=a.bufferPeak;
+        scaleSwitches=a.scaleSwitches-b.scaleSwitches;
+        admitDelay=mean(a.schedulingDelay,b.schedulingDelay);
     }
 };
 void intervalLog(const Sample& v,unsigned hud){
@@ -391,6 +418,14 @@ void intervalLog(const Sample& v,unsigned hud){
         " gpu_overload_skips=",v.gpuHolds," request_overload_skips=",v.requestHolds,
         " short_present_gap_to_mid=",v.shortToMid," short_present_gap_to_real=",v.shortToReal,
         " capture_copies=",v.copies.capture," input_copies=",v.copies.input," result_copies=",v.copies.result," back_copies=",v.copies.back,
+        " admit_seed=",v.admitSeed," admit_generate=",v.admitGenerate," admit_cadence=",v.admitCadence,
+        " admit_pressure=",v.admitPressure," admit_budget=",v.admitBudget," admit_refresh=",v.admitRefresh,
+        " admit_stale=",v.admitStale," preempt_capture=",v.preemptCapture,
+        " drop_cutoff=",v.dropCutoff," drop_late_gpu=",v.dropLateGpu," drop_credit_timeout=",v.dropCreditTimeout,
+        " drop_rejected=",v.dropRejected," drop_draw_late=",v.dropDrawLate," drop_retry_limit=",v.dropRetryLimit,
+        " drop_focus=",v.dropFocus," drop_stop=",v.dropStop," stall_recoveries=",v.stallRecoveries,
+        " buffer_coalesced=",v.coalesced," buffered_waits=",v.bufferedWaits," buffer_peak=",v.bufferPeak,
+        " scale_switches=",v.scaleSwitches," admit_delay_ms=",v.admitDelay,
         " logical_copy_mib_s=",v.logicalCopyMiBs," stale_copies_avoided=",v.avoided," canceled_input_reused=",v.reused," hud=",hud);
 }
 unsigned refresh(HMONITOR monitor){
@@ -595,6 +630,10 @@ void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
     Source source(s.cfg.cap,true,s.cfg.pipeline29);
     source.paced31=s.cfg.pipeline29&&s.cfg.paced;
     source.uncapped=s.cfg.mode==Mode::realDiagnostic;
+    if(s.cfg.priority40&&!s.cfg.explicitCap&&s.cfg.mode!=Mode::realDiagnostic){
+        const unsigned displayHz=s.snapshot().hz;
+        source.capInterval=period(displayHz?displayHz:120);
+    }
     Us lastKick=0,priorRaw=0,priorArrival=0,priorClose=0,priorWork=0;
     Us priorDequeued=0;
     unsigned queued=0;

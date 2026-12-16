@@ -1,4 +1,13 @@
-# QWFG 1.1.0 Alpha 2.7 · validation
+# QWFG 1.1.0 Alpha 4.0 C · validation
+
+## Alpha 4.0 Package C deterministic gates
+`sync_engine_test` runs production-path `Source`, `Plan`, `SyncEngine`, `Publication`, `CompletionSlot`, and `RealAudit` across:
+- 30, 60, 72, 80, 90, 120, 144, and 240 FPS @ 144 Hz (`priority40` Auto with `capInterval = period(144)` and `FractionalBudget` verifying fractional FG throughput at 80/90/120 FPS and 0 FG at >=144 FPS).
+- Explicit 60 FPS user cap with 120 FPS input @ 144 Hz (`explicitCap = 60`).
+- 68–90 FPS variable jitter @ 144 Hz and `realDiagnostic` uncapped mode.
+- Early/late GPU results, busy slot draining, 18 ms and 35 ms GPU latencies, 50/120/200 ms stalls, preemption, focus reset, shutdown, and epoch/identity guards.
+
+## Alpha 2.7 candidate gates (historical baseline)
 
 ## Alpha 2.7 candidate gates
 `alpha27_replay` exercises isolated/outlasting/repeated GPU overruns under

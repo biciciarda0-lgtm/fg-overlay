@@ -1,6 +1,6 @@
-# QWFG 1.1.0 Alpha 4.0 B · Windows x64
+# QWFG 1.1.0 Alpha 4.0 C · Windows x64
 
-Package B coordinates GPU results by frame and focus epoch. It defaults to X2 real priority. Choose X2 pipeline / Alpha 3.1 for comparison.
+Package C removes the mandatory half-refresh source cap (`autoCap(hz)`) in the Alpha 4.0 priority path (`priority40`) when `Auto` is selected, bounding source intake by display capacity (`hz`) while respecting explicit user caps (30, 60, 72) and preserving WGC timestamp lead validation. It defaults to `X2 real priority / 4.0 C`. Choose `X2 pipeline / Alpha 3.1` for comparison.
 Real diagnostic bypasses the source limiter and ignores the cap selector. Its logged cap
 is the reference for clock validation only. No Vulkan interpolation worker runs in this mode.
 X2 retains its configured source limit. The presenter can withdraw an optional midpoint
@@ -11,7 +11,7 @@ The raw ID identifies the capture. Frame ID zero indicates no accepted ticket.
 Omitted rows still contribute to totals. A successful Present cannot establish scanout.
 
 
-X2 defaults to Alpha 4.0 B. F10 shows interval counts for GPU/request holds, estimate and window skips, and gaps between successful Presents. The 50 ms count includes 100 ms gaps. Residual includes host and synchronization time. Real counts presented source frames, not game FPS.
+X2 defaults to Alpha 4.0 C. F10 shows interval counts for capture, admission (`gen/cad/prs/bdg/stl`), queue pressure (`pk/coal/wait`), preemption, adaptive scaling, sync drops (`cut/late/cred/rej/rty`), GPU/request holds, estimate and window skips, and gaps between successful Presents. The 50 ms count includes 100 ms gaps. Residual includes host and synchronization time. Real counts presented source frames, not game FPS.
 
 Varsayılan X2 zamanlaması Alpha 4.0 B. Ayrıntılı F10 ekranı bütçe retlerini ve başarılı Present çağrıları arasındaki uzun aralıkları gösterir. 50 ms sayacı 100 ms üzerini de içerir. Residual, CPU ve senkronizasyon beklemelerini de kapsayabilir. Real, QWFG’nin sunduğu kaynak kareleri sayar. Oyun FPS’i farklı olabilir.
 
@@ -59,7 +59,7 @@ Choose **System WGC**, **Auto**, **X2 / Game overlay / Native** and select one t
 | X2 stutter / Alpha 2.3 | A2.2 timing + original worker-spike recovery |
 | X2 recovery / Alpha 2.7 | Bounded adaptive retry policy |
 | X2 pipeline / Alpha 3.1 | Bounded capture and adaptive budget |
-| X2 real priority / 4.0 B | Real priority (default) |
+| X2 real priority / 4.0 C | Real priority + dynamic display-bounded FG (default) |
 | X2 dynamic / Alpha 2.8 | Dynamic budget |
 
 Alpha 2.4 adds an optional way to find where a slow worker request spent

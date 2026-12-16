@@ -220,7 +220,7 @@ LRESULT CALLBACK hudProc(HWND h,UINT msg,WPARAM w,LPARAM l){
         FillRect(dc,&r,reinterpret_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
         SetBkMode(dc,TRANSPARENT);SetTextColor(dc,RGB(160,240,218));
         auto old=SelectObject(dc,GetStockObject(DEFAULT_GUI_FONT));
-        wchar_t value[1024]{};GetWindowTextW(h,value,1024);
+        wchar_t value[2048]{};GetWindowTextW(h,value,2048);
         InflateRect(&r,-9,-6);DrawTextW(dc,value,-1,&r,DT_LEFT|DT_TOP|DT_NOPREFIX);
         SelectObject(dc,old);EndPaint(h,&ps);return 0;
     }
@@ -269,11 +269,19 @@ struct Hud {
             <<L"  Residual "<<fmt(sample.fenceResidual)<<L" ms"
             <<L"\nFG size "<<sample.work.w<<L"x"<<sample.work.h
             <<L"  Request "<<fmt(sample.requestCost)<<L" ms"
+            <<L"\nAdmit gen/cad/prs/bdg/stl "<<sample.admitGenerate<<L"/"<<sample.admitCadence
+            <<L"/"<<sample.admitPressure<<L"/"<<sample.admitBudget<<L"/"<<sample.admitStale
+            <<L"\nQueue pk/coal/wait "<<sample.bufferPeak<<L"/"<<sample.coalesced<<L"/"<<sample.bufferedWaits
+            <<L"  Preempt "<<sample.preemptCapture
+            <<L"\nFG "<<(sample.work.w?(sample.reduced?(sample.activeHalf?L"half":L"bal"):L"nat"):L"off")
+            <<L"  Sw "<<sample.scaleSwitches<<L"  Admit "<<fmt(sample.admitDelay)<<L" ms  Stall "<<sample.stallRecoveries
+            <<L"\nDrops cut/late/cred/rej/rty "<<sample.dropCutoff<<L"/"<<sample.dropLateGpu
+            <<L"/"<<sample.dropCreditTimeout<<L"/"<<sample.dropRejected<<L"/"<<sample.dropRetryLimit
             <<L"\nRates are not game FPS  |  HUD: "<<(s.hudPlain?L"F10":L"Ctrl+Shift+F10");
         RECT r{};
         if(FAILED(DwmGetWindowAttribute(s.cfg.target.hwnd,DWMWA_EXTENDED_FRAME_BOUNDS,&r,sizeof(r)))&&
            !GetWindowRect(s.cfg.target.hwnd,&r))return;
-        int width=std::min<int>(390,r.right-r.left),height=requested==2?375:105;
+        int width=std::min<int>(390,r.right-r.left),height=requested==2?445:105;
         if(width<=0)return;
         int y=r.top+12;
         if(s.cfg.mode==Mode::preview)y=out.rect.bottom+8;
@@ -287,9 +295,10 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
     Plan p(s.cfg.cap,hz,worker.gpu!=nullptr,true,s.cfg.stable,s.cfg.fastBudget,s.cfg.guardedCadence,
            s.cfg.balancedCadence,s.cfg.stutterRecovery,s.cfg.recovery27,s.cfg.dynamic28,s.cfg.pipeline29);
     p.paced31=p.a29&&s.cfg.paced;
+    p.priority40=s.cfg.priority40;
     auto* slots=display.trace?&display.trace->phase:nullptr;
     report("x2_timing=",s.cfg.mode==Mode::realDiagnostic?"real_diagnostic":s.cfg.priority40?"priority_alpha40":p.paced31?"pipeline_alpha31":p.a29?"pipeline_alpha30":p.a28?"dynamic_alpha28":p.a27?"recovery_alpha27":p.a23?"stutter_alpha23":p.a22?"balanced_alpha22":p.a21?"cadence_alpha21":p.a2?"adaptive_alpha2":p.stable?"stable_alpha11":p.enabled?"legacy":"off",
-           " paced31=",p.paced31," recovery27=",p.a27," phase_limit_us=",p.stable?RealPhase::limit:0," physical_scanout=unknown");
+           " paced31=",p.paced31," priority40=",p.priority40," explicit_cap=",s.cfg.explicitCap," recovery27=",p.a27," phase_limit_us=",p.stable?RealPhase::limit:0," physical_scanout=unknown");
     unsigned earlyProbes=0,guardClamps=0,balancedShifts=0,spikeProbes=0,boundedProbes=0;
     Real previous,current;
     winrt::handle timer(CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS));
@@ -302,7 +311,7 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
     Id epoch=s.focusEpoch.load();
     SyncEngine sync;
     auto resetFocus=[&](){
-        if(s.cfg.priority40)sync.onFocusReset();
+        if(s.cfg.priority40){sync.onFocusReset();s.count([&](Metrics& m){m.sync=sync.counters;});}
         if(p.a29){
             epoch=++s.focusEpoch;
             if(p.mid)s.count([](Metrics& m){++m.cancelFocus;});
@@ -475,15 +484,19 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                     worker.cancel(); // discard publication only, drain submitted work
                     if(slots&&ev.dropReason)slots->drop(ev.dropReason);
                 }
-                if(ev.dropKind==SyncDropKind::rejected||ev.dropKind==SyncDropKind::creditTimeout||ev.dropKind==SyncDropKind::cutoff){
+                if(ev.dropKind!=SyncDropKind::none){
                     const bool earlyReject=(ev.dropKind==SyncDropKind::rejected);
                     const bool lostCredit=(ev.dropKind==SyncDropKind::creditTimeout);
+                    const bool countDrop=(ev.dropKind==SyncDropKind::rejected||ev.dropKind==SyncDropKind::creditTimeout||ev.dropKind==SyncDropKind::cutoff);
                     s.count([&](Metrics& m){
-                        if(earlyReject)++m.cancelReject;
-                        else ++m.cancelCutoff;
-                        if(earlyReject)++m.earlyMidReject;
-                        else ++m.late;
-                        m.midLostCredit+=lostCredit;
+                        m.sync=sync.counters;
+                        if(countDrop){
+                            if(earlyReject)++m.cancelReject;
+                            else ++m.cancelCutoff;
+                            if(earlyReject)++m.earlyMidReject;
+                            else ++m.late;
+                            m.midLostCredit+=lostCredit;
+                        }
                     });
                 }
                 kind=ev.action;
@@ -506,7 +519,7 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
             if(kind==Kind::expired){
                 s.terminal(current,Outcome::expired,actionTime);
                 if(slots)slots->finish("expired");
-                s.count([](Metrics& m){++m.stale;++m.expiredReal;});current.reset();
+                s.count([&](Metrics& m){if(s.cfg.priority40)m.sync=sync.counters;++m.stale;++m.expiredReal;});current.reset();
             }else if(kind==Kind::mid||kind==Kind::real){
                 bool mid=kind==Kind::mid;
                 if(mid)require(previous&&p.pairMatches(previous->frame.id,current->frame.id),"Obsolete midpoint");
@@ -535,7 +548,7 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                 if(retryLimitDrop){
                     worker.cancel();
                     if(slots)slots->drop("retry_limit");
-                    s.count([](Metrics& m){++m.midRetryDrops;++m.late;});
+                    s.count([&](Metrics& m){if(s.cfg.priority40)m.sync=sync.counters;++m.midRetryDrops;++m.late;});
                     continue;
                 }
                 if(result==Draw::ok){
@@ -543,6 +556,7 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                     lastSuccess=end;
                     auto source=mid?(current->frame.source+previous->frame.source)/2:current->frame.source;
                     s.count([&](Metrics& m){
+                        if(s.cfg.priority40)m.sync=sync.counters;
                         if(mid){++m.mid;m.midAge.add((end-source)/1e3);}
                         else{++m.real;m.paired+=paired;m.realAge.add((end-source)/1e3);}
                         if(m.last){
@@ -568,7 +582,7 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                         p.enabled?L"Active  /  adaptive X2":
                         s.cfg.mode==Mode::realDiagnostic?L"Active  /  real diagnostic":s.cfg.mode==Mode::real?L"Active  /  real only":L"Real only  /  refresh below X2 target");
                 }else if(result==Draw::late){
-                    s.count([&](Metrics& m){if(mid){++m.late;++m.cancelLate;}else{++m.stale;++m.lateReal;}});
+                    s.count([&](Metrics& m){if(s.cfg.priority40)m.sync=sync.counters;if(mid){++m.late;++m.cancelLate;}else{++m.stale;++m.lateReal;}});
                     if(mid)worker.cancel();else{s.terminal(current,Outcome::late,end);current.reset();}
                     continue;
                 }
@@ -611,17 +625,18 @@ void runSession(Session& s){
     HMONITOR mon=MonitorFromWindow(s.cfg.target.hwnd,MONITOR_DEFAULTTONEAREST);
     unsigned hz=refresh(mon);
     bool automatic=s.cfg.cap==0;
+    s.cfg.explicitCap=!automatic;
     // Keep the 3.1 timestamp lead tolerance. A full-Hz clock here would
     // reject valid WGC stamps leading QPC by 4-6 ms at 144 Hz.
     if(s.cfg.mode==Mode::realDiagnostic)s.cfg.cap=autoCap(hz?hz:120);
     else if(automatic)s.cfg.cap=autoCap(hz?hz:120);
     s.count([&](Metrics& m){m.hz=hz;m.frameBytes=uint64_t(g.w)*g.h*4;});
-    report("QWFG 1.1.0 Alpha 4.0 B start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
+    report("QWFG 1.1.0 Alpha 4.0 C start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
         " adapter=",winrt::to_string(s.cfg.adapter)," dimensions=",g.w,"x",g.h,
-        " frame_payload_bytes=",uint64_t(g.w)*g.h*4," cap=",s.cfg.cap," automatic=",automatic," hz=",hz," mode=",s.cfg.mode==Mode::x2?"X2":s.cfg.mode==Mode::preview?"preview":
+        " frame_payload_bytes=",uint64_t(g.w)*g.h*4," cap=",s.cfg.cap," automatic=",automatic," explicit_cap=",s.cfg.explicitCap," hz=",hz," mode=",s.cfg.mode==Mode::x2?"X2":s.cfg.mode==Mode::preview?"preview":
         s.cfg.mode==Mode::realDiagnostic?"real_diagnostic":s.cfg.mode==Mode::real?"real_only":"capture_only"," qpc_hz=",qpcFrequency()," wgc_tick_ns=100");
     logRefresh(mon);
-    report("priority40=",s.cfg.priority40," source_cap_disabled=",s.cfg.mode==Mode::realDiagnostic);
+    report("priority40=",s.cfg.priority40," explicit_cap=",s.cfg.explicitCap," source_cap_disabled=",s.cfg.mode==Mode::realDiagnostic);
     report("trace_requested=",s.cfg.trace," worker_phases_requested=",s.cfg.workerPhases,
            " game_fps=unknown scanout=unknown");
     Worker worker(s,g);
