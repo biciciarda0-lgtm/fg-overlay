@@ -362,7 +362,7 @@ struct Interop {
         if(vk.scale!=Scale::adaptive)return delivered;
         const double request=(released-job.enqueued)/1000.,budget=(job.deadline-job.enqueued)/1000.;
         const bool change=s.cfg.dynamic28?
-            vk.load.observeDynamic(duration.gpu_ms,completion,request,budget,delivered,released):
+            vk.load.observeDynamic(duration.gpu_ms,completion,request,budget,delivered,released,s.cfg.pipeline29):
             vk.load.observe(duration.gpu_ms,vk.fenceMs,request,budget,delivered);
         if(change){
             reserve={};
