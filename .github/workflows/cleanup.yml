@@ -1,0 +1,28 @@
+name: Remove superseded QWFG test archives
+on:
+  push:
+    branches: [qwfg-release-refresh-20261216]
+    paths: [.github/workflows/cleanup.yml]
+permissions:
+  actions: write
+  contents: read
+jobs:
+  cleanup:
+    if: github.repository == 'biciciarda0-lgtm/fg-overlay'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Confirm replacements and remove only three temporary archives
+        run: |
+          set -eu
+          api=repos/biciciarda0-lgtm/fg-overlay
+          gh api "$api/releases/484414490" --jq '.assets[].digest' | grep -Fx 'sha256:2afdaf69685e5e15ff9f0b0e5f7bba00dfb0590bb865f87fff904de69fd8534b'
+          gh api "$api/releases/484414447" --jq '.assets[].digest' | grep -Fx 'sha256:2ac6fc91393066cdd22a5db1761157f4da69ea9c5fd8c7bf6df994787b728d7a'
+          gh api "$api/releases/483902809" --jq '.assets[].digest' | grep -Fx 'sha256:1a2e540d2310febbeeabe4c2cf7490cfa4e5504d87481573858f8a10114abbf6'
+          gh api "$api/actions/artifacts/16924907693" --jq '.name' | grep -Fx 'QWFG-1.1.0-Alpha2.6-tested'
+          gh api -X DELETE "$api/actions/artifacts/16924907693"
+          gh api "$api/actions/artifacts/16924801140" --jq '.name' | grep -Fx 'QWFG-1.1.0-Alpha2.5-tested'
+          gh api -X DELETE "$api/actions/artifacts/16924801140"
+          gh api "$api/actions/artifacts/16921842309" --jq '.name' | grep -Fx 'QWFG-1.1.0-Alpha2.4-tested'
+          gh api -X DELETE "$api/actions/artifacts/16921842309"
