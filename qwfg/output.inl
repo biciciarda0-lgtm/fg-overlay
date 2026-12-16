@@ -319,11 +319,11 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
     p.paced31=p.a29&&s.cfg.paced;
     p.priority40=s.cfg.priority40;
     p.stability41=s.cfg.stability41;
-    p.alpha50=s.cfg.alpha50;
-    p.requestedMultiplier=s.cfg.multiplier;
-    p.maxGeneratedPerInterval=maxGeneratedForMode(s.cfg.multiplier);
+    p.alpha50=s.cfg.alpha50&&worker.gpu&&worker.gpu->vk.useQwEngine;
+    p.requestedMultiplier=p.alpha50?s.cfg.multiplier:MultiplierMode::dynamic2x;
+    p.maxGeneratedPerInterval=maxGeneratedForMode(p.requestedMultiplier);
     auto* slots=display.trace?&display.trace->phase:nullptr;
-    report("x2_timing=",s.cfg.mode==Mode::realDiagnostic?"real_diagnostic":s.cfg.alpha50?"adaptive_alpha50":s.cfg.stability41?"stability_alpha41":s.cfg.priority40?"priority_alpha40":p.paced31?"pipeline_alpha31":p.a29?"pipeline_alpha30":p.a28?"dynamic_alpha28":p.a27?"recovery_alpha27":p.a23?"stutter_alpha23":p.a22?"balanced_alpha22":p.a21?"cadence_alpha21":p.a2?"adaptive_alpha2":p.stable?"stable_alpha11":p.enabled?"legacy":"off",
+    report("x2_timing=",s.cfg.mode==Mode::realDiagnostic?"real_diagnostic":p.alpha50?"adaptive_alpha50":s.cfg.stability41?"stability_alpha41":s.cfg.priority40?"priority_alpha40":p.paced31?"pipeline_alpha31":p.a29?"pipeline_alpha30":p.a28?"dynamic_alpha28":p.a27?"recovery_alpha27":p.a23?"stutter_alpha23":p.a22?"balanced_alpha22":p.a21?"cadence_alpha21":p.a2?"adaptive_alpha2":p.stable?"stable_alpha11":p.enabled?"legacy":"off",
            " paced31=",p.paced31," priority40=",p.priority40," explicit_cap=",s.cfg.explicitCap," recovery27=",p.a27," phase_limit_us=",p.stable?RealPhase::limit:0," physical_scanout=unknown");
     unsigned earlyProbes=0,guardClamps=0,balancedShifts=0,spikeProbes=0,boundedProbes=0;
     Real previous,current;
@@ -519,7 +519,7 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
             Kind kind=Kind::wait;
             if(s.cfg.priority40){
                 auto ev=sync.evaluate(p,actionTime,epoch,s.newer(),ws.ready,ws.rejected,ws.resultEpoch,ws.busy,ws.activeId,ws.activeEpoch);
-                ready=ev.cancelWorker||!p.mid||ws.resultId!=ws.ready||ws.resultEpoch!=epoch?0:ws.ready;
+                ready=ev.cancelWorker||!p.mid||ws.resultId!=ws.ready||(p.alpha50&&ws.resultSlot!=p.schedule50.cursor)||ws.resultEpoch!=epoch?0:ws.ready;
                 if(ev.preempted)++s.audit.preempted;
                 if(ev.cancelWorker){
                     worker.cancel(); // discard publication only, drain submitted work
@@ -693,7 +693,7 @@ void runSession(Session& s){
     if(s.cfg.mode==Mode::realDiagnostic)s.cfg.cap=autoCap(hz?hz:120);
     else if(automatic)s.cfg.cap=autoCap(hz?hz:120);
     s.count([&](Metrics& m){m.hz=hz;m.frameBytes=uint64_t(g.w)*g.h*4;});
-    report("QWFG 1.1.0 Alpha 4.1 start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
+    report("QWFG 1.1.0 Alpha 5.0 start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
         " adapter=",winrt::to_string(s.cfg.adapter)," dimensions=",g.w,"x",g.h,
         " frame_payload_bytes=",uint64_t(g.w)*g.h*4," cap=",s.cfg.cap," automatic=",automatic," explicit_cap=",s.cfg.explicitCap," hz=",hz," mode=",s.cfg.mode==Mode::x2?"X2":s.cfg.mode==Mode::preview?"preview":
         s.cfg.mode==Mode::realDiagnostic?"real_diagnostic":s.cfg.mode==Mode::real?"real_only":"capture_only"," qpc_hz=",qpcFrequency()," wgc_tick_ns=100");

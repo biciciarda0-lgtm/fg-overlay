@@ -116,11 +116,11 @@ struct App {
         SendMessageW(camWarp,WM_SETFONT,WPARAM(normal),TRUE);
         SendMessageW(camWarp,BM_SETCHECK,BST_UNCHECKED,0);
         toggle=control(6,32,628,636,51,true);
-        for(auto name:{L"X2   /   Game overlay   /   Native",L"X2   /   Corner preview   /   Native",
+        for(auto name:{L"FG   /   Game overlay   /   Native",L"FG   /   Corner preview   /   Native",
                        L"Real only   /   Game overlay",L"Capture only   /   No output",
-                       L"X2   /   Game overlay   /   Half FG",L"X2   /   Corner preview   /   Half FG",
-                       L"X2   /   Game overlay   /   Balanced 75%",L"X2   /   Corner preview   /   Balanced 75%",
-                       L"X2   /   Game overlay   /   Adaptive FG",L"X2   /   Corner preview   /   Adaptive FG",L"Real diagnostic / No FG source cap"})add(modes,name);
+                       L"FG   /   Game overlay   /   Half FG",L"FG   /   Corner preview   /   Half FG",
+                       L"FG   /   Game overlay   /   Balanced 75%",L"FG   /   Corner preview   /   Balanced 75%",
+                       L"FG   /   Game overlay   /   Adaptive FG",L"FG   /   Corner preview   /   Adaptive FG",L"Real diagnostic / No FG source cap"})add(modes,name);
         for(auto name:{L"Dynamic 2x (Default)",L"Dynamic 3x (Experimental)",L"Dynamic 4x (Experimental)"})add(rates,name);
         SendMessageW(modes,CB_SETCURSEL,0,0);SendMessageW(rates,CB_SETCURSEL,0,0);
         SetWindowTextW(toggle,L"Start capture");SetWindowTextW(reload,L"Refresh");
@@ -155,7 +155,7 @@ struct App {
     }
     void profile(bool save){
         auto key=profileKey();if(key.empty())return;
-        auto path=logPath("profiles41.ini");
+        auto path=logPath("profiles50.ini");
         const wchar_t* names[]={L"mode",L"rate",L"wgc",L"timing"};
         HWND combos[]={modes,rates,options,timing};
         for(unsigned i=0;i<4;++i){
@@ -204,7 +204,7 @@ struct App {
             thread=std::thread([run,key=hudKey]{
                 run->protect([&]{
                     beginSessionLog(logPath("logs"));
-                    report("QWFG 1.1.0 Alpha 4.1 hud_hotkey=",run->hudPlain?"F10":key?"Ctrl+Shift+F10":"unavailable");
+                    report("QWFG 1.1.0 Alpha 5.0 hud_hotkey=",run->hudPlain?"F10":key?"Ctrl+Shift+F10":"unavailable");
                     runSession(*run);
                 });
                 if(!run->error.empty())report("stop_error=",run->error);
@@ -276,13 +276,13 @@ struct App {
         fill(dc,r,bg);
         for(int i=0;i<3;i++)fill(dc,box(32+i*10,29+i*4,6,30-i*4),i==1?blue:mint);
         text(dc,box(75,16,160,54),L"QWFG",large,ink);
-        text(dc,box(234,25,220,36),L"1.1.0 Alpha 4.1",bold,muted);
+        text(dc,box(234,25,220,36),L"1.1.0 Alpha 5.0",bold,muted);
         text(dc,box(449,25,219,36),session?L"●   SESSION ON":L"○   IDLE",bold,session?mint:muted,DT_RIGHT);
         fill(dc,box(32,80,636,1),edge);
         text(dc,box(32,97,636,23),L"Source window",bold,muted);
         text(dc,box(32,178,636,23),L"Graphics adapter   /   same-device capture and compute",bold,muted);
         text(dc,box(32,258,388,23),L"Output mode",bold,muted);
-        text(dc,box(442,258,226,23),L"Source cap / profile",bold,muted);
+        text(dc,box(442,258,226,23),L"FG multiplier",bold,muted);
 
         fill(dc,box(32,414,636,142),panel);
         auto cell=[&](int col,int y,const wchar_t* name,std::wstring value,COLORREF c){
@@ -374,7 +374,7 @@ int gui(bool test=false){
         RECT r=app.box(0,0,700,736);
         DWORD style=WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX;
         AdjustWindowRectExForDpi(&r,style,FALSE,0,app.dpi);
-        auto h=CreateWindowExW(0,wc.lpszClassName,L"QWFG 1.1.0 Alpha 4.1   /   External frame generation",
+        auto h=CreateWindowExW(0,wc.lpszClassName,L"QWFG 1.1.0 Alpha 5.0   /   External frame generation",
             style,CW_USEDEFAULT,CW_USEDEFAULT,r.right-r.left,r.bottom-r.top,nullptr,nullptr,wc.hInstance,&app);
         require(h!=nullptr,"Cannot open control panel");
         app.init();

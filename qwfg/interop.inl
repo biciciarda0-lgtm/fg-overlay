@@ -172,8 +172,8 @@ struct Interop {
         for(auto& i:input)i.create(g.dev.get(),VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT|
             (vk.reduced?VK_IMAGE_USAGE_TRANSFER_SRC_BIT:0));
         output.create(g.dev.get(),VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
-        result=g.texture();
-        for(auto& rt:resultRing)rt=g.texture();
+        if(!cfg.alpha50)result=g.texture();
+        if(cfg.alpha50)for(auto& rt:resultRing)rt=g.texture();
         mt=g.ctx.as<ID3D11Multithread>();
         if(cfg.alpha50){
             qw::QwEngineConfig qwCfg{};
@@ -360,16 +360,14 @@ struct Interop {
                 timely=copyBudget(guard.entered,job.deadline)&&pub.accepts(id)&&
                        s.running()&&s.ticketValid(job.epoch);
                 if(timely){
-                    auto* dstTex=resultRing[flight.slotIndex%3].get();
+                    auto* dstTex=s.cfg.alpha50?resultRing[flight.slotIndex%3].get():result.get();
                     g.ctx->CopyResource(dstTex,output.tex.get());
-                    if(flight.slotIndex==0)g.ctx->CopyResource(result.get(),dstTex);
                 }
                 return timely;
             });
         }else{
-            auto* dstTex=resultRing[flight.slotIndex%3].get();
+            auto* dstTex=s.cfg.alpha50?resultRing[flight.slotIndex%3].get():result.get();
             outputUs=consumeOutput(g.ctx.get(),timely?dstTex:nullptr,output.tex.get(),output.mutex.get(),phases);
-            if(timely&&flight.slotIndex==0)g.ctx->CopyResource(result.get(),dstTex);
         }
         Us released=nowUs();
         if(phases){
@@ -583,7 +581,7 @@ struct Worker {
             const bool sameEpoch=!s.cfg.pipeline29||(j.epoch==s.focusEpoch.load()&&s.ticketValid(j.epoch));
             const bool valid=ok&&(!s.cfg.pipeline29||
                 (s.running()&&sameEpoch&&nowUs()<j.deadline));
-            const bool finished=sameEpoch&&pub.finish(id,valid,j.slotIndex);
+            const bool finished=sameEpoch&&pub.finish(id,valid);
             published=finished&&valid;
             if(finished){resultId=id;resultEpoch=j.epoch;resultSlot=j.slotIndex;}
             else{resultId=0;resultEpoch=0;resultSlot=0;}
