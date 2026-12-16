@@ -1,6 +1,6 @@
 # QWFG 1.1.0 Alpha 4.0 B · Windows x64
 
-Package A defaults to X2 real priority. Choose X2 pipeline / Alpha 3.1 for comparison.
+Package B coordinates GPU results by frame and focus epoch. It defaults to X2 real priority. Choose X2 pipeline / Alpha 3.1 for comparison.
 Real diagnostic bypasses the source limiter and ignores the cap selector. Its logged cap
 is the reference for clock validation only. No Vulkan interpolation worker runs in this mode.
 X2 retains its configured source limit. The presenter can withdraw an optional midpoint

@@ -30,8 +30,8 @@ struct Grant {
         });
         since=0;
     }
-    void wait(Session& s,Plan& p,HANDLE credit,HANDLE timer,Id ready=0){
-        auto us=p.sleep(nowUs(),ready);
+    void wait(Session& s,Plan& p,HANDLE credit,HANDLE timer,Id ready=0,const SyncEngine* engine=nullptr){
+        auto us=engine?engine->sleepUs(p,nowUs(),ready):p.sleep(nowUs(),ready);
         LARGE_INTEGER due{};due.QuadPart=-10*us;
         bool armed=timer&&SetWaitableTimer(timer,&due,0,nullptr,nullptr,FALSE);
         HANDLE handles[]={s.stop.h.get(),s.wake.h.get(),nullptr,nullptr};
@@ -469,6 +469,7 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
             Kind kind=Kind::wait;
             if(s.cfg.priority40){
                 auto ev=sync.evaluate(p,actionTime,epoch,s.newer(),ws.ready,ws.rejected,ws.resultEpoch,ws.busy,ws.activeId,ws.activeEpoch);
+                ready=ev.cancelWorker||!p.mid||ws.resultId!=ws.ready||ws.resultEpoch!=epoch?0:ws.ready;
                 if(ev.preempted)++s.audit.preempted;
                 if(ev.cancelWorker){
                     worker.cancel(); // discard publication only, drain submitted work
@@ -578,7 +579,7 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
         if(p.a29&&(s.cfg.priority40?sync.acceptsCapture(p):p.acceptsCapture())&&s.newer())continue;
         const bool credit=p.creditMissing;
         const Us waitBegin=slots?nowUs():0;
-        display.grant.wait(s,p,display.latency.get(),timer.get(),ready);
+        display.grant.wait(s,p,display.latency.get(),timer.get(),ready,s.cfg.priority40?&sync:nullptr);
         if(slots)slots->waited(p,waitBegin,nowUs(),credit);
     }
     if(s.cfg.priority40){
