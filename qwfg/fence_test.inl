@@ -15,7 +15,7 @@ struct FenceReplay {
         return all&&timeout==3'000'000'000ull?completion:VK_ERROR_UNKNOWN;
     }
     static VkResult VKAPI_CALL notReady(VkDevice,VkQueryPool,uint32_t,uint32_t,size_t,void*,VkDeviceSize,VkQueryResultFlags flags){
-        require(flags==VK_QUERY_RESULT_64_BIT,"Timestamp read must not block");
+        require(flags==(VK_QUERY_RESULT_64_BIT|VK_QUERY_RESULT_WITH_AVAILABILITY_BIT),"Timestamp read must not block");
         return VK_NOT_READY;
     }
     static void run(){
