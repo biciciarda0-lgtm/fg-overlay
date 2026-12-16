@@ -15,6 +15,7 @@ struct RequestCost {
     bool measured=false;
     Time total()const{return dispatch+compute+residual+host;}
     static RequestCost split(Time duration,Time dispatch,Time completion,Time gpu){
+        if(duration<=0)return {};
         dispatch=std::clamp<Time>(dispatch,0,duration);
         completion=std::clamp<Time>(completion,0,duration-dispatch);
         const bool valid=gpu>0&&gpu<=completion;
@@ -51,8 +52,9 @@ struct Budget29 {
         if(changedScale){
             request={};misses=gpuMisses=level=0;until=dispatch=completion=host=0;return;
         }
+        if(sample.total()<=0||sample.dispatch<0||sample.compute<0||sample.residual<0||sample.host<0||budget<=0||end<=request.last)return;
         const bool cold=!request.last||end-request.last>=1000000;
-        if(cold)misses=gpuMisses=level=0;
+        if(cold){misses=gpuMisses=level=0;until=0;}
         auto update=[&](Time& avg,Time value){
             // Limit a single observation's influence on the floor. Repeated
             // slow jobs will also raise the untrimmed second-largest value.
@@ -72,8 +74,8 @@ struct Budget29 {
         if(late&&(misses&(misses-1))){
             // Two actual overruns in four jobs. A probe that also overruns
             // extends the hold. Skips never count as new measurements.
-            until=end+((gpuOverload()?100000LL:50000LL)<<level);
-            level=std::min(3u,level+1);
+            until=end+((gpuOverload()?100000LL:50000LL)<<std::min(level,gpuOverload()?2u:1u));
+            level=std::min(2u,level+1);
         }else if(!late){
             until=0;
             if(!misses)level=0;
@@ -83,7 +85,7 @@ struct Budget29 {
     Time estimate(Time now)const{
         // After a sustained-overload hold or a smaller window, allow a
         // bounded remeasurement. A new submission still needs real slack.
-        if(now>=until&&(until||now-request.last>=100000))return 0;
+        if(now>=until&&(until||now-request.last>=50000))return 0;
         return std::max(request.estimate(now),dispatch+completion+host);
     }
     Time required(Time now)const{
