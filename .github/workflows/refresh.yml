@@ -1,0 +1,65 @@
+name: Verify and publish QWFG packages
+on:
+  push:
+    branches: [qwfg-release-refresh-20261216]
+    paths: [.github/workflows/refresh.yml]
+permissions:
+  contents: write
+  actions: read
+jobs:
+  publish:
+    if: github.repository == 'biciciarda0-lgtm/fg-overlay'
+    runs-on: windows-2022
+    timeout-minutes: 12
+    env:
+      GH_REPO: biciciarda0-lgtm/fg-overlay
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Verify packages before publication
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $api = "repos/$env:GH_REPO"
+          function Get-Package($id,$hash,$dir) {
+            gh api "$api/actions/artifacts/$id/zip" > "$dir.zip"
+            if ((Get-FileHash "$dir.zip").Hash -ne $hash) { throw "Archive mismatch $dir" }
+            Expand-Archive "$dir.zip" $dir
+          }
+          Get-Package 16926418286 '9a0b971dda3adcfa0c324f43c308bb7f576c7a29b845de0869e681faeeceb32c' latest
+          Get-Package 16888450245 '2afdaf69685e5e15ff9f0b0e5f7bba00dfb0590bb865f87fff904de69fd8534b' prime
+          Get-Package 16865478802 '4601fa07e473b4462be0d4b071a93acefd351ac486ffdfee7b62e56924f8382d' legacy
+          $latest = 'latest/QWFG-1.1.0-Alpha2.7-win-x64.zip'
+          $prime = 'QWFG-1.1.0-Alpha2.3-win-x64.zip'
+          Copy-Item prime.zip $prime
+          $old = @(Get-ChildItem legacy -Recurse -Filter '*.zip')
+          if ($old.Count -ne 1 -or $old[0].Name -notmatch '1\.0\.3\.7') { Get-ChildItem legacy -Recurse; throw 'Check legacy package' }
+          $legacy = $old[0].FullName
+          Expand-Archive $latest check27
+          Expand-Archive $legacy check1037
+          $started = Get-Date
+          $status = Get-MpComputerStatus
+          if (!$status.AntivirusEnabled -or $status.DefenderSignaturesOutOfDate) { throw 'Defender inactive or outdated' }
+          $scanner = Join-Path $env:ProgramFiles 'Windows Defender\MpCmdRun.exe'
+          foreach ($d in 'prime','check27','check1037') {
+            if (!(Get-ChildItem $d -Recurse -Filter '*.exe')) { throw "Missing executable $d" }
+            & $scanner -Scan -ScanType 3 -File (Resolve-Path $d).Path -DisableRemediation
+          }
+          if (Get-MpThreatDetection | Where-Object InitialDetectionTime -ge $started) { throw 'Detection' }
+          function Publish-Package($tag,$sha,$file,$title,$notes) {
+            $hash = (Get-FileHash $file).Hash.ToLower()
+            $notes += "`n`nWindows x64 · SHA256: $hash`n`n[Build source / Derleme kaynağı](https://github.com/$env:GH_REPO/tree/$sha/qwfg)"
+            $tags = gh api "$api/releases" --jq '.[].tag_name'
+            if ($tag -notin $tags) {
+              gh release create $tag $file --target $sha --title $title --notes $notes --prerelease
+            } else {
+              $assets = gh api "$api/releases/tags/$tag" --jq '.assets[].digest'
+              if ("sha256:$hash" -notin $assets) { gh release upload $tag $file }
+              gh release edit $tag --title $title --notes $notes
+            }
+            $assets = gh api "$api/releases/tags/$tag" --jq '.assets[].digest'
+            if ("sha256:$hash" -notin $assets) { throw "Upload mismatch $tag" }
+          }
+          Publish-Package 'qwfg-v1.0.3.7' '2a097e4d0a0b27e0fa20f9ec39721967d5bad76b' $legacy 'QWFG 1.0.3.7 · Legacy' 'Archived Windows build for comparison. / Karşılaştırma için eski Windows sürümü.'
+          Publish-Package 'qwfg-v1.1.0-alpha2.3' 'f75a0e321ebf3a2bf6c6ae59a55015dd14fbdca1' $prime 'QWFG 1.1.0 Alpha 2.3 · Prime' 'Frame pacing reference for comparisons with 2.7. Experimental. / 2.7 ile kare zamanlamasını karşılaştırmak için referans sürüm. Deneyseldir.'
+          Publish-Package 'QWFG_1.1.0_Alpha_2.7' 'f76c2f0d019072ea2a72e53f2036564f41386d48' $latest 'QWFG 1.1.0 Alpha 2.7 · Latest Experimental' 'Use the package matching the checksum below. Adaptive interpolation resolution and recovery after GPU spikes. Capture rate may differ from game FPS. / Aşağıdaki sağlama toplamıyla eşleşen paketi kullanın. Üretilen karelerin çözünürlüğü yüke göre değişir. GPU yükü düştüğünde üretim kademeli olarak toparlanır. Yakalama hızı oyun FPS değerinden farklı olabilir.'
