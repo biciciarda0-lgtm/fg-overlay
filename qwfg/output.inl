@@ -546,11 +546,15 @@ void runSession(Session& s){
     Output display(s,g);
     if(s.cfg.mode!=Mode::captureOnly)display.open(mon);
     // Explicit wake before joins, including constructor or pump failure.
-    std::thread producer,compute;
+    std::thread producer,compute,completion;
     auto finish=[&]{
         s.stop.set();display.hide();
         if(producer.joinable())producer.join();
         if(compute.joinable())compute.join();
+        if(completion.joinable()){
+            worker.completions.close();
+            completion.join();
+        }
         summary(s,start,"session");
         if(display.trace){
             display.trace->content.poll(g,nowUs(),true); // never wait for a final sample
@@ -562,6 +566,8 @@ void runSession(Session& s){
         }
     };
     try{
+        if(worker.gpu&&s.cfg.pipeline29)
+            completion=std::thread([&]{s.protect([&]{worker.drain();});});
         if(worker.gpu)compute=std::thread([&]{s.protect([&]{worker.loop();});});
         producer=std::thread([&]{s.protect([&]{captureLoop(s,g,item);});});
         pump(s,g,worker,display,hz);

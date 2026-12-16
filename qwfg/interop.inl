@@ -112,6 +112,23 @@ Us consumeOutput(ID3D11DeviceContext* ctx,ID3D11Texture2D* dst,ID3D11Texture2D* 
     return cost;
 }
 struct Job {Real a,b;Us deadline;WorkerPhases* phases=nullptr;Us enqueued=0;Id epoch=0;};
+// Only value data crosses the submit/retire boundary. The Win32 key
+// arrays, barrier context and callbacks all expire at QueueSubmit return.
+struct Flight {
+    Job job;
+    Id id;
+    Us picked;
+    Us releasedInputs=0;
+    bool cached=false,privateA=false;
+    Bench::Sample sample{};
+    Us key=0,flush=0,context=0;
+    bool reuseCanceled=false;
+    void recordInputs(Metrics& m)const{
+        m.keyIn.add(key/1e3);m.flush.add(flush/1e3);m.inputContext.add(context/1e3);
+        m.inputCopies+=cached?1:2;
+        m.cacheReuseAfterCancel+=reuseCanceled;
+    }
+};
 struct Interop {
     Bench vk;
     SharedImage input[2]{{vk},{vk}};
@@ -164,7 +181,8 @@ struct Interop {
         }
         static void release(void* arg){static_cast<Transfer*>(arg)->barriers(false);}
     };
-    bool generate(Session& s,Graphics& g,Job& job,const Publication& pub,bool& submitted,bool& changedScale){
+    bool launch(Session& s,Graphics& g,Flight& flight,const Publication& pub){
+        auto& job=flight.job;
         auto* phases=job.phases;
         const Id id=job.b->frame.id;
         auto fresh=[&](Us margin){
@@ -224,13 +242,8 @@ struct Interop {
             phases->inputCopy=before-copyStart;
             phases->inputFlush=flushed-before;
         }
-        auto recordInputs=[&](Metrics& m){
-            m.keyIn.add(lockCost/1e3);
-            m.flush.add((flushed-before)/1000.);
-            m.inputContext.add(copyTiming.enter/1000.);
-            m.inputCopies+=cached?1:2;
-            m.cacheReuseAfterCancel+=reuseCanceled;
-        };
+        flight.cached=cached;flight.privateA=privateA;flight.reuseCanceled=reuseCanceled;
+        flight.key=lockCost;flight.flush=flushed-before;flight.context=copyTiming.enter;
         bool submit=fresh(remaining);
         Us releaseStart=phases?nowUs():0;
         if(!cached)a.unlock(submit?1:0);
@@ -241,7 +254,7 @@ struct Interop {
             // B is fully copied, flushed and released on key 0. If it is
             // later the exact A of a new pair, keep it instead of reuploading.
             cache.publishB(id,true);
-            s.count([&](Metrics& m){recordInputs(m);++m.cachedAfterCancel;});
+            s.count([&](Metrics& m){flight.recordInputs(m);++m.cachedAfterCancel;});
             return false;
         }
         // From here the worker must drain key 1, even after cancellation.
@@ -264,33 +277,52 @@ struct Interop {
             auto& j=*static_cast<Job*>(data);
             j.a.reset();j.b.reset();
         },&job};
-        submitted=true;
-        auto duration=vk.execute(a.desc,b.desc,output.desc,true,&k,Transfer::release,&transfer,true,
-                                 s.cfg.dynamic28?&retire:nullptr);
+        flight.sample=vk.execute(a.desc,b.desc,output.desc,true,&k,Transfer::release,&transfer,true,
+                                 s.cfg.dynamic28?&retire:nullptr,s.cfg.pipeline29);
+        flight.releasedInputs=releasedInputs;
+        // Independent CPU accounting can overlap execution. No command
+        // buffer, texture or engine state is recycled at this boundary.
+        if(s.cfg.pipeline29)s.count([&](Metrics& m){flight.recordInputs(m);});
+        return true;
+    }
+    bool finish(Session& s,Graphics& g,Flight& flight,const Publication& pub,bool& changedScale){
+        auto& job=flight.job;
+        auto* phases=job.phases;
+        const Id id=flight.id;
+        const auto duration=s.cfg.pipeline29?vk.retire(flight.sample):flight.sample;
+        auto fresh=[&]{
+            return pub.accepts(id)&&s.running()&&focused(s.cfg.target)&&
+                   s.ticketValid(job.epoch)&&copyBudget(nowUs(),job.deadline);
+        };
         lastGpuMs=duration.gpu_ms;
         cache.publishB(id,false);
+        const double completion=vk.fenceMs+(s.cfg.pipeline29?vk.overlapMs:0.);
         Us keyStart=nowUs();
         output.lock(1);
         Us acquired=nowUs();
         // Only expose a normal D3D texture. The presenter never waits on
         // an external mutex and never holds one while calling DXGI.
-        bool timely=fresh(0);
+        bool timely=fresh();
         Us outputUs=consumeOutput(g.ctx.get(),timely?result.get():nullptr,output.tex.get(),output.mutex.get(),phases);
         Us released=nowUs();
         if(phases){
-            phases->vulkan(keyStart-releasedInputs,vk.queueMs,vk.fenceMs,duration.gpu_ms);
+            phases->vulkan(keyStart-flight.releasedInputs,vk.queueMs,vk.fenceMs,duration.gpu_ms);
             phases->outputKey=acquired-keyStart;
             phases->resultHost=released-acquired;
         }
         s.count([&](Metrics& m){
-            recordInputs(m);
+            if(s.cfg.pipeline29){
+                m.submitToFence.add(vk.overlapMs+vk.fenceMs);
+                m.fenceWaitFallback+=!vk.fenceReady;
+                m.canceledDrains+=!timely;
+            }else flight.recordInputs(m);
             m.overlap.add(vk.overlapMs);m.fenceReady+=vk.fenceReady;
-            m.privateHits+=privateA;m.deadlineMisses+=released>=job.deadline;
+            m.privateHits+=flight.privateA;m.deadlineMisses+=released>=job.deadline;
             m.keyOut.add((acquired-keyStart)/1e3);
             m.resultHost.add((released-acquired)/1e3);
             m.queue.add(vk.queueMs);m.fence.add(vk.fenceMs);
-            if(duration.gpu_ms>0)m.fenceResidual.add(std::max(0.,vk.fenceMs-duration.gpu_ms));
-            ++m.completed;m.cached+=cached;
+            if(duration.gpu_ms>0)m.fenceResidual.add(std::max(0.,completion-duration.gpu_ms));
+            ++m.completed;m.cached+=flight.cached;
             if(outputUs>=0)m.outputFlush.add(outputUs/1000.);
             m.submit.add(duration.host_ms);
             if(duration.gpu_ms>0)m.flow.add(duration.gpu_ms);
@@ -302,12 +334,12 @@ struct Interop {
                 m.down.add(duration.down);m.engine.add(duration.core);m.up.add(duration.up);
             }
         });
-        const bool delivered=timely&&fresh(0);
-        if(s.cfg.dynamic28)reserve.observe(Us(vk.fenceMs*1000),released);
+        const bool delivered=timely&&fresh();
+        if(s.cfg.dynamic28)reserve.observe(Us(completion*1000),released);
         if(vk.scale!=Scale::adaptive)return delivered;
         const double request=(released-job.enqueued)/1000.,budget=(job.deadline-job.enqueued)/1000.;
         const bool change=s.cfg.dynamic28?
-            vk.load.observeDynamic(duration.gpu_ms,vk.fenceMs,request,budget,delivered,released):
+            vk.load.observeDynamic(duration.gpu_ms,completion,request,budget,delivered,released):
             vk.load.observe(duration.gpu_ms,vk.fenceMs,request,budget,delivered);
         if(change){
             reserve={};
@@ -320,8 +352,9 @@ struct Interop {
     }
 };
 
-// One producer (presentation scheduler), one consumer. No queue behind
-// the running job. mutex publication orders both the result ID and copy.
+// One admission across dispatch, GPU execution and output key return.
+// CompletionSlot transfers exclusive ownership, never an extra GPU job.
+// Publication under lock orders the result copy before presenter access.
 struct Worker {
     Session& s;
     Graphics& g;
@@ -329,6 +362,7 @@ struct Worker {
     Event request;
     std::mutex lock;
     std::optional<Job> job;
+    CompletionSlot<Flight> completions;
     bool busy=false;
     Publication pub;
     WorkerSample observed{};
@@ -386,38 +420,55 @@ struct Worker {
             require(r==WAIT_OBJECT_0+1,"Worker wait failed");
             Job j;
             {std::lock_guard guard(lock);j=std::move(*job);job.reset();}
-            auto t=nowUs();
             const Id id=j.b->frame.id;
-            bool submitted=false,changedScale=false;
-            bool ok=gpu->generate(s,g,j,pub,submitted,changedScale);
-            Us took=nowUs()-t;
-            bool published=false;
-            {
-                std::lock_guard guard(lock);busy=false;
-                published=pub.finish(id,ok)&&ok;
-                observed={id,t+took-j.enqueued,j.deadline-j.enqueued,
-                          t+took,submitted,published,changedScale};
-                observedEpoch=j.epoch;
-                if(submitted&&s.cfg.pipeline29)
-                    observed.stages=RequestCost::split(observed.duration,t-j.enqueued,
-                        Us((gpu->vk.fenceMs+gpu->vk.overlapMs)*1000),Us(gpu->lastGpuMs*1000));
-                if(j.phases){
-                    j.phases->finishLag=nowUs()-observed.finished;
-                    j.phases->dispatch=t-j.enqueued;
-                }
-            }
-            s.count([&](Metrics& m){
-                m.dispatch.add((t-j.enqueued)/1e3);
-                m.worker.add(took/1000.);
-                if(submitted){
-                    ++m.submittedCost;m.workerSubmitted.add(took/1000.);
-                    m.requestCost.add((t+took-j.enqueued)/1e3);
-                    m.requestBudget.add((j.deadline-j.enqueued)/1e3);
-                }
-                else ++m.workerPreSubmitAbort;
-                m.workerNoResult+=!published;
-            });
-            s.wake.set();
+            Flight flight{std::move(j),id,nowUs()};
+            const bool submitted=gpu->launch(s,g,flight,pub);
+            if(submitted&&s.cfg.pipeline29){
+                require(completions.post(std::move(flight)),"GPU completion slot occupied");
+            }else complete(flight,submitted);
         }
+    }
+    void drain(){
+        // Stop cancels publication only. The submitter may still be inside
+        // vkQueueSubmit. A closed slot drains its last job before returning.
+        while(auto flight=completions.wait())complete(*flight,true);
+    }
+    void complete(Flight& flight,bool submitted){
+        auto& j=flight.job;
+        const Us t=flight.picked;
+        const Id id=flight.id;
+        bool changedScale=false;
+        const bool ok=submitted&&gpu->finish(s,g,flight,pub,changedScale);
+        if(submitted&&s.cfg.pipeline29)completions.retired();
+        Us took=nowUs()-t;
+        bool published=false;
+        {
+            std::lock_guard guard(lock);busy=false;
+            const bool valid=ok&&(!s.cfg.pipeline29||
+                (s.running()&&s.ticketValid(j.epoch)&&nowUs()<j.deadline));
+            published=pub.finish(id,valid)&&valid;
+            observed={id,t+took-j.enqueued,j.deadline-j.enqueued,
+                      t+took,submitted,published,changedScale};
+            observedEpoch=j.epoch;
+            if(submitted&&s.cfg.pipeline29)
+                observed.stages=RequestCost::split(observed.duration,t-j.enqueued,
+                    Us((gpu->vk.fenceMs+gpu->vk.overlapMs)*1000),Us(gpu->lastGpuMs*1000));
+            if(j.phases){
+                j.phases->finishLag=nowUs()-observed.finished;
+                j.phases->dispatch=t-j.enqueued;
+            }
+        }
+        s.count([&](Metrics& m){
+            m.dispatch.add((t-j.enqueued)/1e3);
+            m.worker.add(took/1000.);
+            if(submitted){
+                ++m.submittedCost;m.workerSubmitted.add(took/1000.);
+                m.requestCost.add((t+took-j.enqueued)/1e3);
+                m.requestBudget.add((j.deadline-j.enqueued)/1e3);
+            }
+            else ++m.workerPreSubmitAbort;
+            m.workerNoResult+=!published;
+        });
+        s.wake.set();
     }
 };

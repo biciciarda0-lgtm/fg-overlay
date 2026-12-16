@@ -47,6 +47,7 @@
 #include "fg_load.h"
 #include "diagnostics.h"
 #include "capture29.h"
+#include "completion_slot.h"
 #include "phase_trace.h"
 #include "session_zip.h"
 namespace {
@@ -547,12 +548,16 @@ struct Bench {
     }
 
     void begin() {
+        if(uncertain)throw std::logic_error("Cannot reuse an outstanding Vulkan submission");
         check(api.vkResetCommandPool(device,pool,0),"ResetCommandPool");
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         bi.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         check(api.vkBeginCommandBuffer(cmd,&bi),"BeginCommandBuffer");
     }
+    // Set immediately upon a deferred submit, cleared only on confirmed
+    // completion or device loss. Worker quarantines even on a handoff error.
     bool uncertain=false;
+    Clock::time_point queuedAt{};
     double queueMs=0,fenceMs=0,overlapMs=0;
     bool fenceReady=false;
     struct QueuedWork {
@@ -560,19 +565,32 @@ struct Bench {
         void* data;
     };
     double submit(const void* next=nullptr, uint64_t timeout=90'000'000'000ull,
-                  const QueuedWork* workWhileQueued=nullptr) {
+                  const QueuedWork* workWhileQueued=nullptr,bool defer=false) {
         check(api.vkEndCommandBuffer(cmd),"EndCommandBuffer");
         check(api.vkResetFences(device,1,&fence),"ResetFences");
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         si.pNext=next; si.commandBufferCount=1; si.pCommandBuffers=&cmd;
         auto start=Clock::now();
         check(api.vkQueueSubmit(queue,1,&si,fence),"QueueSubmit");
-        auto queued=Clock::now();
+        queuedAt=Clock::now();
+        queueMs=std::chrono::duration<double,std::milli>(queuedAt-start).count();
+        if(defer){
+            uncertain=true;
+            if(workWhileQueued)workWhileQueued->run(workWhileQueued->data);
+            return 0;
+        }
+        return completeSubmission(next!=nullptr,timeout,workWhileQueued,false);
+    }
+    double completeSubmission(bool live,uint64_t timeout,const QueuedWork* workWhileQueued,bool deferred){
+        const auto queued=queuedAt;
         // Only independent host work may overlap this submission. Never
         // poll in a loop or allow a late ticket to bypass the drain.
         auto waitStart=queued;
         VkResult rc=VK_NOT_READY;
-        if(workWhileQueued){
+        if(deferred){
+            waitStart=Clock::now();
+            rc=api.vkGetFenceStatus(device,fence);
+        }else if(workWhileQueued){
             workWhileQueued->run(workWhileQueued->data);
             waitStart=Clock::now();
             // A near-empty overlap almost always needs the wait anyway.
@@ -582,7 +600,7 @@ struct Bench {
         fenceReady=rc==VK_SUCCESS;
         if(rc==VK_NOT_READY)rc=api.vkWaitForFences(device,1,&fence,VK_TRUE,timeout);
         if (rc!=VK_SUCCESS) {
-            if(next){
+            if(live){
                 // Live: device loss completes pending operations for destruction.
                 // A timeout does not. Keep the whole interop graph alive then.
                 uncertain=rc!=VK_ERROR_DEVICE_LOST;
@@ -594,7 +612,7 @@ struct Bench {
             std::_Exit(3);
         }
         auto end=Clock::now();
-        queueMs=std::chrono::duration<double,std::milli>(queued-start).count();
+        uncertain=false;
         overlapMs=std::chrono::duration<double,std::milli>(waitStart-queued).count();
         fenceMs=std::chrono::duration<double,std::milli>(end-waitStart).count();
         return queueMs+overlapMs+fenceMs;
@@ -712,7 +730,7 @@ struct Bench {
     }
     Sample execute(const zerofg::Image& prev,const zerofg::Image& next,const zerofg::Image& dst,
                    bool measure,const void* keys=nullptr,void (*release)(void*)=nullptr,void* context=nullptr,
-                   bool scratchOrdered=false,const QueuedWork* workWhileQueued=nullptr){
+                   bool scratchOrdered=false,const QueuedWork* workWhileQueued=nullptr,bool defer=false){
         // Both live and offline records have the same device memory dependency.
         // Imported-image ownership and host fence completion do not cover the
         // engine's private pyramid, flow history and indirect scratch buffers.
@@ -747,7 +765,16 @@ struct Bench {
             mark(1);
         }
         if(release)release(context);
-        result.host_ms=submit(keys,keys?3'000'000'000ull:90'000'000'000ull,workWhileQueued);
+        result.host_ms=submit(keys,keys?3'000'000'000ull:90'000'000'000ull,workWhileQueued,defer);
+        if(defer)return result;
+        return finishSample(result,stamps);
+    }
+    Sample retire(Sample result){
+        if(!uncertain)throw std::logic_error("No outstanding Vulkan submission");
+        result.host_ms=completeSubmission(true,3'000'000'000ull,nullptr,true);
+        return finishSample(result,queries!=VK_NULL_HANDLE);
+    }
+    Sample finishSample(Sample result,bool stamps){
         if(reduced)front^=1;
         if(stamps){
             uint64_t ticks[4]{};
