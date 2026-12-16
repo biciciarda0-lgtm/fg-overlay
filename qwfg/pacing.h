@@ -70,11 +70,12 @@ struct Source {
     Id serial=0;
     bool interrupted=false,trusted=true,jumped=false;
     bool adaptive;
+    bool limiter29;
     enum class Take {frame,invalid,limited};
     enum class Reject {none,zero,duplicate,backward,future,old};
     Reject reason=Reject::none;
     unsigned bad=0;
-    explicit Source(unsigned cap,bool dynamic=false):interval(period(cap)),adaptive(dynamic){}
+    explicit Source(unsigned cap,bool dynamic=false,bool optimize29=false):interval(period(cap)),adaptive(dynamic),limiter29(optimize29){}
     void gap(){interrupted=true;target=0;}
     Take reject(Reject why){
         reason=why;
@@ -90,7 +91,9 @@ struct Source {
         if(stamp>now+maxLead(interval))return reject(Reject::future);
         if(now-stamp>=maxAge(interval))return reject(Reject::old);
         last=stamp;
-        if(target && stamp+interval/12<target)return Take::limited;
+        const Us tolerance=limiter29?interval/6:interval/12;
+        if(limiter29 && target && accepted && stamp-accepted<interval*2/3)return Take::limited;
+        if(target && stamp+tolerance<target)return Take::limited;
         // Only a confirmed break in accepted timestamps or a lost lease/focus
         // creates a sequence hole. Never replay old frames after a clock jump.
         jumped=accepted && stamp-accepted>(adaptive?adaptiveMaxSpan:interval*3/2);
@@ -101,7 +104,7 @@ struct Source {
         // together once there is a pair. Never rewrite either timestamp.
         trusted=bad<3;
         bad=0;accepted=stamp;
-        if(!target || stamp-target>=interval/2)target=stamp;
+        if(!target || stamp-target>=(limiter29?interval:interval/2))target=stamp;
         target+=interval;
         ++serial;
         return Take::frame;
