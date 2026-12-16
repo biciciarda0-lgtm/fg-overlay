@@ -801,5 +801,30 @@ void warpTest(unsigned width,unsigned height){
     session.stop.set();session.wake.set();credit.set();
     grant.wait(session,p,credit.h.get(),nullptr);
     require(!grant.held&&p.creditMissing&&credit.signaled(),"Stop lost priority");
+    Config config{};
+    config.cap=72;config.pipeline29=true;
+    Session buffered(config);
+    auto epoch=buffered.focusEpoch.load();
+    buffered.buffer.push(held[1],nowUs());
+    buffered.buffer.push(held[2],nowUs());
+    buffered.mailboxFull=true;
+    require(buffered.newer()&&buffered.ticketValid(epoch),"Successor canceled active ticket");
+    ++buffered.focusEpoch;
+    require(!buffered.ticketValid(epoch),"Focus change retained old ticket");
+    buffered.clearBuffer();
+    require(!buffered.newer()&&!buffered.take(),"Lease survived focus reset");
+    Plan pipeline(72,144,true,true,false,false,false,false,true,true,true,true);
+    Grant pending;
+    Event available;
+    const Us t=nowUs();
+    pipeline.last={1,t-pipeline.step,t-pipeline.step};
+    pipeline.lastRealPresent=t-pipeline.step;
+    require(!pending.acquire(available.h.get())&&pipeline.take({2,t,t},t,true)==Admission::generate,
+            "Missing launch credit blocked optional work");
+    pipeline.result(Kind::mid,Draw::credit,t);
+    pending.miss(buffered,true);
+    buffered.wake.set();available.set();
+    pending.wait(buffered,pipeline,available.h.get(),nullptr);
+    require(pending.held&&!pipeline.creditMissing&&!available.signaled(),"Concurrent credit lost");
     report("WARP copy, bounded pool and simulated credit passed");
 }

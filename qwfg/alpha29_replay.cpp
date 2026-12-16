@@ -1,0 +1,219 @@
+// SPDX-License-Identifier: MIT
+// Deterministic policy and handoff tests. No game, display or GPU required.
+#include "capture29.h"
+#include "completion_slot.h"
+#include "diagnostics.h"
+#include <latch>
+#include <stdexcept>
+#include <string>
+#include <thread>
+using namespace qw;
+#define CHECK(x) do{if(!(x))throw std::runtime_error(std::to_string(__LINE__)+" " #x);}while(0)
+
+namespace {
+constexpr Us start=1000000,step=period(72);
+Plan pipeline(){
+    return Plan(72,144,true,true,false,false,false,false,true,true,true,true);
+}
+Frame frame(Id id){
+    const Us t=start+Us(id-1)*step;
+    return {id,t,t};
+}
+void capture(){
+    CaptureInterval c;
+    CHECK(!c.observe(start,start)); // unsupported and System WGC
+    const auto ceiling=c.start(72,144,0);
+    CHECK(ceiling<=period(144)*10&&ceiling>=10000);
+    Us t=start;
+    CHECK(!c.observe(t,t));
+    for(unsigned i=1;i<16;++i){
+        t+=7000;
+        CHECK(!c.observe(t,t));
+    }
+    t+=7000;
+    CHECK(c.observe(t,t)==35000);
+    for(unsigned i=0;i<24;++i){
+        t+=14000;
+        CHECK(!c.observe(t,t)); // dwell
+    }
+    t+=200000;
+    CHECK(!c.observe(t,t)); // gap invalidates the run
+    for(unsigned i=1;i<16;++i){
+        t+=14000;CHECK(!c.observe(t,t));
+    }
+    t+=14000;
+    CHECK(c.observe(t,t)==ceiling);
+    c.gap();
+    CHECK(!c.observe(t,t));
+    CHECK(c.start(60,0,25000)==25000);
+    CHECK(!changeInterval(false,200000,ceiling));
+    Source src(72,true);
+    CHECK(src.accept(start,start)==Source::Take::frame);
+    CHECK(src.accept(start,start+1)==Source::Take::invalid);
+    CHECK(!preferCapture(src,start+step,start+step*4,start+step));
+    CHECK(src.last==start&&src.serial==1);
+}
+
+void buffering(){
+    CaptureBuffer<Frame> fifo(true),legacy(false);
+    auto offer=[](auto& queue,Id id){
+        return queue.push(std::make_shared<Frame>(frame(id)),frame(id).arrival);
+    };
+    offer(legacy,1);
+    CHECK(offer(legacy,2).lease->id==1&&legacy.count==1);
+    offer(fifo,1);
+    auto active=fifo.pop();
+    std::weak_ptr<Frame> first=active.lease;
+    offer(fifo,2);offer(fifo,3);
+    CHECK(fifo.count==2&&fifo.behind(frame(3).arrival,step));
+    auto displaced=offer(fifo,4);
+    CHECK(displaced.lease->id==2&&fifo.count==2);
+    CHECK(fifo.pop().lease->id==3&&fifo.pop().lease->id==4);
+    CHECK(!fifo.pop().lease&&active.lease->id==1);
+    offer(fifo,5);fifo.clear();
+    CHECK(!fifo.count&&!first.expired());
+    active.lease.reset();
+    CHECK(first.expired());
+}
+
+Plan seeded(){
+    Plan p=pipeline();
+    CHECK(p.take(frame(1),start,true)==Admission::seed);
+    CHECK(p.action(start,0)==Kind::real);
+    p.result(Kind::real,Draw::ok,start+400);
+    p.samplePresent(400,start+400);
+    return p;
+}
+void orderedTickets(){
+    auto p=seeded();
+    const Us now=start+step;
+    CHECK(p.take(frame(2),now,true)==Admission::generate);
+    const auto cutoff=p.cutoff,due=p.realDue;
+    CHECK(p.midDue<cutoff&&cutoff+p.minMidGap+400<=due);
+    CHECK(p.pairMatches(1,2)&&!p.pairMatches(2,3));
+    // A compressed callback arrives before completion. Even an attempted
+    // direct admission must leave the entire current ticket unchanged.
+    Frame next{3,now+4000,now+4000};
+    CHECK(!p.acceptsCapture()&&p.take(next,next.arrival,true)==Admission::stale);
+    CHECK(p.pending.id==2&&p.realDue==due&&p.cutoff==cutoff);
+    CHECK(p.action(p.midDue,3)==Kind::wait);
+    CHECK(p.action(p.midDue,2)==Kind::mid);
+    p.result(Kind::mid,Draw::ok,p.midDue+300);
+    CHECK(!p.pairMatches(1,2)&&!p.acceptsCapture());
+    CHECK(p.action(due-1,2)==Kind::wait&&p.action(due,2)==Kind::real);
+    p.result(Kind::real,Draw::drawing,due);
+    CHECK(!p.acceptsCapture()&&p.action(p.retry-1,2)==Kind::wait);
+    CHECK(p.action(p.retry,2)==Kind::real);
+    p.result(Kind::real,Draw::ok,p.retry);
+    CHECK(p.action(p.expiry,2)==Kind::wait&&p.acceptsCapture());
+    CHECK(p.take(frame(2),p.lastRealPresent,true)==Admission::stale);
+    CHECK(p.take(frame(4),frame(4).arrival,true)==Admission::cadence);
+    CHECK(p.skip==Skip::sequence&&p.action(frame(4).arrival,2)==Kind::real);
+    p.reset();
+    CHECK(!p.pending.id&&!p.last.id&&p.action(now,2)==Kind::wait);
+    CHECK(!inFocusEpoch(frame(2),now+1));
+    CHECK(p.take(frame(3),frame(3).arrival,true)==Admission::seed);
+    CHECK(p.action(p.expiry,2)==Kind::expired&&p.acceptsCapture());
+    CHECK(p.take(frame(4),frame(4).source+p.lifetime(),true)==Admission::stale);
+}
+void presentation(){
+    const Us now=start+step;
+    auto p=seeded();
+    p.creditMissing=true;
+    CHECK(!p.needsLaunchCredit()&&p.take(frame(2),now,true)==Admission::generate);
+    CHECK(p.action(p.midDue,2)==Kind::wait);
+    p.grant();
+    CHECK(p.action(p.midDue,2)==Kind::mid);
+    p.result(Kind::mid,Draw::credit,p.midDue);
+    CHECK(p.action(p.cutoff,2)==Kind::wait&&!p.mid);
+    p.grant();
+    CHECK(p.action(p.cutoff,2)==Kind::real);
+    p.result(Kind::real,Draw::ok,p.cutoff);
+    CHECK(p.action(p.cutoff+100,2)==Kind::wait);
+    p=seeded();
+    CHECK(p.take(frame(2),now,true)==Admission::generate);
+    Us attempt=p.midDue;
+    for(int i=0;i<2&&p.mid;++i){
+        CHECK(p.action(attempt,2)==Kind::mid);
+        p.result(Kind::mid,Draw::drawing,attempt);
+        if(p.mid)attempt=p.retry;
+    }
+    CHECK(!p.mid&&!p.retry&&p.action(attempt,2)==Kind::real);
+    p=seeded();
+    p.samplePresent(9000,now-1);
+    CHECK(p.take(frame(2),now,true)==Admission::pressure&&p.skip==Skip::presentPressure);
+    CHECK(p.action(now,0)==Kind::real);
+    p=seeded();
+    CHECK(p.take(frame(2),now,true)==Admission::generate);
+    CHECK(p.action(now+200,0,2)==Kind::real&&!p.mid);
+    p.stop();CHECK(p.action(now+500,2)==Kind::wait);
+}
+void budgets(){
+    auto cost=RequestCost::split(3200,200,2400,300);
+    CHECK(cost.measured&&cost.residual==2100&&cost.host==600&&cost.total()==3200);
+    auto unknown=RequestCost::split(3200,200,2400,-1);
+    CHECK(!unknown.measured&&unknown.compute==0&&unknown.total()==3200);
+    Budget29 b;
+    Us now=start;
+    for(unsigned i=0;i<6;++i){
+        now+=step;b.observe(cost,6000,now,false);b.draw.add(500,now);
+    }
+    auto spike=RequestCost::split(14000,200,13000,400);
+    now+=step;b.observe(spike,6000,now,false);b.draw.add(12000,now);
+    CHECK(!b.until&&b.required(now)<6000&&b.present(now)==500);
+    now+=step;b.observe(spike,6000,now,false);
+    CHECK(b.until>now&&b.estimate(b.until)==0);
+    now=b.until+step;b.observe(spike,6000,now,false);
+    CHECK(b.until>=now+100000);
+    now=b.until+step;b.observe(cost,6000,now,true);
+    CHECK(!b.until&&!b.estimate(now));
+    auto p=seeded();
+    p.sample(12000,start+13000,6000,false);
+    CHECK(p.take(frame(2),start+step,true)==Admission::budget);
+    CHECK(p.action(start+step,0)==Kind::real);
+    Plan old(72,144,true,true,false,false,false,false,true,true,true);
+    CHECK(old.a28&&!old.a29&&old.needsLaunchCredit());
+    CHECK(old.take(frame(1),start,true)==Admission::seed&&old.acceptsCapture());
+}
+
+void drainAndCancel(){
+    using Lease=std::shared_ptr<Frame>;
+    CompletionSlot<Lease> slot;
+    Publication pub;
+    pub.arm(2);
+    Lease resource=std::make_shared<Frame>(frame(2));
+    std::weak_ptr<Frame> witness=resource;
+    CHECK(slot.post(std::move(resource)));
+    CHECK(!slot.post(std::make_shared<Frame>(frame(3))));
+    std::latch picked(1),fence(1);
+    bool canceled=false,closed=false;
+    std::thread consumer([&]{
+        auto flight=slot.wait();
+        picked.count_down();
+        fence.wait();
+        // The latches serialize cancel and finish, just like Worker::lock.
+        canceled=flight&&!pub.finish((*flight)->id,true);
+        slot.retired();
+        flight.reset();
+        closed=!slot.wait();
+    });
+    picked.wait();
+    pub.cancel();
+    const bool held=!witness.expired();
+    const bool busy=!slot.post(std::make_shared<Frame>(frame(3)));
+    slot.close();
+    fence.count_down();
+    consumer.join();
+    CHECK(held&&busy&&closed&&canceled&&witness.expired()&&!pub.ready);
+    CHECK(!slot.post(std::make_shared<Frame>(frame(4))));
+    CompletionSlot<Id> shutdown;
+    CHECK(shutdown.post(Id{5}));
+    shutdown.close(); // stop racing a queued submission
+    CHECK(shutdown.wait()==5);
+    shutdown.retired();
+    CHECK(!shutdown.wait());
+}
+}
+int main(){
+    capture();buffering();orderedTickets();presentation();budgets();drainAndCancel();
+}

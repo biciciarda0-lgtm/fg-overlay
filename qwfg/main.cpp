@@ -857,6 +857,7 @@ struct Bench {
         report("Interpolation completed. Isolated diagnostic only. No game FPS or presentation measurement.");
     }
 };
+#include "fence_test.inl"
 std::filesystem::path logPath(const char* name){
 #ifdef _WIN32
     std::wstring exe(32768,L'\0');
@@ -907,7 +908,7 @@ int command(int argc,char** argv){
             report("QWFG 1.1.0 Alpha 2.9 | --list-adapters | --self-test | --warp-test | --benchmark [--adapter N] [--720p | --1080p] [--smoke] [--software] [--reduced | --balanced | --adaptive]");
             return 0;
         }
-        if(argc==2 && argv[1]=="--self-test"sv){selfTest();return 0;}
+        if(argc==2 && argv[1]=="--self-test"sv){selfTest();FenceReplay::run();return 0;}
 #ifdef _WIN32
         if(argc==2 && argv[1]=="--ui-test"sv)return gui(true);
         if(argc==2 && argv[1]=="--warp-test"sv){warpTest(128,96);warpTest(258,194);return 0;}
