@@ -29,12 +29,12 @@ struct LoadControl {
                          std::isfinite(request)&&request>0&&std::isfinite(budget)&&budget>0;
         const bool late=valid&&request>=budget;
         const bool pressure=valid&&(gpu>=budget*.30||fence>=budget*.50);
+        if(!valid||(!delivered&&!late))return false;
         auto push=[](uint32_t& window,bool hit){window=((window<<1)|unsigned(hit))&0xffff;};
         push(misses,late&&pressure);
         push(tightJobs,delivered&&pressure&&request>=budget*.75);
         push(sustained,delivered&&pressure&&request>=budget*.60);
         hot=std::popcount(tightJobs);
-        if(!valid||(!delivered&&!late)){cool=0;return false;}
         if(!half){
             if(!pressure)return false;
             if(std::popcount(misses)>=2)reason="gpu_deadlines";
