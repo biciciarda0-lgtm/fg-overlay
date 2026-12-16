@@ -2,13 +2,13 @@
 
 **Windows x64 · Experimental frame generation / Deneysel kare üretimi**
 
-[Download Alpha 2.7 / Alpha 2.7’yi indir](https://github.com/biciciarda0-lgtm/fg-overlay/releases/tag/QWFG_1.1.0_Alpha_2.7) · [All releases / Tüm sürümler](https://github.com/biciciarda0-lgtm/fg-overlay/releases)
+[Download Alpha 2.7 / Alpha 2.7’yi indir](https://github.com/biciciarda0-lgtm/fg-overlay/releases/download/QWFG_1.1.0_Alpha_2.7/QWFG-1.1.0-Alpha2.7-win-x64.zip) · [All releases / Tüm sürümler](https://github.com/biciciarda0-lgtm/fg-overlay/releases)
 
 | Version / Sürüm | Purpose / Kullanım | Source / Kaynak |
 | --- | --- | --- |
-| **1.1.0 Alpha 2.7** | Latest experiment / En yeni deneysel sürüm | [2.7](https://github.com/biciciarda0-lgtm/fg-overlay/tree/f76c2f0d019072ea2a72e53f2036564f41386d48/qwfg) |
-| **1.1.0 Alpha 2.3 Prime** | Frame pacing reference / Kare zamanlaması için referans | [2.3](https://github.com/biciciarda0-lgtm/fg-overlay/tree/qwfg-alpha2-3/qwfg) |
-| **1.0.3.7 Legacy** | Earlier engine / Önceki motor | [1.0.3.7](https://github.com/biciciarda0-lgtm/fg-overlay/tree/qwfg-v1.0.3.7/qwfg) |
+| [**1.1.0 Alpha 2.7**](https://github.com/biciciarda0-lgtm/fg-overlay/releases/download/QWFG_1.1.0_Alpha_2.7/QWFG-1.1.0-Alpha2.7-win-x64.zip) | Latest experiment / En yeni deneysel sürüm | [2.7](https://github.com/biciciarda0-lgtm/fg-overlay/tree/f76c2f0d019072ea2a72e53f2036564f41386d48/qwfg) |
+| [**1.1.0 Alpha 2.3 Prime**](https://github.com/biciciarda0-lgtm/fg-overlay/releases/download/qwfg-v1.1.0-alpha2.3/QWFG-1.1.0-Alpha2.3-win-x64.zip) | Frame pacing reference / Kare zamanlaması için referans | [2.3](https://github.com/biciciarda0-lgtm/fg-overlay/tree/qwfg-alpha2-3/qwfg) |
+| [**1.0.3.7 Legacy**](https://github.com/biciciarda0-lgtm/fg-overlay/releases/download/qwfg-v1.0.3.7/QWFG-v1.0.3.7-windows-x64.zip) | Earlier engine / Önceki motor | [1.0.3.7](https://github.com/biciciarda0-lgtm/fg-overlay/tree/qwfg-v1.0.3.7/qwfg) |
 
 ## Türkçe
 
