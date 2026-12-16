@@ -300,7 +300,9 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
     bool active=false;
     Us validFrom=0;
     Id epoch=s.focusEpoch.load();
+    SyncEngine sync;
     auto resetFocus=[&](){
+        if(s.cfg.priority40)sync.onFocusReset();
         if(p.a29){
             epoch=++s.focusEpoch;
             if(p.mid)s.count([](Metrics& m){++m.cancelFocus;});
@@ -362,18 +364,25 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
         }
         // Leave waiting leases in the bounded FIFO while a ticket owns
         // output. Do not spin on a nonempty queue when waiting for DXGI.
-        auto next=p.acceptsCapture()?s.take():Real{};
+        auto next=(s.cfg.priority40?sync.acceptsCapture(p):p.acceptsCapture())?s.take():Real{};
         if(next&&!inFocusEpoch(next->frame,validFrom)){
             s.terminal(next,Outcome::preFocus,nowUs());
             next.reset();s.count([](Metrics& m){++m.stale;++m.preFocus;});
         }
-        auto completion=worker.gpu?worker.poll(p,now,slots):Completion{};
+        Worker::Snapshot ws{};
+        Completion completion{};
+        if(s.cfg.priority40){
+            if(worker.gpu)ws=worker.snapshot(p,now,slots);
+            completion={ws.ready,ws.rejected};
+        }else if(worker.gpu){
+            completion=worker.poll(p,now,slots);
+        }
         Id ready=completion.ready;
         if(next&&!show){
             s.state(L"Capture only  /  no presentation");continue;
         }
         if(next){
-            bool free=worker.gpu&&worker.available(p,nowUs(),slots);
+            bool free=s.cfg.priority40?(ws.hasGpu&&!ws.busy):(worker.gpu&&worker.available(p,nowUs(),slots));
             // A grant may arrive between a producer wake and admission.
             // Consume it once and account the wait before testing pressure.
             if(p.a28&&p.creditMissing&&display.grant.acquire(display.latency.get()))
@@ -382,23 +391,29 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
             bool replacing=p.pending.id!=0;
             bool expired=admission>=p.expiry,missing=p.creditMissing;
             bool hadMid=p.mid,sentMid=p.afterMid;
-            auto decision=p.take(next->frame,admission,free);
-            if(decision==Admission::stale)s.terminal(next,Outcome::stale,admission);
-            if(s.cfg.priority40&&decision==Admission::generate&&p.prioritizeReal(admission,s.newer())){
-                ++s.audit.preempted;
-                decision=Admission::pressure;
-            }
+            Admission decision=Admission::stale;
             bool noLaunchCredit=false;
-            if(decision==Admission::generate)
-                noLaunchCredit=!display.grant.acquire(display.latency.get());
-            if(decision==Admission::generate&&p.creditMissing&&!noLaunchCredit)
-                display.grant.received(s,p,true);
-            if(noLaunchCredit&&p.a29&&!p.creditMissing){
-                // Wait for credit and worker completion concurrently. A grant
-                // is latched by the chain and survives a dropped midpoint.
-                p.creditMissing=true;
-                display.grant.miss(s,true);
+            if(s.cfg.priority40){
+                const bool hasCredit=display.grant.acquire(display.latency.get());
+                auto syncAdmit=sync.admit(p,next->frame,admission,epoch,free,s.newer(),hasCredit,ws.activeId,ws.activeEpoch);
+                decision=syncAdmit.decision;
+                if(syncAdmit.preempted)++s.audit.preempted;
+                if(syncAdmit.creditJustGranted)display.grant.received(s,p,true);
+                if(syncAdmit.noLaunchCredit){noLaunchCredit=true;display.grant.miss(s,true);}
+            }else{
+                decision=p.take(next->frame,admission,free);
+                if(decision==Admission::generate)
+                    noLaunchCredit=!display.grant.acquire(display.latency.get());
+                if(decision==Admission::generate&&p.creditMissing&&!noLaunchCredit)
+                    display.grant.received(s,p,true);
+                if(noLaunchCredit&&p.a29&&!p.creditMissing){
+                    // Wait for credit and worker completion concurrently. A grant
+                    // is latched by the chain and survives a dropped midpoint.
+                    p.creditMissing=true;
+                    display.grant.miss(s,true);
+                }
             }
+            if(decision==Admission::stale)s.terminal(next,Outcome::stale,admission);
             if(noLaunchCredit&&p.needsLaunchCredit()){
                 p.deferForCredit(nowUs());
                 display.grant.miss(s,false);
@@ -416,9 +431,11 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                 if(decision==Admission::generate){
                     require(previous&&p.pairMatches(previous->frame.id,current->frame.id),"Invalid interpolation pair");
                     worker.start({previous,current,p.cutoff,phases,0,epoch});
+                    if(s.cfg.priority40){ws.busy=true;ws.activeId=current->frame.id;ws.activeEpoch=epoch;ws.ready=0;ws.rejected=0;}
                 }
             }
             s.count([&](Metrics& m){
+                if(s.cfg.priority40)m.sync=sync.counters;
                 m.pendingSeen+=replacing;
                 if(decision==Admission::stale){++m.stale;m.pendingKept+=replacing;return;}
                 if(p.a29){
@@ -447,25 +464,43 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
         }
         if(current&&s.ticketValid(epoch)){
             if(p.a29&&s.newer())s.count([](Metrics& m){++m.bufferedWaits;});
-            if(s.cfg.priority40&&p.prioritizeReal(nowUs(),s.newer())){
-                ++s.audit.preempted;
-                worker.cancel(); // discard publication only, drain submitted work
-                if(slots)slots->drop("real_priority");
-            }
             bool wasMid=p.mid;
             Us actionTime=nowUs();
-            bool earlyReject=wasMid&&completion.rejected==p.pending.id&&actionTime<p.cutoff;
-            auto kind=p.action(actionTime,ready,completion.rejected);
-            if(wasMid&&!p.mid){
-                if(slots)slots->drop(earlyReject?"rejected":p.creditMissing?"credit_timeout":"cutoff");
-                worker.cancel();
-                s.count([&](Metrics& m){
-                    if(earlyReject)++m.cancelReject;
-                    else ++m.cancelCutoff;
-                    if(earlyReject)++m.earlyMidReject;
-                    else ++m.late;
-                    m.midLostCredit+=p.creditMissing;
-                });
+            Kind kind=Kind::wait;
+            if(s.cfg.priority40){
+                auto ev=sync.evaluate(p,actionTime,epoch,s.newer(),ws.ready,ws.rejected,ws.resultEpoch,ws.busy,ws.activeId,ws.activeEpoch);
+                if(ev.preempted)++s.audit.preempted;
+                if(ev.cancelWorker){
+                    worker.cancel(); // discard publication only, drain submitted work
+                    if(slots&&ev.dropReason)slots->drop(ev.dropReason);
+                }
+                if(ev.dropKind==SyncDropKind::rejected||ev.dropKind==SyncDropKind::creditTimeout||ev.dropKind==SyncDropKind::cutoff){
+                    const bool earlyReject=(ev.dropKind==SyncDropKind::rejected);
+                    const bool lostCredit=(ev.dropKind==SyncDropKind::creditTimeout);
+                    s.count([&](Metrics& m){
+                        if(earlyReject)++m.cancelReject;
+                        else ++m.cancelCutoff;
+                        if(earlyReject)++m.earlyMidReject;
+                        else ++m.late;
+                        m.midLostCredit+=lostCredit;
+                    });
+                }
+                kind=ev.action;
+            }else{
+                wasMid=p.mid;
+                bool earlyReject=wasMid&&completion.rejected==p.pending.id&&actionTime<p.cutoff;
+                kind=p.action(actionTime,ready,completion.rejected);
+                if(wasMid&&!p.mid){
+                    if(slots)slots->drop(earlyReject?"rejected":p.creditMissing?"credit_timeout":"cutoff");
+                    worker.cancel();
+                    s.count([&](Metrics& m){
+                        if(earlyReject)++m.cancelReject;
+                        else ++m.cancelCutoff;
+                        if(earlyReject)++m.earlyMidReject;
+                        else ++m.late;
+                        m.midLostCredit+=p.creditMissing;
+                    });
+                }
             }
             if(kind==Kind::expired){
                 s.terminal(current,Outcome::expired,actionTime);
@@ -480,14 +515,23 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                 auto result=display.draw(texture,current->frame.id*2-(mid?1:0),mid?p.cutoff:p.expiry,submit,
                                          p.realDue+p.minMidGap,epoch);
                 auto end=nowUs();
-                if(result==Draw::ok||(!p.a29&&result==Draw::drawing))p.samplePresent(end-drawStart,end);
+                if(!s.cfg.priority40&&(result==Draw::ok||(!p.a29&&result==Draw::drawing)))p.samplePresent(end-drawStart,end);
                 if(p.a29)s.count([&](Metrics& m){
                     (mid?m.midDelay:m.realDelay).add((drawStart-(mid?p.midDue:p.realDue))/1e3);
                 });
                 if(slots)slots->draw(mid,result,submit,end,p.afterMid);
-                const bool paired=!mid&&p.afterMid;
-                p.result(kind,result,end);
-                if(p.a29&&mid&&result==Draw::drawing&&!p.mid){
+                bool paired=false;
+                bool retryLimitDrop=false;
+                if(s.cfg.priority40){
+                    auto dr=sync.recordDraw(p,kind,result,drawStart,end);
+                    paired=dr.paired;
+                    retryLimitDrop=dr.retryLimitDrop;
+                }else{
+                    paired=!mid&&p.afterMid;
+                    p.result(kind,result,end);
+                    retryLimitDrop=p.a29&&mid&&result==Draw::drawing&&!p.mid;
+                }
+                if(retryLimitDrop){
                     worker.cancel();
                     if(slots)slots->drop("retry_limit");
                     s.count([](Metrics& m){++m.midRetryDrops;++m.late;});
@@ -531,13 +575,16 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
         }
         // Event notifications coalesce. Consume any waiting successor now
         // instead of sleeping for an event already spent on the active real.
-        if(p.a29&&p.acceptsCapture()&&s.newer())continue;
+        if(p.a29&&(s.cfg.priority40?sync.acceptsCapture(p):p.acceptsCapture())&&s.newer())continue;
         const bool credit=p.creditMissing;
         const Us waitBegin=slots?nowUs():0;
         display.grant.wait(s,p,display.latency.get(),timer.get(),ready);
         if(slots)slots->waited(p,waitBegin,nowUs(),credit);
     }
-    if(p.a29&&p.mid)s.count([](Metrics& m){++m.cancelStop;});
+    if(s.cfg.priority40){
+        sync.onStop(p.mid);
+        s.count([&](Metrics& m){m.sync=sync.counters;if(p.mid)++m.cancelStop;});
+    }else if(p.a29&&p.mid)s.count([](Metrics& m){++m.cancelStop;});
     s.terminal(current,Outcome::stopped,nowUs());
     display.grant.cancelWait(s);worker.cancel();p.stop();display.hide();hud.hide();
     auto end=nowUs();
@@ -568,7 +615,7 @@ void runSession(Session& s){
     if(s.cfg.mode==Mode::realDiagnostic)s.cfg.cap=autoCap(hz?hz:120);
     else if(automatic)s.cfg.cap=autoCap(hz?hz:120);
     s.count([&](Metrics& m){m.hz=hz;m.frameBytes=uint64_t(g.w)*g.h*4;});
-    report("QWFG 1.1.0 Alpha 4.0 A start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
+    report("QWFG 1.1.0 Alpha 4.0 B start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
         " adapter=",winrt::to_string(s.cfg.adapter)," dimensions=",g.w,"x",g.h,
         " frame_payload_bytes=",uint64_t(g.w)*g.h*4," cap=",s.cfg.cap," automatic=",automatic," hz=",hz," mode=",s.cfg.mode==Mode::x2?"X2":s.cfg.mode==Mode::preview?"preview":
         s.cfg.mode==Mode::realDiagnostic?"real_diagnostic":s.cfg.mode==Mode::real?"real_only":"capture_only"," qpc_hz=",qpcFrequency()," wgc_tick_ns=100");

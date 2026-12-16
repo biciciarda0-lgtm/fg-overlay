@@ -113,6 +113,7 @@ struct Metrics {
     uint64_t fenceReady=0,privateHits=0,deadlineMisses=0,paired=0;
     Average creditMid,creditReal,inputContext,backContext;
     Average age,copy,flush,outputFlush,captureFlush,worker,workerSubmitted,flow,submit,backcopy,present,gap,realAge,midAge;
+    SyncCounters sync{};
     Us last=0;
     unsigned hz=0;
 };
@@ -198,6 +199,26 @@ void summary(Session& s,Us start,const char* label){
         " buffer_coalesced=",m.coalesced," buffer_focus_discard=",m.focusDiscard,
         " wgc_adjustments=",m.intervalChanges," wgc_adjust_errors=",m.intervalErrors);
     if(s.cfg.mode==Mode::realDiagnostic)report("real_diagnostic=1 source_cap_disabled=1 physical_scanout=unknown");
+    if(s.cfg.priority40)report("sync_admit_seed=",m.sync.admitSeed,
+        " sync_admit_generate=",m.sync.admitGenerate,
+        " sync_admit_cadence=",m.sync.admitCadence,
+        " sync_admit_pressure=",m.sync.admitPressure,
+        " sync_admit_budget=",m.sync.admitBudget,
+        " sync_admit_refresh=",m.sync.admitRefresh,
+        " sync_admit_stale=",m.sync.admitStale,
+        " sync_preempt_capture=",m.sync.preemptCaptureWaiting,
+        " sync_drop_cutoff=",m.sync.dropCutoff,
+        " sync_drop_late_gpu=",m.sync.dropLateGpu,
+        " sync_drop_credit_timeout=",m.sync.dropCreditTimeout,
+        " sync_drop_rejected=",m.sync.dropRejected,
+        " sync_drop_draw_late=",m.sync.dropDrawLate,
+        " sync_drop_retry_limit=",m.sync.dropRetryLimit,
+        " sync_drop_focus=",m.sync.dropFocus,
+        " sync_drop_stop=",m.sync.dropStop,
+        " sync_present_mid=",m.sync.presentMid,
+        " sync_present_real=",m.sync.presentReal,
+        " sync_expired_real=",m.sync.expiredReal,
+        " sync_stall_recoveries=",m.sync.stallRecoveries);
     if(s.cfg.pipeline29)report("buffered_while_committed=",m.bufferedWaits,
         " gpu_overload_skips=",m.gpuHolds," request_overload_skips=",m.requestHolds,
         " fg_launched_without_credit=",m.fgWithoutCredit," mid_retry_drops=",m.midRetryDrops,

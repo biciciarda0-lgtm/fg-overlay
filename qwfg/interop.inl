@@ -391,6 +391,7 @@ struct Worker {
     Publication pub;
     WorkerSample observed{};
     Id observedEpoch=0;
+    Id activeId=0,activeEpoch=0,resultId=0,resultEpoch=0;
     // Called by the presenter under lock or after join. Only submitted
     // requests enter the estimator, including cancelled GPU work.
     void collect(Plan* plan,Us now,PhaseTrace* trace){
@@ -425,7 +426,16 @@ struct Worker {
         return gpu&&!busy;
     }
     void cancel(){
-        std::lock_guard guard(lock);pub.cancel(); // Keep the cost of submitted work, even if publication was cancelled.
+        std::lock_guard guard(lock);pub.cancel();resultId=0;resultEpoch=0; // Keep the cost of submitted work, even if publication was cancelled.
+    }
+    struct Snapshot {
+        Id ready=0,rejected=0,activeId=0,activeEpoch=0,resultId=0,resultEpoch=0;
+        bool busy=false,hasGpu=false;
+    };
+    Snapshot snapshot(Plan& plan,Us now,PhaseTrace* trace){
+        std::lock_guard guard(lock);
+        collect(&plan,now,trace);
+        return {pub.ready,pub.rejected,activeId,activeEpoch,resultId,resultEpoch,busy,gpu!=nullptr};
     }
     Completion poll(Plan& plan,Us now,PhaseTrace* trace){
         std::lock_guard guard(lock);
@@ -435,7 +445,8 @@ struct Worker {
     void start(Job j){
         std::lock_guard guard(lock);
         require(!busy,"GPU admission invariant");
-        busy=true;pub.arm(j.b->frame.id);j.enqueued=nowUs();job=std::move(j);request.set();
+        busy=true;activeId=j.b->frame.id;activeEpoch=j.epoch;resultId=0;resultEpoch=0;
+        pub.arm(activeId);j.enqueued=nowUs();job=std::move(j);request.set();
     }
     void loop(){
         HANDLE events[]={s.stop.h.get(),request.h.get()};
@@ -468,10 +479,14 @@ struct Worker {
         Us took=nowUs()-t;
         bool published=false;
         {
-            std::lock_guard guard(lock);busy=false;
+            std::lock_guard guard(lock);busy=false;activeId=0;activeEpoch=0;
+            const bool sameEpoch=!s.cfg.pipeline29||(j.epoch==s.focusEpoch.load()&&s.ticketValid(j.epoch));
             const bool valid=ok&&(!s.cfg.pipeline29||
-                (s.running()&&s.ticketValid(j.epoch)&&nowUs()<j.deadline));
-            published=pub.finish(id,valid)&&valid;
+                (s.running()&&sameEpoch&&nowUs()<j.deadline));
+            const bool finished=sameEpoch&&pub.finish(id,valid);
+            published=finished&&valid;
+            if(finished){resultId=id;resultEpoch=j.epoch;}
+            else{resultId=0;resultEpoch=0;}
             observed={id,t+took-j.enqueued,j.deadline-j.enqueued,
                       t+took,submitted,published,changedScale};
             observedEpoch=j.epoch;

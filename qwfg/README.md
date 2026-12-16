@@ -1,4 +1,4 @@
-# QWFG 1.1.0 Alpha 4.0 A · Windows x64
+# QWFG 1.1.0 Alpha 4.0 B · Windows x64
 
 Package A defaults to X2 real priority. Choose X2 pipeline / Alpha 3.1 for comparison.
 Real diagnostic bypasses the source limiter and ignores the cap selector. Its logged cap
@@ -11,13 +11,13 @@ The raw ID identifies the capture. Frame ID zero indicates no accepted ticket.
 Omitted rows still contribute to totals. A successful Present cannot establish scanout.
 
 
-X2 defaults to Alpha 4.0 A. F10 shows interval counts for GPU/request holds, estimate and window skips, and gaps between successful Presents. The 50 ms count includes 100 ms gaps. Residual includes host and synchronization time. Real counts presented source frames, not game FPS.
+X2 defaults to Alpha 4.0 B. F10 shows interval counts for GPU/request holds, estimate and window skips, and gaps between successful Presents. The 50 ms count includes 100 ms gaps. Residual includes host and synchronization time. Real counts presented source frames, not game FPS.
 
-Varsayılan X2 zamanlaması Alpha 4.0 A. Ayrıntılı F10 ekranı bütçe retlerini ve başarılı Present çağrıları arasındaki uzun aralıkları gösterir. 50 ms sayacı 100 ms üzerini de içerir. Residual, CPU ve senkronizasyon beklemelerini de kapsayabilir. Real, QWFG’nin sunduğu kaynak kareleri sayar. Oyun FPS’i farklı olabilir.
+Varsayılan X2 zamanlaması Alpha 4.0 B. Ayrıntılı F10 ekranı bütçe retlerini ve başarılı Present çağrıları arasındaki uzun aralıkları gösterir. 50 ms sayacı 100 ms üzerini de içerir. Residual, CPU ve senkronizasyon beklemelerini de kapsayabilir. Real, QWFG’nin sunduğu kaynak kareleri sayar. Oyun FPS’i farklı olabilir.
 
-Extract the entire ZIP and run QWFG.exe. Select your game window and try X2 real priority / 4.0 A with Adaptive scaling. F10 shows diagnostics. Ctrl+Shift+F11 stops the session.
+Extract the entire ZIP and run QWFG.exe. Select your game window and try X2 real priority / 4.0 B with Adaptive scaling. F10 shows diagnostics. Ctrl+Shift+F11 stops the session.
 
-ZIP’in tamamını çıkarıp QWFG.exe dosyasını aç. Oyun penceresini seç ve X2 real priority / 4.0 A ile Adaptive ölçeklemeyi dene. F10 istatistikleri açar. Ctrl+Shift+F11 oturumu durdurur.
+ZIP’in tamamını çıkarıp QWFG.exe dosyasını aç. Oyun penceresini seç ve X2 real priority / 4.0 B ile Adaptive ölçeklemeyi dene. F10 istatistikleri açar. Ctrl+Shift+F11 oturumu durdurur.
 
 Alpha 2.8 adjusts the frame budget using recent presentation and worker timings. Reduced modes can reuse a scaled input. Compare WGC, accepted and presented frames separately. Game FPS and physical scanout remain unknown.
 
@@ -59,7 +59,7 @@ Choose **System WGC**, **Auto**, **X2 / Game overlay / Native** and select one t
 | X2 stutter / Alpha 2.3 | A2.2 timing + original worker-spike recovery |
 | X2 recovery / Alpha 2.7 | Bounded adaptive retry policy |
 | X2 pipeline / Alpha 3.1 | Bounded capture and adaptive budget |
-| X2 real priority / 4.0 A | Real priority (default) |
+| X2 real priority / 4.0 B | Real priority (default) |
 | X2 dynamic / Alpha 2.8 | Dynamic budget |
 
 Alpha 2.4 adds an optional way to find where a slow worker request spent
