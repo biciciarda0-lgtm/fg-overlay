@@ -44,6 +44,8 @@ int main(){
     demand(!observe(4,7,11,false));
     demand(observe(2,8,10,false)&&dynamic.half);
     for(int i=0;i<89;++i)demand(!observe(1,2,3,true));
+    demand(!observe(4,7,8,false)&&dynamic.cool==89);
+    demand(!observe(0,11,12,false)&&dynamic.cool==89);
     demand(!observe(1,2,5,true)&&dynamic.cool==85);
     for(int i=0;i<4;++i)demand(!observe(1,2,3,true));
     demand(observe(1,2,3,true)&&!dynamic.half);
