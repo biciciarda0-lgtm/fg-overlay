@@ -1,0 +1,31 @@
+name: Publish verified Alpha 2.9
+on:
+  push:
+    branches: [publish-alpha29-49765063419]
+    paths: [.github/workflows/publish29.yml]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    if: github.repository == 'biciciarda0-lgtm/fg-overlay'
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: biciciarda0-lgtm/fg-overlay
+    steps:
+      - run: |
+          set -euo pipefail
+          api=repos/$GH_REPO
+          gh api "$api/actions/runs/49765063419" | jq -e '.head_sha=="97af991929d967f084d9acb60e9f9cc7b4d831b1" and .conclusion=="success"'
+          gh api "$api/actions/artifacts/16982641966/zip" > tested.zip
+          echo 'b7d066cc4c9ddc34e1ef5aa7bdeafad12a21790f6e8a9ba4032c21c6f439a348  tested.zip' | sha256sum -c -
+          file=QWFG-1.1.0-Alpha2.9-win-x64.zip
+          unzip tested.zip "$file" SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          unzip -t "$file"
+          gh release create qwfg-v1.1.0-alpha2.9 "$file" SHA256SUMS.txt --target 97af991929d967f084d9acb60e9f9cc7b4d831b1 --prerelease --title 'QWFG 1.1.0 Alpha 2.9 · Experimental' --notes 'Windows x64. Extract the ZIP and run QWFG.exe. Select X2 pipeline / Alpha 2.9 manually (default 2.8). Choose Paced for adaptive WGC where supported. Bounded capture queue, revised frame budgets and presentation scheduling. Real counts source frames presented by QWFG. Game performance is unverified.
+
+          Windows x64. ZIP dosyasını çıkarıp QWFG.exe uygulamasını açın. X2 pipeline / Alpha 2.9 seçeneğini elle seçin (varsayılan 2.8). Desteklenen sistemlerde uyarlamalı WGC için Paced seçin. Yakalama kuyruğu sınırlandırıldı, kare bütçesi ve sunum zamanlaması güncellendi. Real sayacı QWFG tarafından sunulan kaynak kareleri gösterir. Oyun performansı henüz doğrulanmadı.
+
+          [Validation / Testler](https://github.com/biciciarda0-lgtm/fg-overlay/actions/runs/49765063419)'
