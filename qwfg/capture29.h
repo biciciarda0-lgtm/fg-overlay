@@ -12,9 +12,9 @@ namespace qw {
 struct CaptureInterval {
     Us ceiling=0,current=0,previous=0,changed=0,mean=0;
     unsigned run=0;
-    bool enabled=false;
+    bool enabled=false,fixed=false;
 
-    Us start(unsigned cap,unsigned hz,Us before){
+    Us start(unsigned cap,unsigned hz,Us before,bool fixedInterval=false){
         *this={};
         // Leave an existing sub-millisecond interval untouched even though
         // QWFG never requests one itself.
@@ -22,7 +22,7 @@ struct CaptureInterval {
         const Us display=hz?period(hz):period(cap);
         ceiling=std::max<Us>(1000,std::min(display,period(cap)*3/4))*10;
         if(before>=10000)ceiling=std::min(before,ceiling);
-        enabled=true;
+        enabled=true;fixed=fixedInterval;
         current=ceiling;
         return current;
     }
@@ -30,7 +30,7 @@ struct CaptureInterval {
     // Only validated raw timestamps (including cap-limited ones). Confirm
     // a new cadence before changing it, with 20% hysteresis and a 0.5 s dwell.
     std::optional<Us> observe(Us stamp,Us now){
-        if(!enabled)return {};
+        if(!enabled||fixed)return {};
         const Us prior=std::exchange(previous,stamp);
         const Us span=stamp-prior;
         if(!prior||span<1000||span>adaptiveMaxSpan){
