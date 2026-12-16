@@ -539,6 +539,18 @@ struct Plan {
             realDue=phase.plan(f,last,step,now,lastRealPresent,minMidGap,replacing,overload);
         }
         if(!last.id)return Admission::seed;
+        // A long capture interruption is not a valid interpolation pair.
+        // Keep the real ticket and the measured GPU budget; discard only
+        // cadence evidence and obsolete optional-output retry pressure.
+        if(a29&&(f.capture.interrupted||f.capture.jumped||
+                 f.source-last.source>=adaptiveMaxSpan||
+                 f.arrival-last.arrival>=adaptiveMaxSpan)){
+            phase={};cadenceGuard={};mixedCadence={};guardFloor=0;
+            retry=backoff=failures=cool=0;
+            realDue=std::max(now,f.source);
+            skip=Skip::sourceSlow;
+            return Admission::cadence;
+        }
         if(!enabled)return Admission::refresh;
         if(replacing)skip=Skip::replace;
         else if(!workerFree)skip=Skip::worker;
@@ -745,6 +757,11 @@ struct Plan {
         // stop waiting for that ID. A1 keeps its original real slot.
         if(mid&&(now>=cutoff||rejected==pending.id))dropMid(now);
         if(creditMissing||now<retry)return Kind::wait;
+        if(a29&&mid&&completed==pending.id&&now>=midDue){
+            // A late optional draw must still leave room for the real.
+            const Us draw=std::max<Us>(600,budget29.present(now));
+            if(now+draw+minMidGap>=realDue)dropMid(now);
+        }
         if(mid)return now>=midDue && completed==pending.id?Kind::mid:Kind::wait;
         return now>=realDue?Kind::real:Kind::wait;
     }
