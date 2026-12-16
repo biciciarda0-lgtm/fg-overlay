@@ -1,22 +1,14 @@
-# QWFG 1.1.0 Alpha 2.7 · experimental Windows x64 prototype
+# QWFG 1.1.0 Alpha 2.8 · Windows x64
 
-## Downloads / İndirmeler
+Extract the entire ZIP and run QWFG.exe. Select your game window and try X2 dynamic with Adaptive scaling. F10 shows diagnostics. Ctrl+Shift+F11 stops the session.
 
-| Version | Status / Durum | Download / İndir |
-|---|---|---|
-| Alpha 2.3 | Prime reference / Referans sürüm | [Release archive](https://github.com/biciciarda0-lgtm/fg-overlay/releases) |
-| Alpha 2.7 | Experimental / Deneysel | [Verified Windows build](https://github.com/biciciarda0-lgtm/fg-overlay/actions/runs/49641226333/artifacts/16926418286) |
+ZIP’in tamamını çıkarıp QWFG.exe dosyasını aç. Oyun penceresini seç ve X2 dynamic ile Adaptive ölçeklemeyi dene. F10 istatistikleri açar. Ctrl+Shift+F11 oturumu durdurur.
 
-Alpha 2.7 passed Windows build, automated tests and Microsoft Defender scanning. The Actions artifact requires GitHub sign-in and expires on 2026-12-29. Real-game performance is still being evaluated.
+Alpha 2.8 adjusts the frame budget using recent presentation and worker timings. Reduced modes can reuse a scaled input. Compare WGC, accepted and presented frames separately. Game FPS and physical scanout remain unknown.
 
-Alpha 2.7 Windows derlemesi, otomatik testler ve Microsoft Defender taramasından geçti. Actions paketi GitHub oturumu gerektirir ve 29 Aralık 2026 tarihinde sona erer. Gerçek oyun performansı henüz değerlendirme aşamasındadır.
+2.8 kare bütçesini son sunum ve işlem sürelerine göre ayarlar. Düşük çözünürlük modlarında ölçeklenmiş bir kare yeniden kullanılabilir. F10’daki Real sayacı QWFG’nin sunduğu kaynak kareleri sayar. Oyunun kendi FPS değeri farklı olabilir.
 
-## Alpha 2.7 — bounded recovery, interop batching and adaptive FG
-
-Based on the tested Alpha 2.6 restart branch. **X2 recovery / Alpha 2.7** is
-the default timing selection; the prior Alpha 2.3 scheduler is still
-selectable as a control. Both share the same unchanged real/midpoint timing
-rules, capture, ownership and credit gates.
+## Earlier behavior in Alpha 2.7
 
 * Optional FG retries use recent measured cheap jobs, two timely real
   presents and adequate deadline/Present headroom; the earliest guarded
@@ -50,11 +42,12 @@ Choose **System WGC**, **Auto**, **X2 / Game overlay / Native** and select one t
 | X2 cadence / Alpha 2.1 | A2 with a recent-arrival deadline guard |
 | X2 balanced / Alpha 2.2 | Mixed-cadence recognition and balanced midpoint scheduling |
 | X2 stutter / Alpha 2.3 | A2.2 timing + original worker-spike recovery |
-| X2 recovery / Alpha 2.7 | Same timing; bounded adaptive retry policy (default) |
+| X2 recovery / Alpha 2.7 | Bounded adaptive retry policy |
+| X2 dynamic / Alpha 2.8 | Dynamic budget (default) |
 
 Alpha 2.4 adds an optional way to find where a slow worker request spent
 its time. Keep **X2 stutter / Alpha 2.3** selected to reproduce that policy.
-Startup selects Alpha 2.7 recovery in this candidate. Plain **System WGC** keeps tracing off.
+Startup selects Alpha 2.8 dynamic in this candidate. Plain **System WGC** keeps tracing off.
 
 For a matched diagnostic comparison, switch only the WGC menu between
 **System WGC + trace and marker** and **System WGC + trace, marker and worker phases**.
