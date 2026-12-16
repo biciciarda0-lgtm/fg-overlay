@@ -184,6 +184,26 @@ void budgets(){
     CHECK(old.take(frame(1),start,true)==Admission::seed&&old.acceptsCapture());
 }
 
+void patchARecovery(){
+    const auto slow=RequestCost::split(11000,200,10200,500);
+    Budget29 b;
+    Us t=start;
+    b.observe(slow,7000,t,false);
+    t+=step;b.observe(slow,7000,t,false);
+    CHECK(b.until==t+50000);
+    for(unsigned i=0;i<4;++i){
+        t=b.until+11000;b.observe(slow,7000,t,false);
+        CHECK(b.until==t+100000);
+    }
+    const auto hold=b.until;
+    b.observe({},7000,t+1,false);
+    b.observe(slow,0,t+2,false);
+    CHECK(b.until==hold&&b.request.last==t);
+    Budget29 isolated;
+    isolated.observe(slow,7000,start,false);
+    CHECK(isolated.estimate(start+49999)>0);
+    CHECK(isolated.estimate(start+50000)==0);
+}
 void drainAndCancel(){
     using Lease=std::shared_ptr<Frame>;
     CompletionSlot<Lease> slot;
@@ -223,5 +243,5 @@ void drainAndCancel(){
 }
 }
 int main(){
-    capture();buffering();orderedTickets();presentation();budgets();drainAndCancel();
+    capture();buffering();orderedTickets();presentation();budgets();patchARecovery();drainAndCancel();
 }
