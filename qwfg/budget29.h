@@ -40,7 +40,7 @@ struct Budget29 {
             last=at;values[index]=value;index=(index+1)%6;n=std::min(6u,n+1);
         }
         Time estimate(Time now)const{
-            if(!n||now-last>=500000)return 0;
+            if(!n||now<last||now-last>=500000)return 0;
             auto sorted=values;
             std::sort(sorted.begin(),sorted.begin()+n);
             return sorted[n-1-(n>=4)];
@@ -90,6 +90,7 @@ struct Budget29 {
         // After a sustained-overload hold or a smaller window, allow a
         // bounded remeasurement. A new submission still needs real slack.
         if(now>=until&&(until||now-request.last>=50000))return 0;
+        if(now<request.last)return 0;
         return std::max(request.estimate(now),dispatch+completion+host);
     }
     Time required(Time now)const{
