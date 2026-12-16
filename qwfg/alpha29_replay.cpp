@@ -204,6 +204,23 @@ void patchARecovery(){
     CHECK(isolated.estimate(start+49999)>0);
     CHECK(isolated.estimate(start+50000)==0);
 }
+void patchDRecovery(){
+    auto p=seeded();
+    const Us t=start+145000;
+    p.cool=t+100000;
+    Frame stalled{2,t,t};
+    stalled.capture.interrupted=true;
+    CHECK(p.take(stalled,t,true)==Admission::cadence);
+    CHECK(!p.mid&&!p.cool&&p.action(t,0)==Kind::real);
+    p.result(Kind::real,Draw::ok,t+400);
+    CHECK(p.take({3,t+step,t+step},t+step,true)==Admission::generate);
+    p=seeded();
+    const Us now=start+step;
+    CHECK(p.take(frame(2),now,true)==Admission::generate);
+    const Us due=p.midDue;
+    p.samplePresent(20000,due);
+    CHECK(p.action(due,2)==Kind::real&&!p.mid);
+}
 void patchDFixedCapture(){
     for(unsigned hz:{60u,120u,144u,240u}){
         CaptureInterval c;
@@ -329,5 +346,5 @@ void drainAndCancel(){
 }
 }
 int main(){
-    capture();buffering();orderedTickets();presentation();budgets();patchARecovery();patchBSourceLimiter();patchCTiming();patchDFixedCapture();drainAndCancel();
+    capture();buffering();orderedTickets();presentation();budgets();patchARecovery();patchBSourceLimiter();patchCTiming();patchDFixedCapture();patchDRecovery();drainAndCancel();
 }
