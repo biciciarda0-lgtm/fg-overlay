@@ -49,7 +49,7 @@ struct Config {
     bool paced=false,trace=false,stable=false,fastBudget=false,guardedCadence=false,balancedCadence=false,stutterRecovery=false;
     bool workerPhases=false;
     Scale scale=Scale::native;
-    bool recovery27=false,dynamic28=false;
+    bool recovery27=false,dynamic28=false,pipeline29=false;
 };
 struct Average {
     uint64_t n=0;
@@ -78,6 +78,7 @@ struct Metrics {
     Cadence stamps,arrivals;
     uint64_t notices=0,wakes=0,empty=0,multiple=0;
     uint64_t retained=0,leased=0,pendingQueries=0,mailboxTaken=0;
+    uint64_t bufferPeak=0,coalesced=0,focusDiscard=0,intervalChanges=0,intervalErrors=0;
     Average mailboxAge,overwriteAge,sourceInterval,arrivalInterval;
     Average handoff,dispatch,keyIn,keyOut,queue,fence,resultHost,requestCost,requestBudget;
     uint64_t drained=0,evaluated=0,unfocused=0,focusReset=0,idleHide=0,preFocus=0;
@@ -123,14 +124,14 @@ struct Session {
     bool hudPlain=false; // immutable after hotkey registration, before worker start
     std::mutex mutex;
     Metrics totals;
-    Real newest;
-    Us publishedAt=0;
+    CaptureBuffer<ImageSlot> buffer;
+    std::atomic<Id> focusEpoch{0};
     // The lease itself stays under mutex. Readers can cancel optional
     // work while holding the D3D context without taking a session lock.
     std::atomic<bool> mailboxFull{false};
     std::wstring status=L"Preparing capture";
     std::string error;
-    explicit Session(Config c):cfg(std::move(c)){}
+    explicit Session(Config c):cfg(std::move(c)),buffer(cfg.pipeline29){}
     bool running()const{return !stop.signaled();}
     void fail(std::string e){
         {std::lock_guard g(mutex);if(error.empty())error=std::move(e);}
@@ -141,12 +142,23 @@ struct Session {
     Metrics snapshot(){std::lock_guard g(mutex);return totals;}
     Real take(){
         std::lock_guard g(mutex);
-        if(newest){
-            ++totals.mailboxTaken;
-            totals.mailboxAge.add((nowUs()-publishedAt)/1e3);
-            mailboxFull.store(false,std::memory_order_release);
+        if(!buffer.count)return {};
+        const Us now=nowUs();
+        if(buffer.behind(now,period(cfg.cap))){
+            auto old=buffer.pop();
+            totals.overwriteAge.add((now-old.at)/1e3);++totals.coalesced;
         }
-        return std::exchange(newest,{});
+        auto first=buffer.pop();
+        ++totals.mailboxTaken;
+        totals.mailboxAge.add((now-first.at)/1e3);
+        mailboxFull.store(buffer.count!=0,std::memory_order_release);
+        return std::move(first.lease);
+    }
+    void clearBuffer(){
+        std::lock_guard g(mutex);
+        totals.focusDiscard+=buffer.count;
+        buffer.clear();
+        mailboxFull.store(false,std::memory_order_release);
     }
     bool newer()const{return mailboxFull.load(std::memory_order_acquire);}
     template<class F> void protect(F fn){
@@ -161,6 +173,9 @@ void summary(Session& s,Us start,const char* label){
     auto m=s.snapshot();
     CopyCounts copies{m.copyCall.n,m.inputCopies,m.outputFlush.n,m.backcopy.n};
     double seconds=(nowUs()-start)/1e6;
+    if(s.cfg.pipeline29)report("buffer_capacity=",s.buffer.capacity," buffer_peak=",m.bufferPeak,
+        " buffer_coalesced=",m.coalesced," buffer_focus_discard=",m.focusDiscard,
+        " wgc_adjustments=",m.intervalChanges," wgc_adjust_errors=",m.intervalErrors);
     report(std::fixed,std::setprecision(3),label," seconds=",seconds,
         " fg_path=",m.work.w?(m.reduced?(m.activeHalf?"half":"balanced"):"native"):"off"," work=",m.work.w,"x",m.work.h," balanced_jobs=",m.balancedJobs," half_jobs=",m.halfJobs," scale_switches=",m.scaleSwitches,
         " downscales=",m.downscales," upscales=",m.upscales,
@@ -451,7 +466,8 @@ struct IntervalProbe {
     std::string before="NA",after="NA",status="unsupported";
     Us target=0;
     HRESULT error=S_OK;
-    void configure(const capture::GraphicsCaptureSession& session,const Config& cfg){
+    CaptureInterval cadence;
+    void configure(const capture::GraphicsCaptureSession& session,const Config& cfg,unsigned hz){
         target=requestedTicks(cfg.cap);
         api=session.try_as<capture::IGraphicsCaptureSession5>();
         if(!api)return;
@@ -459,12 +475,26 @@ struct IntervalProbe {
             status="read_failed";
             auto value=api.MinUpdateInterval().count();
             before=std::to_string(value);
+            if(cfg.pipeline29&&cfg.paced)target=cadence.start(cfg.cap,hz,value);
             if(changeInterval(cfg.paced,value,target)){
                 status="set_failed";
                 api.MinUpdateInterval(winrt::Windows::Foundation::TimeSpan{target});
                 status="requested";
             }else status=!cfg.paced?"system":value<0?"invalid":"already_short_enough";
-        }catch(const winrt::hresult_error& e){error=e.code();}
+        }catch(const winrt::hresult_error& e){error=e.code();cadence.enabled=false;}
+    }
+    void adapt(Session& s,Us stamp,Us now){
+        auto ticks=cadence.observe(stamp,now);
+        if(!ticks)return;
+        try{
+            api.MinUpdateInterval(winrt::Windows::Foundation::TimeSpan{*ticks});
+            s.count([](Metrics& m){++m.intervalChanges;});
+        }catch(const winrt::hresult_error& e){
+            // Some systems support configuration only before StartCapture.
+            cadence.enabled=false;
+            s.count([](Metrics& m){++m.intervalErrors;});
+            report("wgc_adjust_disabled_hr=",int32_t(e.code()));
+        }
     }
     void readback(bool paced){
         HRESULT read=S_OK;
@@ -495,7 +525,7 @@ void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
     cap.session=cap.pool.CreateCaptureSession(item);
     // Keep the WGC default capture border. No borderless-access request.
     IntervalProbe interval;
-    interval.configure(cap.session,s.cfg);
+    interval.configure(cap.session,s.cfg,s.snapshot().hz);
     cap.session.StartCapture();
     interval.readback(s.cfg.paced);
     HANDLE waits[]={s.stop.h.get(),closed->h.get(),arrived->h.get()};
@@ -503,6 +533,11 @@ void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
     Us lastKick=0,priorRaw=0,priorArrival=0,priorClose=0,priorWork=0;
     Us priorDequeued=0;
     unsigned queued=0;
+    bool hadFocus=false;
+    auto lostFocus=[&]{
+        if(hadFocus&&s.cfg.pipeline29){++s.focusEpoch;s.wake.set();}
+        hadFocus=false;interval.cadence.gap();
+    };
     auto kick=[&]{
         auto t=nowUs();g.ctx->Flush();lastKick=nowUs();
         s.count([&](Metrics& m){m.captureFlush.add((lastKick-t)/1e3);});
@@ -578,10 +613,14 @@ void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
             }
         });
         priorRaw=stamp>0?stamp:0;priorArrival=active?now:0;
-        if(!active){source.gap();priorDequeued=0;}
+        if(!active){source.gap();priorDequeued=0;lostFocus();}
+        else hadFocus=true;
         if(decision!=Source::Take::frame){
             Us closeStart=nowUs();f.Close();Us end=nowUs();
-            priorClose=end-closeStart;priorWork=end-drainStart;continue;
+            priorClose=end-closeStart;priorWork=end-drainStart;
+            if(decision==Source::Take::limited)interval.adapt(s,stamp,end);
+            else interval.cadence.gap();
+            continue;
         }
         Us surfaceStart=nowUs();
         auto access=f.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
@@ -597,6 +636,7 @@ void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
         finishCopy([&]{
             if(!held){source.gap();return;}
             bool focusLost=!focused(s.cfg.target);
+            if(focusLost)lostFocus();
             {
                 std::lock_guard guard(s.mutex);
                 auto& m=s.totals;
@@ -608,9 +648,9 @@ void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
                 }
                 ++m.accepted;m.age.add((now-stamp)/1e3);m.handoff.add((offer-now)/1e3);
                 m.lead+=stamp>now+1000;m.untrusted+=!source.trusted;
-                if(s.newest){++m.replaced;m.overwriteAge.add((offer-s.publishedAt)/1e3);}
-                s.publishedAt=offer;
-                s.newest=held;
+                auto displaced=s.buffer.push(held,offer);
+                if(displaced.lease){++m.replaced;m.overwriteAge.add((offer-displaced.at)/1e3);}
+                m.bufferPeak=std::max<uint64_t>(m.bufferPeak,s.buffer.count);
                 s.mailboxFull.store(true,std::memory_order_release);
             }
             s.wake.set();
@@ -633,6 +673,9 @@ void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
         if(!held){
             if(!timing.expired&&timing.pending&&copied-lastKick>50000)kick();
         }else if(s.cfg.mode==Mode::captureOnly && ++queued==4){kick();queued=0;}
+        if(hadFocus&&source.trusted&&!evidence.jumped&&!evidence.interrupted)
+            interval.adapt(s,stamp,copied);
+        else interval.cadence.gap();
         priorWork=nowUs()-drainStart;
     }
 }

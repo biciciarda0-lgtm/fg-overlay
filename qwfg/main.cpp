@@ -46,6 +46,7 @@
 #include "pacing.h"
 #include "fg_load.h"
 #include "diagnostics.h"
+#include "capture29.h"
 #include "phase_trace.h"
 #include "session_zip.h"
 namespace {
