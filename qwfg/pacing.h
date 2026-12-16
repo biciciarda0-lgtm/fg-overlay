@@ -105,6 +105,8 @@ struct Source {
         trusted=bad<3;
         bad=0;accepted=stamp;
         if(!target || stamp-target>=(limiter29?interval:interval/2))target=stamp;
+        else if(limiter29 && stamp>target && stamp-target>interval/3)
+            target+=std::min(stamp-target-interval/3,interval/8);
         target+=interval;
         ++serial;
         return Take::frame;
