@@ -51,14 +51,15 @@ struct Budget29 {
     Time dispatch=0,completion=0,host=0;
     Time until=0;
     unsigned misses=0,gpuMisses=0,level=0;
+    unsigned healthy=0,gpuTail=0;
     bool gpuOverload()const{return (gpuMisses&(gpuMisses-1))!=0;}
-    void observe(RequestCost sample,Time budget,Time end,bool changedScale){
+    void observe(RequestCost sample,Time budget,Time end,bool changedScale,bool published=true){
         if(changedScale){
-            request={};misses=gpuMisses=level=0;until=dispatch=completion=host=0;return;
+            request={};healthy=gpuTail=0;misses=gpuMisses=level=0;until=dispatch=completion=host=0;return;
         }
-        if(sample.total()<=0||sample.dispatch<0||sample.compute<0||sample.residual<0||sample.host<0||budget<=0||end<=request.last)return;
+        if(sample.total()<=0||sample.dispatch<0||sample.compute<0||sample.residual<0||sample.host<0||budget<=0||end<=request.last){healthy=0;return;}
         const bool cold=!request.last||end-request.last>=1000000;
-        if(cold){misses=gpuMisses=level=0;until=0;}
+        if(cold){gpuTail=0;misses=gpuMisses=level=0;until=0;}
         auto update=[&](Time& avg,Time value){
             // Limit a single observation's influence on the floor. Repeated
             // slow jobs will also raise the untrimmed second-largest value.
@@ -67,6 +68,7 @@ struct Budget29 {
         update(dispatch,sample.dispatch);
         update(completion,sample.compute+sample.residual);
         update(host,sample.host);
+        const Time previous=request.last;
         request.add(sample.total(),end);
         const bool late=sample.total()>=budget;
         misses=((misses<<1)|unsigned(late))&15u;
@@ -75,6 +77,12 @@ struct Budget29 {
         // alone are insufficient evidence, even with a long fence wait.
         const bool gpuLate=late&&sample.measured&&sample.compute*4>=budget*3;
         gpuMisses=((gpuMisses<<1)|unsigned(gpuLate))&15u;
+        // Only discount old non-compute spikes after two close, measured
+        // successes. Keep six raw samples and the independent EWMA floor.
+        gpuTail=((gpuTail<<1)|unsigned(gpuLate))&63u;
+        if(cold||end-previous>=100000)healthy=0;
+        healthy=published&&sample.measured&&sample.compute>0&&sample.total()*20<=budget*13
+            ?std::min(2u,healthy+1):0;
         if(late&&(misses&(misses-1))){
             // Two actual overruns in four jobs. A probe that also overruns
             // extends the hold. Skips never count as new measurements.
@@ -91,7 +99,13 @@ struct Budget29 {
         // bounded remeasurement. A new submission still needs real slack.
         if(now>=until&&(until||now-request.last>=50000))return 0;
         if(now<request.last)return 0;
-        return std::max(request.estimate(now),dispatch+completion+host);
+        Time tail=request.estimate(now);
+        if(!until&&healthy==2&&!gpuTail&&request.n>=4&&(misses&12u)){
+            const Time recent=std::max(request.values[(request.index+5)%6],
+                                       request.values[(request.index+4)%6]);
+            tail=std::min(tail,recent+std::max<Time>(500,recent/4));
+        }
+        return std::max(tail,dispatch+completion+host);
     }
     Time required(Time now)const{
         // Single dispatch-to-publication estimate plus presenter wake slack.

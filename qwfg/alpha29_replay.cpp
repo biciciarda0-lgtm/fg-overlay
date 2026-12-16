@@ -345,6 +345,30 @@ void drainAndCancel(){
     CHECK(!shutdown.wait());
 }
 }
+static void recovery30(){
+    Budget29 b;
+    Us t=start;
+    auto push=[&](Us cost,Us gpu,Us gap=16000){
+        b.observe(RequestCost::split(cost,100,cost-200,gpu),6000,t+=gap,false);
+    };
+    push(2000,300);push(2100,300);push(8100,300);push(8500,300);
+    CHECK(b.until>t&&!b.gpuOverload());
+    push(2100,300,51000);
+    CHECK(b.estimate(t)>=8100);
+    push(2200,300);
+    CHECK(b.request.estimate(t)==8100&&b.estimate(t)<5000);
+    CHECK(b.estimate(t)>=b.dispatch+b.completion+b.host);
+    CHECK(b.estimate(t-1)==0);
+    auto canceled=b;
+    canceled.observe(RequestCost::split(2000,100,1800,300),6000,t+16000,false,false);
+    CHECK(!canceled.healthy&&canceled.estimate(t+16000)>=8100);
+    push(2000,0);CHECK(b.estimate(t)>=8100);
+    b.observe({},0,t,true);CHECK(!b.healthy&&!b.request.n&&!b.until);
+    push(8000,7000);push(8200,7100);CHECK(b.gpuOverload());
+    push(2000,300,101000);push(2100,300);CHECK(b.estimate(t)>=8000);
+    push(2000,300,1000001);CHECK(b.healthy==1&&!b.gpuTail);
+}
 int main(){
+    recovery30();
     capture();buffering();orderedTickets();presentation();budgets();patchARecovery();patchBSourceLimiter();patchCTiming();patchDFixedCapture();patchDRecovery();drainAndCancel();
 }

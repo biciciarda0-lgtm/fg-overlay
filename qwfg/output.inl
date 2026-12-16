@@ -249,7 +249,7 @@ struct Hud {
         };
         std::wostringstream value;
         value<<L"QWFG  |  Present FPS "<<fmt(sample.real+sample.mid)<<L"\n"
-             <<L"Real "<<fmt(sample.real)<<L"  +  Generated "<<fmt(sample.mid)<<L"  FPS\n"
+             <<L"Source present "<<fmt(sample.real)<<L"  +  Generated "<<fmt(sample.mid)<<L"  FPS\n"
              <<L"WGC FPS "<<fmt(sample.capture)<<L"  |  Accepted "<<fmt(sample.accepted)<<L"\n"
              <<L"GPU "<<fmt(sample.gpu)<<L" ms  |  Fence wait "<<fmt(sample.fence)<<L" ms\n"
              <<L"Game FPS N/A  |  Scanout N/A";
@@ -263,11 +263,17 @@ struct Hud {
             <<L"\nJobs "<<sample.jobs<<L"  Late "<<sample.late
             <<L"  Replace "<<sample.replace<<L"\nEarly reject "<<sample.earlyReject<<L"  Abort "<<sample.preSubmitAbort<<L"\nBudget skips "<<sample.budget<<L"  No credit "<<sample.noCredit
             <<L"\nPresent pressure "<<sample.presentPressure<<L"  Probes "<<sample.budgetProbes
+            <<L"\nHold GPU / request "<<sample.gpuHolds<<L" / "<<sample.requestHolds
+            <<L"  Estimate / floor "<<sample.estimateSkips<<L" / "<<sample.windowSkips
+            <<L"\nGaps >=50 / 100 ms "<<sample.gap50<<L" / "<<sample.gap100
+            <<L"  Residual "<<fmt(sample.fenceResidual)<<L" ms"
+            <<L"\nFG size "<<sample.work.w<<L"x"<<sample.work.h
+            <<L"  Request "<<fmt(sample.requestCost)<<L" ms"
             <<L"\nRates are not game FPS  |  HUD: "<<(s.hudPlain?L"F10":L"Ctrl+Shift+F10");
         RECT r{};
         if(FAILED(DwmGetWindowAttribute(s.cfg.target.hwnd,DWMWA_EXTENDED_FRAME_BOUNDS,&r,sizeof(r)))&&
            !GetWindowRect(s.cfg.target.hwnd,&r))return;
-        int width=std::min<int>(340,r.right-r.left),height=requested==2?305:105;
+        int width=std::min<int>(390,r.right-r.left),height=requested==2?375:105;
         if(width<=0)return;
         int y=r.top+12;
         if(s.cfg.mode==Mode::preview)y=out.rect.bottom+8;
@@ -281,7 +287,7 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
     Plan p(s.cfg.cap,hz,worker.gpu!=nullptr,true,s.cfg.stable,s.cfg.fastBudget,s.cfg.guardedCadence,
            s.cfg.balancedCadence,s.cfg.stutterRecovery,s.cfg.recovery27,s.cfg.dynamic28,s.cfg.pipeline29);
     auto* slots=display.trace?&display.trace->phase:nullptr;
-    report("x2_timing=",p.a29?"pipeline_alpha29":p.a28?"dynamic_alpha28":p.a27?"recovery_alpha27":p.a23?"stutter_alpha23":p.a22?"balanced_alpha22":p.a21?"cadence_alpha21":p.a2?"adaptive_alpha2":p.stable?"stable_alpha11":p.enabled?"legacy":"off",
+    report("x2_timing=",p.a29?"pipeline_alpha30":p.a28?"dynamic_alpha28":p.a27?"recovery_alpha27":p.a23?"stutter_alpha23":p.a22?"balanced_alpha22":p.a21?"cadence_alpha21":p.a2?"adaptive_alpha2":p.stable?"stable_alpha11":p.enabled?"legacy":"off",
            " recovery27=",p.a27," phase_limit_us=",p.stable?RealPhase::limit:0," physical_scanout=unknown");
     unsigned earlyProbes=0,guardClamps=0,balancedShifts=0,spikeProbes=0,boundedProbes=0;
     Real previous,current;
@@ -413,6 +419,9 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                     if(decision==Admission::budget&&admission<p.budget29.until){
                         if(p.budget29.gpuOverload())++m.gpuHolds;
                         else ++m.requestHolds;
+                    }else if(decision==Admission::budget){
+                        if(std::string_view(p.decision.reason)=="window_floor")++m.windowSkips;
+                        else ++m.estimateSkips;
                     }
                 }
                 if(replacing){
@@ -479,6 +488,7 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                         if(m.last){
                             Us gap=end-m.last;
                             m.gap.add(gap/1e3);
+                            m.gap50+=gap>=50000;m.gap100+=gap>=100000;
                             if(gap<minPresentGap(m.hz)){
                                 if(mid)++m.shortToMid;else ++m.shortToReal;
                             }
@@ -539,7 +549,7 @@ void runSession(Session& s){
     bool automatic=s.cfg.cap==0;
     if(automatic)s.cfg.cap=autoCap(hz?hz:120);
     s.count([&](Metrics& m){m.hz=hz;m.frameBytes=uint64_t(g.w)*g.h*4;});
-    report("QWFG 1.1.0 Alpha 2.9 start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
+    report("QWFG 1.1.0 Alpha 3.0 start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
         " adapter=",winrt::to_string(s.cfg.adapter)," dimensions=",g.w,"x",g.h,
         " frame_payload_bytes=",uint64_t(g.w)*g.h*4," cap=",s.cfg.cap," automatic=",automatic," hz=",hz," mode=",s.cfg.mode==Mode::x2?"X2":s.cfg.mode==Mode::preview?"preview":
         s.cfg.mode==Mode::real?"real_only":"capture_only"," qpc_hz=",qpcFrequency()," wgc_tick_ns=100");
@@ -599,7 +609,10 @@ void warpTest(unsigned width,unsigned height){
     a.down.add(0.25);a.engine.add(1.5);a.up.add(0.25);
     a.paired=29;a.busy=3;a.replaced=4;a.abandoned=2;a.deadlineMisses=1;
     a.fence.add(3);a.sourceInterval.add(16);a.overwriteAge.add(5);
+    b.gap50=1;a.gap50=4;a.gap100=1;a.gpuHolds=2;a.requestHolds=3;a.estimateSkips=4;a.windowSkips=5;
     Sample interval(a,b,1000000);
+    require(interval.gap50==3&&interval.gap100==1&&interval.gpuHolds==2&&interval.requestHolds==3&&
+            interval.estimateSkips==4&&interval.windowSkips==5,"Pipeline diagnostics delta");
     require(interval.pairedPct==2900./60&&interval.busy==3&&interval.mailbox==4&&
             interval.replace==2&&interval.deadlineMisses==1&&interval.fence==3&&
             interval.sourceInterval==16&&interval.overwriteAge==5,"Capture and Present deltas");

@@ -460,7 +460,7 @@ struct Plan {
                end>now||stages.dispatch<0||stages.compute<0||
                stages.residual<0||stages.host<0))return;
             sampleEnd=changedScale?0:end;
-            budget29.observe(stages,available,end,changedScale);
+            budget29.observe(stages,available,end,changedScale,published);
             cost=budget29.estimate(now);costAt=now;
             return;
         }

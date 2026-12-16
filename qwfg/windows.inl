@@ -97,6 +97,7 @@ struct Metrics {
     uint64_t noCredit=0,drawing=0,cached=0,paused=0;
     uint64_t workerPreSubmitAbort=0,workerNoResult=0,earlyMidReject=0;
     uint64_t paceDelayed=0,shortToMid=0,shortToReal=0;
+    uint64_t estimateSkips=0,windowSkips=0,gap50=0,gap100=0;
     uint64_t budgetProbes=0;
     uint64_t frameBytes=0,inputCopies=0,inputAvoided=0,inputAbortBeforeCopy=0;
     uint64_t cachedAfterCancel=0,cacheReuseAfterCancel=0,backAvoided=0;
@@ -233,6 +234,8 @@ void summary(Session& s,Us start,const char* label){
         " skip_budget=",m.skip[size_t(Skip::budget)]," skip_clock=",m.skip[size_t(Skip::clock)],
         " skip_pacing=",m.skip[size_t(Skip::pacing)]," pacing_delayed_jobs=",m.paceDelayed,
         " skip_present_pressure=",m.skip[size_t(Skip::presentPressure)]," worker_recovery_probes=",m.budgetProbes,
+        " budget_estimate_skips=",m.estimateSkips," budget_window_skips=",m.windowSkips,
+        " present_gap_ge50ms=",m.gap50," present_gap_ge100ms=",m.gap100,
         " short_present_gap_to_mid=",m.shortToMid," short_present_gap_to_real=",m.shortToReal,
         " [n/min/mean/max_ms] raw_age=",m.rawAge," raw_delta=",m.rawDelta," arrival_delta=",m.arrivalDelta,
         " [n/mean/peak_ms] drain=",m.drain," surface=",m.surface," context_enter=",m.waitContext,
@@ -257,10 +260,12 @@ struct Sample {
     WorkSize work{};
     bool reduced=false,activeHalf=false;
     double down=-1,engine=-1,up=-1,fenceResidual=-1;
+    uint64_t gpuHolds=0,requestHolds=0;
     double seconds=0,capture=0,accepted=0,real=0,mid=0,coverage=0;
     double gpu=-1,worker=-1,submitted=-1,copy=-1,present=-1,credit=-1,gap=-1;
     uint64_t jobs=0,late=0,replace=0,budget=0,noCredit=0,earlyReject=0,preSubmitAbort=0,noResult=0;
     uint64_t paceSkip=0,paceDelayed=0,shortToMid=0,shortToReal=0;
+    uint64_t estimateSkips=0,windowSkips=0,gap50=0,gap100=0;
     uint64_t presentPressure=0,budgetProbes=0;
     uint64_t limited=0,invalid=0,busy=0,expiredCopy=0,mailbox=0,expiredReal=0,lateReal=0;
     uint64_t leased=0,pendingQueries=0,retained=0,deadlineMisses=0,privateHits=0,fenceReady=0;
@@ -302,6 +307,9 @@ struct Sample {
         gpu=mean(a.flow,b.flow);worker=mean(a.worker,b.worker);submitted=mean(a.workerSubmitted,b.workerSubmitted);copy=mean(a.copy,b.copy);
         present=mean(a.present,b.present);credit=mean(a.creditReal,b.creditReal);gap=mean(a.gap,b.gap);
         jobs=a.jobs-b.jobs;late=a.late-b.late;replace=a.abandoned-b.abandoned;
+        gpuHolds=a.gpuHolds-b.gpuHolds;requestHolds=a.requestHolds-b.requestHolds;
+        estimateSkips=a.estimateSkips-b.estimateSkips;windowSkips=a.windowSkips-b.windowSkips;
+        gap50=a.gap50-b.gap50;gap100=a.gap100-b.gap100;
         budget=a.skip[size_t(Skip::budget)]-b.skip[size_t(Skip::budget)];
         noCredit=a.noCredit-b.noCredit;
         earlyReject=a.earlyMidReject-b.earlyMidReject;preSubmitAbort=a.workerPreSubmitAbort-b.workerPreSubmitAbort;
@@ -346,6 +354,9 @@ void intervalLog(const Sample& v,unsigned hud){
         " early_mid_reject=",v.earlyReject," pre_submit_abort=",v.preSubmitAbort," worker_no_result=",v.noResult,
         " skip_pacing=",v.paceSkip," pacing_delayed_jobs=",v.paceDelayed,
         " skip_present_pressure=",v.presentPressure," worker_recovery_probes=",v.budgetProbes,
+        " budget_estimate_skips=",v.estimateSkips," budget_window_skips=",v.windowSkips,
+        " present_gap_ge50ms=",v.gap50," present_gap_ge100ms=",v.gap100,
+        " gpu_overload_skips=",v.gpuHolds," request_overload_skips=",v.requestHolds,
         " short_present_gap_to_mid=",v.shortToMid," short_present_gap_to_real=",v.shortToReal,
         " capture_copies=",v.copies.capture," input_copies=",v.copies.input," result_copies=",v.copies.result," back_copies=",v.copies.back,
         " logical_copy_mib_s=",v.logicalCopyMiBs," stale_copies_avoided=",v.avoided," canceled_input_reused=",v.reused," hud=",hud);

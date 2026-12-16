@@ -287,9 +287,8 @@ struct Interop {
         flight.sample=vk.execute(a.desc,b.desc,output.desc,true,&k,Transfer::release,&transfer,true,
                                  s.cfg.dynamic28?&retire:nullptr,s.cfg.pipeline29);
         flight.releasedInputs=releasedInputs;
-        // Independent CPU accounting can overlap execution. No command
-        // buffer, texture or engine state is recycled at this boundary.
-        if(s.cfg.pipeline29)s.count([&](Metrics& m){flight.recordInputs(m);});
+        // Hand off without taking the session metrics lock after submit.
+        // finish accounts for these immutable inputs after retirement.
         return true;
     }
     bool finish(Session& s,Graphics& g,Flight& flight,const Publication& pub,bool& changedScale){
@@ -306,6 +305,7 @@ struct Interop {
             duration.gpu_ms<=duration.host_ms+0.25?duration.gpu_ms:0;
         cache.publishB(id,false);
         const double completion=vk.fenceMs+(s.cfg.pipeline29?vk.overlapMs:0.);
+        const double gpuMs=s.cfg.pipeline29?lastGpuMs:duration.gpu_ms;
         Us keyStart=nowUs();
         output.lock(1);
         Us acquired=nowUs();
@@ -338,22 +338,23 @@ struct Interop {
                 m.submitToFence.add(vk.overlapMs+vk.fenceMs);
                 m.fenceWaitFallback+=!vk.fenceReady;
                 m.canceledDrains+=!timely;
-            }else flight.recordInputs(m);
+            }
+            flight.recordInputs(m);
             m.overlap.add(vk.overlapMs);m.fenceReady+=vk.fenceReady;
             m.privateHits+=flight.privateA;m.deadlineMisses+=released>=job.deadline;
             m.keyOut.add((acquired-keyStart)/1e3);
             m.resultHost.add((released-acquired)/1e3);
             m.queue.add(vk.queueMs);m.fence.add(vk.fenceMs);
-            if(duration.gpu_ms>0)m.fenceResidual.add(std::max(0.,completion-duration.gpu_ms));
+            if(gpuMs>0)m.fenceResidual.add(std::max(0.,completion-gpuMs));
             ++m.completed;m.cached+=flight.cached;
             if(outputUs>=0)m.outputFlush.add(outputUs/1000.);
             m.submit.add(duration.host_ms);
-            if(duration.gpu_ms>0)m.flow.add(duration.gpu_ms);
+            if(gpuMs>0)m.flow.add(gpuMs);
             m.downscales+=duration.shrinks;
             m.upscales+=vk.reduced;
             m.work=vk.work;m.activeHalf=vk.activeHalf;
             if(vk.reduced){if(vk.activeHalf)++m.halfJobs;else ++m.balancedJobs;}
-            if(vk.reduced&&duration.gpu_ms>0){
+            if(vk.reduced&&gpuMs>0){
                 m.down.add(duration.down);m.engine.add(duration.core);m.up.add(duration.up);
             }
         });
@@ -362,7 +363,7 @@ struct Interop {
         if(vk.scale!=Scale::adaptive)return delivered;
         const double request=(released-job.enqueued)/1000.,budget=(job.deadline-job.enqueued)/1000.;
         const bool change=s.cfg.dynamic28?
-            vk.load.observeDynamic(duration.gpu_ms,completion,request,budget,delivered,released,s.cfg.pipeline29):
+            vk.load.observeDynamic(gpuMs,completion,request,budget,delivered,released,s.cfg.pipeline29):
             vk.load.observe(duration.gpu_ms,vk.fenceMs,request,budget,delivered);
         if(change){
             reserve={};
@@ -394,6 +395,7 @@ struct Worker {
     // requests enter the estimator, including cancelled GPU work.
     void collect(Plan* plan,Us now,PhaseTrace* trace){
         if(!observed.id)return;
+        if(plan&&plan->a29)now=nowUs(); // sampled under worker lock
         if(trace)trace->completed(observed,plan&&trace->tracks(observed.id)?nowUs():0);
         if(plan&&(!plan->a29||observedEpoch==s.focusEpoch.load())){
             if(observed.submitted)
@@ -483,6 +485,7 @@ struct Worker {
                 j.phases->dispatch=t-j.enqueued;
             }
         }
+        if(s.cfg.pipeline29)s.wake.set();
         s.count([&](Metrics& m){
             m.dispatch.add((t-j.enqueued)/1e3);
             m.worker.add(took/1000.);
@@ -494,6 +497,6 @@ struct Worker {
             else ++m.workerPreSubmitAbort;
             m.workerNoResult+=!published;
         });
-        s.wake.set();
+        if(!s.cfg.pipeline29)s.wake.set();
     }
 };
