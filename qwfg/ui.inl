@@ -105,13 +105,14 @@ struct App {
         add(timing,L"X2 recovery / Alpha 2.7");
         add(timing,L"X2 dynamic / Alpha 2.8");
         add(timing,L"X2 pipeline / Alpha 3.1");
-        SendMessageW(timing,CB_SETCURSEL,8,0); // Alpha 3.1
+        add(timing,L"X2 real priority / 4.0 A");
+        SendMessageW(timing,CB_SETCURSEL,9,0);
         toggle=control(6,32,601,636,51,true);
         for(auto name:{L"X2   /   Game overlay   /   Native",L"X2   /   Corner preview   /   Native",
                        L"Real only   /   Game overlay",L"Capture only   /   No output",
                        L"X2   /   Game overlay   /   Half FG",L"X2   /   Corner preview   /   Half FG",
                        L"X2   /   Game overlay   /   Balanced 75%",L"X2   /   Corner preview   /   Balanced 75%",
-                       L"X2   /   Game overlay   /   Adaptive FG",L"X2   /   Corner preview   /   Adaptive FG"})add(modes,name);
+                       L"X2   /   Game overlay   /   Adaptive FG",L"X2   /   Corner preview   /   Adaptive FG",L"Real diagnostic / No FG source cap"})add(modes,name);
         for(auto name:{L"Auto   /   Dynamic X2",L"30 FPS max",L"60 FPS max",L"72 FPS max"})add(rates,name);
         SendMessageW(modes,CB_SETCURSEL,0,0);SendMessageW(rates,CB_SETCURSEL,0,0);
         SetWindowTextW(toggle,L"Start capture");SetWindowTextW(reload,L"Refresh");
@@ -128,13 +129,14 @@ struct App {
         if(session){session->stop.set();EnableWindow(toggle,FALSE);}
     }
     static Mode outputMode(int index){
+        if(index==10)return Mode::realDiagnostic;
         return index>=4?(index%2?Mode::preview:Mode::x2):Mode(index);
     }
     void start(){
         if(session||disabled)return;
         int src=selected(targets)-1,dev=selected(devices),mode=selected(modes),rate=selected(rates);
         require(src>=0&&size_t(src)<choices.size()&&exists(choices[src]),"Select a visible game window. Refresh if it changed.");
-        require(dev>=0&&size_t(dev)<adapters.size()&&mode>=0&&mode<10&&rate>=0&&rate<4,"Select an adapter, mode and cap");
+        require(dev>=0&&size_t(dev)<adapters.size()&&mode>=0&&mode<11&&rate>=0&&rate<4,"Select an adapter, mode and cap");
         int option=selected(options);
         require(option>=0&&option<5,"Choose a WGC mode");
         static constexpr unsigned caps[]={0,30,60,72};
@@ -142,8 +144,9 @@ struct App {
         auto run=std::make_shared<Session>(Config{choices[src],outputMode(mode),caps[rate],selectedDevice.luid,
             selectedDevice.name,bool(option&1),option>=2,selected(timing)==1,selected(timing)==2,
             selected(timing)==3,selected(timing)==4,selected(timing)>=5,option==4,
-            mode>=8?Scale::adaptive:mode>=6?Scale::balanced:mode>=4?Scale::half:Scale::native,
-            selected(timing)>=6,selected(timing)>=7,selected(timing)==8});
+            mode==10?Scale::native:mode>=8?Scale::adaptive:mode>=6?Scale::balanced:mode>=4?Scale::half:Scale::native,
+            selected(timing)>=6,selected(timing)>=7,selected(timing)>=8||mode==10,
+            mode==10||(selected(timing)==9&&mode!=3)});
         require(RegisterHotKey(window,11,MOD_CONTROL|MOD_SHIFT|MOD_NOREPEAT,VK_F11)!=0,
                 "Ctrl + Shift + F11 is already in use. Capture did not start.");
         run->hudPlain=RegisterHotKey(window,10,MOD_NOREPEAT,VK_F10)!=0;
@@ -153,7 +156,7 @@ struct App {
             thread=std::thread([run,key=hudKey]{
                 run->protect([&]{
                     beginSessionLog(logPath("logs"));
-                    report("QWFG 1.1.0 Alpha 3.1 hud_hotkey=",run->hudPlain?"F10":key?"Ctrl+Shift+F10":"unavailable");
+                    report("QWFG 1.1.0 Alpha 4.0 A hud_hotkey=",run->hudPlain?"F10":key?"Ctrl+Shift+F10":"unavailable");
                     runSession(*run);
                 });
                 if(!run->error.empty())report("stop_error=",run->error);
@@ -223,7 +226,7 @@ struct App {
         fill(dc,r,bg);
         for(int i=0;i<3;i++)fill(dc,box(32+i*10,29+i*4,6,30-i*4),i==1?blue:mint);
         text(dc,box(75,16,160,54),L"QWFG",large,ink);
-        text(dc,box(234,25,220,36),L"1.1.0 Alpha 3.1",bold,muted);
+        text(dc,box(234,25,220,36),L"1.1.0 Alpha 4.0 A",bold,muted);
         text(dc,box(449,25,219,36),session?L"●   SESSION ON":L"○   IDLE",bold,session?mint:muted,DT_RIGHT);
         fill(dc,box(32,80,636,1),edge);
         text(dc,box(32,97,636,23),L"Source window",bold,muted);
@@ -311,19 +314,20 @@ int gui(bool test=false){
         RECT r=app.box(0,0,700,708);
         DWORD style=WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX;
         AdjustWindowRectExForDpi(&r,style,FALSE,0,app.dpi);
-        auto h=CreateWindowExW(0,wc.lpszClassName,L"QWFG 1.1.0 Alpha 3.1   /   External frame generation",
+        auto h=CreateWindowExW(0,wc.lpszClassName,L"QWFG 1.1.0 Alpha 4.0 A   /   External frame generation",
             style,CW_USEDEFAULT,CW_USEDEFAULT,r.right-r.left,r.bottom-r.top,nullptr,nullptr,wc.hInstance,&app);
         require(h!=nullptr,"Cannot open control panel");
         app.init();
         if(test){
             bool defaults=App::selected(app.targets)==0&&App::selected(app.modes)==0&&
-                App::selected(app.timing)==8&&SendMessageW(app.timing,CB_GETCOUNT,0,0)==9&&
+                App::selected(app.timing)==9&&SendMessageW(app.timing,CB_GETCOUNT,0,0)==10&&
                 App::selected(app.options)==0&&SendMessageW(app.options,CB_GETCOUNT,0,0)==5&&
-                App::selected(app.rates)==0&&SendMessageW(app.modes,CB_GETCOUNT,0,0)==10&&!app.session&&
+                App::selected(app.rates)==0&&SendMessageW(app.modes,CB_GETCOUNT,0,0)==11&&!app.session&&
                 App::outputMode(0)==Mode::x2&&App::outputMode(4)==Mode::x2&&
                 App::outputMode(1)==Mode::preview&&App::outputMode(5)==Mode::preview&&
                 App::outputMode(6)==Mode::x2&&App::outputMode(7)==Mode::preview&&
-                App::outputMode(8)==Mode::x2&&App::outputMode(9)==Mode::preview;
+                App::outputMode(8)==Mode::x2&&App::outputMode(9)==Mode::preview&&
+                App::outputMode(10)==Mode::realDiagnostic;
             DestroyWindow(h);
             report("Hidden UI startup test, source unselected, no capture");
             return defaults?0:1;

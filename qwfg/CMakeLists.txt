@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(qwfg VERSION 1.1.0 LANGUAGES CXX) # Alpha 3.1
+project(qwfg VERSION 1.1.0 LANGUAGES CXX) # Alpha 4.0 A
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "64-bit build required")
 endif()
@@ -53,6 +53,9 @@ if(MSVC)
 endif()
 enable_testing()
 find_package(Threads REQUIRED)
+add_executable(alpha40_real_pipeline_test alpha40_real_pipeline_test.cpp)
+target_compile_features(alpha40_real_pipeline_test PRIVATE cxx_std_20)
+add_test(NAME alpha40_real_pipeline COMMAND alpha40_real_pipeline_test)
 add_executable(alpha31_replay alpha31_replay.cpp)
 target_compile_features(alpha31_replay PRIVATE cxx_std_20)
 add_test(NAME alpha31_paced COMMAND alpha31_replay)

@@ -1,7 +1,7 @@
-name: QWFG Alpha 3.1 GPU scale validation
+name: QWFG Alpha 4.0 A GPU scale validation
 on:
   push:
-    branches: [qwfg-alpha2-9, qwfg-alpha2-9-1, qwfg-alpha2-9-1-experimental, qwfg-alpha3-1-paced-test]
+    branches: [qwfg-alpha4-0-package-a]
 permissions:
   contents: read
 jobs:
@@ -28,12 +28,12 @@ jobs:
           $hash = (Get-FileHash package/QWFG.exe -Algorithm SHA256).Hash
           if ($hash -ne (Get-FileHash build/Release/QWFG.exe -Algorithm SHA256).Hash) { throw 'Installed executable differs from tested build' }
           Write-Host "Candidate EXE SHA256: $hash"
-          Compress-Archive -Path package/* -DestinationPath QWFG-1.1.0-Alpha3.1-Paced-win-x64.zip
-          Expand-Archive -LiteralPath QWFG-1.1.0-Alpha3.1-Paced-win-x64.zip -DestinationPath candidate-check
+          Compress-Archive -Path package/* -DestinationPath QWFG-1.1.0-Alpha4.0-A-win-x64.zip
+          Expand-Archive -LiteralPath QWFG-1.1.0-Alpha4.0-A-win-x64.zip -DestinationPath candidate-check
           foreach ($p in $expected) {
             if ((Get-FileHash "package/$p").Hash -ne (Get-FileHash "candidate-check/$p").Hash) { throw "Archive round-trip mismatch: $p" }
           }
-          $zipHash = (Get-FileHash QWFG-1.1.0-Alpha3.1-Paced-win-x64.zip).Hash
+          $zipHash = (Get-FileHash QWFG-1.1.0-Alpha4.0-A-win-x64.zip).Hash
           "QWFG_ZIP_SHA=$zipHash" >> $env:GITHUB_ENV
           "QWFG_EXE_SHA=$hash" >> $env:GITHUB_ENV
           Write-Host "Package SHA256: $zipHash"
@@ -52,7 +52,7 @@ jobs:
           if (-not $exe) { $exe = Join-Path $env:ProgramFiles 'Windows Defender\MpCmdRun.exe' }
           if (-not (Test-Path -LiteralPath $exe)) { throw 'Defender scanner unavailable' }
           $before = Get-Date
-          foreach ($target in @('package','QWFG-1.1.0-Alpha3.1-Paced-win-x64.zip')) {
+          foreach ($target in @('package','QWFG-1.1.0-Alpha4.0-A-win-x64.zip')) {
             & $exe -Scan -ScanType 3 -File (Resolve-Path $target).Path
             if ($LASTEXITCODE -ne 0) { throw "Defender scan failed or flagged $target" }
           }
@@ -65,16 +65,16 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $zip = 'QWFG-1.1.0-Alpha3.1-Paced-win-x64.zip'
+          $zip = 'QWFG-1.1.0-Alpha4.0-A-win-x64.zip'
           if ((Get-FileHash $zip).Hash -ne $env:QWFG_ZIP_SHA) { throw 'ZIP changed during scanning' }
           if ((Get-FileHash package/QWFG.exe).Hash -ne $env:QWFG_EXE_SHA) { throw 'EXE changed during scanning' }
           "$($env:QWFG_ZIP_SHA.ToLowerInvariant())  $zip" | Set-Content -Encoding ascii SHA256SUMS.txt
-      - name: Publish tested Alpha 3.1 build
+      - name: Publish tested Alpha 4.0 A build
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: QWFG-1.1.0-Alpha3.1-Paced-tested
+          name: QWFG-1.1.0-Alpha4.0-A-tested
           path: |
-            QWFG-1.1.0-Alpha3.1-Paced-win-x64.zip
+            QWFG-1.1.0-Alpha4.0-A-win-x64.zip
             SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 14

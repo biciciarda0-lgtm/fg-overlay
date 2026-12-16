@@ -288,7 +288,7 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
            s.cfg.balancedCadence,s.cfg.stutterRecovery,s.cfg.recovery27,s.cfg.dynamic28,s.cfg.pipeline29);
     p.paced31=p.a29&&s.cfg.paced;
     auto* slots=display.trace?&display.trace->phase:nullptr;
-    report("x2_timing=",p.paced31?"pipeline_alpha31":p.a29?"pipeline_alpha30":p.a28?"dynamic_alpha28":p.a27?"recovery_alpha27":p.a23?"stutter_alpha23":p.a22?"balanced_alpha22":p.a21?"cadence_alpha21":p.a2?"adaptive_alpha2":p.stable?"stable_alpha11":p.enabled?"legacy":"off",
+    report("x2_timing=",s.cfg.mode==Mode::realDiagnostic?"real_diagnostic":s.cfg.priority40?"priority_alpha40":p.paced31?"pipeline_alpha31":p.a29?"pipeline_alpha30":p.a28?"dynamic_alpha28":p.a27?"recovery_alpha27":p.a23?"stutter_alpha23":p.a22?"balanced_alpha22":p.a21?"cadence_alpha21":p.a2?"adaptive_alpha2":p.stable?"stable_alpha11":p.enabled?"legacy":"off",
            " paced31=",p.paced31," recovery27=",p.a27," phase_limit_us=",p.stable?RealPhase::limit:0," physical_scanout=unknown");
     unsigned earlyProbes=0,guardClamps=0,balancedShifts=0,spikeProbes=0,boundedProbes=0;
     Real previous,current;
@@ -307,6 +307,7 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
         }
         if(slots)slots->focus();
         display.grant.cancelWait(s);
+        s.terminal(current,Outcome::focus,nowUs());
         worker.cancel();validFrom=nowUs();display.hide();hud.hide();p.reset();previous.reset();current.reset();
         if(p.a29)s.clearBuffer();else s.take();
         lastSuccess=0;
@@ -363,15 +364,16 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
         // output. Do not spin on a nonempty queue when waiting for DXGI.
         auto next=p.acceptsCapture()?s.take():Real{};
         if(next&&!inFocusEpoch(next->frame,validFrom)){
+            s.terminal(next,Outcome::preFocus,nowUs());
             next.reset();s.count([](Metrics& m){++m.stale;++m.preFocus;});
         }
-        auto completion=worker.poll(p,now,slots);
+        auto completion=worker.gpu?worker.poll(p,now,slots):Completion{};
         Id ready=completion.ready;
         if(next&&!show){
             s.state(L"Capture only  /  no presentation");continue;
         }
         if(next){
-            bool free=worker.available(p,nowUs(),slots);
+            bool free=worker.gpu&&worker.available(p,nowUs(),slots);
             // A grant may arrive between a producer wake and admission.
             // Consume it once and account the wait before testing pressure.
             if(p.a28&&p.creditMissing&&display.grant.acquire(display.latency.get()))
@@ -381,6 +383,11 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
             bool expired=admission>=p.expiry,missing=p.creditMissing;
             bool hadMid=p.mid,sentMid=p.afterMid;
             auto decision=p.take(next->frame,admission,free);
+            if(decision==Admission::stale)s.terminal(next,Outcome::stale,admission);
+            if(s.cfg.priority40&&decision==Admission::generate&&p.prioritizeReal(admission,s.newer())){
+                ++s.audit.preempted;
+                decision=Admission::pressure;
+            }
             bool noLaunchCredit=false;
             if(decision==Admission::generate)
                 noLaunchCredit=!display.grant.acquire(display.latency.get());
@@ -440,6 +447,11 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
         }
         if(current&&s.ticketValid(epoch)){
             if(p.a29&&s.newer())s.count([](Metrics& m){++m.bufferedWaits;});
+            if(s.cfg.priority40&&p.prioritizeReal(nowUs(),s.newer())){
+                ++s.audit.preempted;
+                worker.cancel(); // discard publication only, drain submitted work
+                if(slots)slots->drop("real_priority");
+            }
             bool wasMid=p.mid;
             Us actionTime=nowUs();
             bool earlyReject=wasMid&&completion.rejected==p.pending.id&&actionTime<p.cutoff;
@@ -456,6 +468,7 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                 });
             }
             if(kind==Kind::expired){
+                s.terminal(current,Outcome::expired,actionTime);
                 if(slots)slots->finish("expired");
                 s.count([](Metrics& m){++m.stale;++m.expiredReal;});current.reset();
             }else if(kind==Kind::mid||kind==Kind::real){
@@ -481,6 +494,7 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                     continue;
                 }
                 if(result==Draw::ok){
+                    if(!mid)s.terminal(current,Outcome::shown,end);
                     lastSuccess=end;
                     auto source=mid?(current->frame.source+previous->frame.source)/2:current->frame.source;
                     s.count([&](Metrics& m){
@@ -507,10 +521,10 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                         p.enabled&&p.skip==Skip::pacing?L"Real priority  /  pacing guard":
                         p.enabled&&p.skip==Skip::presentPressure?L"Real priority  /  slow output":
                         p.enabled?L"Active  /  adaptive X2":
-                        s.cfg.mode==Mode::real?L"Active  /  real only":L"Real only  /  refresh below X2 target");
+                        s.cfg.mode==Mode::realDiagnostic?L"Active  /  real diagnostic":s.cfg.mode==Mode::real?L"Active  /  real only":L"Real only  /  refresh below X2 target");
                 }else if(result==Draw::late){
                     s.count([&](Metrics& m){if(mid){++m.late;++m.cancelLate;}else{++m.stale;++m.lateReal;}});
-                    if(mid)worker.cancel();else current.reset();
+                    if(mid)worker.cancel();else{s.terminal(current,Outcome::late,end);current.reset();}
                     continue;
                 }
             }
@@ -524,6 +538,7 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
         if(slots)slots->waited(p,waitBegin,nowUs(),credit);
     }
     if(p.a29&&p.mid)s.count([](Metrics& m){++m.cancelStop;});
+    s.terminal(current,Outcome::stopped,nowUs());
     display.grant.cancelWait(s);worker.cancel();p.stop();display.hide();hud.hide();
     auto end=nowUs();
     if(p.a2)report("a2_early_probes=",earlyProbes);
@@ -548,13 +563,17 @@ void runSession(Session& s){
     HMONITOR mon=MonitorFromWindow(s.cfg.target.hwnd,MONITOR_DEFAULTTONEAREST);
     unsigned hz=refresh(mon);
     bool automatic=s.cfg.cap==0;
-    if(automatic)s.cfg.cap=autoCap(hz?hz:120);
+    // Keep the 3.1 timestamp lead tolerance. A full-Hz clock here would
+    // reject valid WGC stamps leading QPC by 4-6 ms at 144 Hz.
+    if(s.cfg.mode==Mode::realDiagnostic)s.cfg.cap=autoCap(hz?hz:120);
+    else if(automatic)s.cfg.cap=autoCap(hz?hz:120);
     s.count([&](Metrics& m){m.hz=hz;m.frameBytes=uint64_t(g.w)*g.h*4;});
-    report("QWFG 1.1.0 Alpha 3.1 start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
+    report("QWFG 1.1.0 Alpha 4.0 A start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
         " adapter=",winrt::to_string(s.cfg.adapter)," dimensions=",g.w,"x",g.h,
         " frame_payload_bytes=",uint64_t(g.w)*g.h*4," cap=",s.cfg.cap," automatic=",automatic," hz=",hz," mode=",s.cfg.mode==Mode::x2?"X2":s.cfg.mode==Mode::preview?"preview":
-        s.cfg.mode==Mode::real?"real_only":"capture_only"," qpc_hz=",qpcFrequency()," wgc_tick_ns=100");
+        s.cfg.mode==Mode::realDiagnostic?"real_diagnostic":s.cfg.mode==Mode::real?"real_only":"capture_only"," qpc_hz=",qpcFrequency()," wgc_tick_ns=100");
     logRefresh(mon);
+    report("priority40=",s.cfg.priority40," source_cap_disabled=",s.cfg.mode==Mode::realDiagnostic);
     report("trace_requested=",s.cfg.trace," worker_phases_requested=",s.cfg.workerPhases,
            " game_fps=unknown scanout=unknown");
     Worker worker(s,g);
@@ -575,6 +594,12 @@ void runSession(Session& s){
         if(completion.joinable()){
             worker.completions.close();
             completion.join();
+        }
+        if(s.cfg.priority40){
+            s.clearBuffer(true);
+            s.audit.close(nowUs());
+            std::lock_guard guard(logMutex);
+            s.audit.write(file,start);
         }
         summary(s,start,"session");
         if(display.trace){

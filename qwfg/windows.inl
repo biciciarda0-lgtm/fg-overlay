@@ -30,7 +30,7 @@ struct Event {
     void set()const{SetEvent(h.get());}
     bool signaled()const{return WaitForSingleObject(h.get(),0)==WAIT_OBJECT_0;}
 };
-enum class Mode {x2,preview,real,captureOnly};
+enum class Mode {x2,preview,real,captureOnly,realDiagnostic};
 struct Target {HWND hwnd{};DWORD pid{};};
 bool exists(Target t){
     DWORD pid=0;
@@ -49,7 +49,7 @@ struct Config {
     bool paced=false,trace=false,stable=false,fastBudget=false,guardedCadence=false,balancedCadence=false,stutterRecovery=false;
     bool workerPhases=false;
     Scale scale=Scale::native;
-    bool recovery27=false,dynamic28=false,pipeline29=false;
+    bool recovery27=false,dynamic28=false,pipeline29=false,priority40=false;
 };
 struct Average {
     uint64_t n=0;
@@ -130,6 +130,12 @@ struct Session {
     bool hudPlain=false; // immutable after hotkey registration, before worker start
     std::mutex mutex;
     Metrics totals;
+    RealAudit audit;
+    void terminal(const Real& r,Outcome why,Us at){
+        if(!cfg.priority40||!r)return;
+        std::lock_guard guard(mutex);
+        audit.finish(r->frame.rawId,why,at,r->frame.id);
+    }
     CaptureBuffer<ImageSlot> buffer;
     std::atomic<Id> focusEpoch{0};
     // The lease itself stays under mutex. Readers can cancel optional
@@ -137,7 +143,7 @@ struct Session {
     std::atomic<bool> mailboxFull{false};
     std::wstring status=L"Preparing capture";
     std::string error;
-    explicit Session(Config c):cfg(std::move(c)),buffer(cfg.pipeline29){}
+    explicit Session(Config c):cfg(std::move(c)),audit(cfg.priority40),buffer(cfg.pipeline29){}
     bool running()const{return !stop.signaled();}
     void fail(std::string e){
         {std::lock_guard g(mutex);if(error.empty())error=std::move(e);}
@@ -152,6 +158,7 @@ struct Session {
         const Us now=nowUs();
         if(buffer.behind(now,period(cfg.cap))){
             auto old=buffer.pop();
+            if(cfg.priority40)audit.finish(old.lease->frame.rawId,Outcome::coalesced,now,old.lease->frame.id);
             totals.overwriteAge.add((now-old.at)/1e3);++totals.coalesced;
         }
         auto first=buffer.pop();
@@ -160,10 +167,13 @@ struct Session {
         mailboxFull.store(buffer.count!=0,std::memory_order_release);
         return std::move(first.lease);
     }
-    void clearBuffer(){
+    void clearBuffer(bool stopSession=false){
         std::lock_guard g(mutex);
-        totals.focusDiscard+=buffer.count;
-        buffer.clear();
+        if(!stopSession)totals.focusDiscard+=buffer.count;
+        while(buffer.count){
+            auto r=buffer.pop().lease;
+            if(cfg.priority40)audit.finish(r->frame.rawId,stopSession?Outcome::stopped:Outcome::focus,nowUs(),r->frame.id);
+        }
         mailboxFull.store(false,std::memory_order_release);
     }
     // A queued successor invalidates legacy speculative work only. In 2.9
@@ -187,6 +197,7 @@ void summary(Session& s,Us start,const char* label){
     if(s.cfg.pipeline29)report("buffer_capacity=",s.buffer.capacity," buffer_peak=",m.bufferPeak,
         " buffer_coalesced=",m.coalesced," buffer_focus_discard=",m.focusDiscard,
         " wgc_adjustments=",m.intervalChanges," wgc_adjust_errors=",m.intervalErrors);
+    if(s.cfg.mode==Mode::realDiagnostic)report("real_diagnostic=1 source_cap_disabled=1 physical_scanout=unknown");
     if(s.cfg.pipeline29)report("buffered_while_committed=",m.bufferedWaits,
         " gpu_overload_skips=",m.gpuHolds," request_overload_skips=",m.requestHolds,
         " fg_launched_without_credit=",m.fgWithoutCredit," mid_retry_drops=",m.midRetryDrops,
@@ -562,6 +573,7 @@ void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
     HANDLE waits[]={s.stop.h.get(),closed->h.get(),arrived->h.get()};
     Source source(s.cfg.cap,true,s.cfg.pipeline29);
     source.paced31=s.cfg.pipeline29&&s.cfg.paced;
+    source.uncapped=s.cfg.mode==Mode::realDiagnostic;
     Us lastKick=0,priorRaw=0,priorArrival=0,priorClose=0,priorWork=0;
     Us priorDequeued=0;
     unsigned queued=0;
@@ -583,7 +595,7 @@ void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
         Us drainStart=nowUs();
         capture::Direct3D11CaptureFrame f{nullptr};
         unsigned drained=0,retained=0;
-        Us selectedStamp=0;
+        Us selectedStamp=0;Id rawId=0;
         Average intervals;
         for(unsigned i=0;i<3;++i){
             auto next=cap.pool.TryGetNextFrame();
@@ -594,7 +606,15 @@ void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
             Us candidate=wgcUs(next.SystemRelativeTime().count());
             if(priorDequeued>0&&candidate>priorDequeued)intervals.add((candidate-priorDequeued)/1e3);
             priorDequeued=candidate;
-            if(f&&s.cfg.dynamic28&&!preferCapture(source,selectedStamp,candidate,nowUs())){
+            const bool retain=f&&s.cfg.dynamic28&&!preferCapture(source,selectedStamp,candidate,nowUs());
+            if(s.cfg.priority40){
+                std::lock_guard guard(s.mutex);
+                auto at=nowUs();
+                auto key=s.audit.begin(candidate,at);
+                if(retain)s.audit.finish(key,Outcome::batch,at);
+                else{s.audit.finish(rawId,Outcome::batch,at);rawId=key;}
+            }
+            if(retain){
                 next.Close();++retained;continue;
             }
             if(f)f.Close();
@@ -621,7 +641,9 @@ void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
             m.retained+=retained;
             m.sourceInterval.n+=intervals.n;m.sourceInterval.sum+=intervals.sum;
             m.sourceInterval.peak=std::max(m.sourceInterval.peak,intervals.peak);
-            if(!active){++m.unfocused;return;}
+            if(!active){s.audit.finish(rawId,Outcome::inactive,now);++m.unfocused;return;}
+            if(decision!=Source::Take::frame)s.audit.finish(rawId,
+                decision==Source::Take::limited?Outcome::limited:Outcome::invalid,now);
             ++m.evaluated;
             if(stamp>0){
                 m.rawAge.add(now-stamp);
@@ -661,12 +683,16 @@ void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
         g.validateSurface(tex.get());
         Us surfaceEnd=nowUs(),expiry=stamp+maxAge(source.interval);
         CopyTiming timing;
-        auto held=owned.publish(tex.get(),{source.serial,stamp,now,source.trusted,evidence},timing,expiry);
+        auto held=owned.publish(tex.get(),{source.serial,stamp,now,source.trusted,evidence,rawId},timing,expiry);
         // The private lease and its query are already ordered on the
         // same protected context. Keep WGC refs here until Close returns.
         Us closing=0;
         finishCopy([&]{
-            if(!held){source.gap();return;}
+            if(!held){
+                source.gap();
+                if(rawId)s.count([&](Metrics&){s.audit.finish(rawId,timing.expired?Outcome::copyExpired:Outcome::pool,nowUs(),source.serial);});
+                return;
+            }
             bool focusLost=!focused(s.cfg.target);
             if(focusLost)lostFocus();
             {
@@ -675,13 +701,16 @@ void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
                 Us offer=nowUs();
                 if(focusLost||offer>=expiry||!s.running()){
                     source.gap();
+                    s.audit.finish(rawId,focusLost?Outcome::focus:offer>=expiry?Outcome::copyExpired:Outcome::stopped,offer,source.serial);
                     if(focusLost)++m.lostFocus;else if(offer>=expiry)++m.expiredCopy;
                     return;
                 }
                 ++m.accepted;m.age.add((now-stamp)/1e3);m.handoff.add((offer-now)/1e3);
                 m.lead+=stamp>now+1000;m.untrusted+=!source.trusted;
                 auto displaced=s.buffer.push(held,offer);
-                if(displaced.lease){++m.replaced;m.overwriteAge.add((offer-displaced.at)/1e3);}
+                if(displaced.lease){
+                    s.audit.finish(displaced.lease->frame.rawId,Outcome::displaced,offer,displaced.lease->frame.id);
+                    ++m.replaced;m.overwriteAge.add((offer-displaced.at)/1e3);}
                 m.bufferPeak=std::max<uint64_t>(m.bufferPeak,s.buffer.count);
                 s.mailboxFull.store(true,std::memory_order_release);
             }

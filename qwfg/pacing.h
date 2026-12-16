@@ -16,7 +16,7 @@ struct CaptureEvidence {
     unsigned batch=0;
     bool jumped=false,interrupted=false;
 };
-struct Frame { Id id{}; Us source{}, arrival{}; bool trusted=true; CaptureEvidence capture{}; };
+struct Frame { Id id{}; Us source{}, arrival{}; bool trusted=true; CaptureEvidence capture{}; Id rawId=0; };
 enum class Kind {wait, real, mid, expired};
 enum class Admission {seed, pressure, cadence, refresh, budget, generate, stale};
 enum class Skip {none,replace,worker,credit,retry,cooldown,sequence,sourceFast,sourceSlow,
@@ -72,6 +72,7 @@ struct Source {
     bool adaptive;
     bool limiter29;
     bool paced31=false;
+    bool uncapped=false; // diagnostic only; timestamp validation remains active
     unsigned fastRun=0;
     enum class Take {frame,invalid,limited};
     enum class Reject {none,zero,duplicate,backward,future,old};
@@ -100,8 +101,8 @@ struct Source {
         const bool fast=fastRun==4&&paced31&&limiter29&&interval<=period(60)&&target&&accepted&&
                         stamp-accepted<=interval*2;
         const Us tolerance=fast?interval/3:limiter29?interval/6:interval/12;
-        if(limiter29 && target && accepted && stamp-accepted<interval*2/3)return Take::limited;
-        if(target && stamp+tolerance<target)return Take::limited;
+        if(!uncapped && limiter29 && target && accepted && stamp-accepted<interval*2/3)return Take::limited;
+        if(!uncapped && target && stamp+tolerance<target)return Take::limited;
         // Only a confirmed break in accepted timestamps or a lost lease/focus
         // creates a sequence hole. Never replay old frames after a clock jump.
         jumped=accepted && stamp-accepted>(adaptive?adaptiveMaxSpan:interval*3/2);
@@ -765,6 +766,14 @@ struct Plan {
         mid=false;afterMid=false;retry=backoff=0;
         if(!stable)realDue=std::max(now,pending.source);
         creditMissing=true;skip=Skip::credit;
+    }
+    // A successor must never replace a committed real. Withdraw only
+    // optional work, preserving DXGI credit state and the original expiry.
+    bool prioritizeReal(Us now,bool queued){
+        if(!queued||!a29||!mid||!pending.id||now>=expiry)return false;
+        mid=false;retry=backoff=0;
+        realDue=std::max(now,pending.source);
+        return true;
     }
     void dropMid(Us now){
         if(!mid)return;
