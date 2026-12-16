@@ -104,8 +104,8 @@ struct App {
         add(timing,L"X2 stutter / Alpha 2.3");
         add(timing,L"X2 recovery / Alpha 2.7");
         add(timing,L"X2 dynamic / Alpha 2.8");
-        add(timing,L"X2 pipeline / Alpha 3.0");
-        SendMessageW(timing,CB_SETCURSEL,8,0); // Alpha 3.0
+        add(timing,L"X2 pipeline / Alpha 3.1");
+        SendMessageW(timing,CB_SETCURSEL,8,0); // Alpha 3.1
         toggle=control(6,32,601,636,51,true);
         for(auto name:{L"X2   /   Game overlay   /   Native",L"X2   /   Corner preview   /   Native",
                        L"Real only   /   Game overlay",L"Capture only   /   No output",
@@ -153,7 +153,7 @@ struct App {
             thread=std::thread([run,key=hudKey]{
                 run->protect([&]{
                     beginSessionLog(logPath("logs"));
-                    report("QWFG 1.1.0 Alpha 3.0 hud_hotkey=",run->hudPlain?"F10":key?"Ctrl+Shift+F10":"unavailable");
+                    report("QWFG 1.1.0 Alpha 3.1 hud_hotkey=",run->hudPlain?"F10":key?"Ctrl+Shift+F10":"unavailable");
                     runSession(*run);
                 });
                 if(!run->error.empty())report("stop_error=",run->error);
@@ -223,7 +223,7 @@ struct App {
         fill(dc,r,bg);
         for(int i=0;i<3;i++)fill(dc,box(32+i*10,29+i*4,6,30-i*4),i==1?blue:mint);
         text(dc,box(75,16,160,54),L"QWFG",large,ink);
-        text(dc,box(234,25,220,36),L"1.1.0 Alpha 3.0",bold,muted);
+        text(dc,box(234,25,220,36),L"1.1.0 Alpha 3.1",bold,muted);
         text(dc,box(449,25,219,36),session?L"●   SESSION ON":L"○   IDLE",bold,session?mint:muted,DT_RIGHT);
         fill(dc,box(32,80,636,1),edge);
         text(dc,box(32,97,636,23),L"Source window",bold,muted);
@@ -311,7 +311,7 @@ int gui(bool test=false){
         RECT r=app.box(0,0,700,708);
         DWORD style=WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX;
         AdjustWindowRectExForDpi(&r,style,FALSE,0,app.dpi);
-        auto h=CreateWindowExW(0,wc.lpszClassName,L"QWFG 1.1.0 Alpha 3.0   /   External frame generation",
+        auto h=CreateWindowExW(0,wc.lpszClassName,L"QWFG 1.1.0 Alpha 3.1   /   External frame generation",
             style,CW_USEDEFAULT,CW_USEDEFAULT,r.right-r.left,r.bottom-r.top,nullptr,nullptr,wc.hInstance,&app);
         require(h!=nullptr,"Cannot open control panel");
         app.init();

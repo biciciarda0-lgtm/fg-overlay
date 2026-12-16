@@ -107,6 +107,19 @@ struct Budget29 {
         }
         return std::max(tail,dispatch+completion+host);
     }
+    // Two successful measured jobs can retire the influence of old queue
+    // spikes even when the spikes fitted a previous, wider window.
+    Time fastEstimate(Time now)const{
+        const Time base=estimate(now);
+        if(!base||until||gpuTail||misses||healthy<2||request.n<4)return base;
+        const Time a=request.values[(request.index+5)%6];
+        const Time b=request.values[(request.index+4)%6];
+        const Time peak=std::max(a,b);
+        const Time spread=peak-std::min(a,b);
+        if(spread>peak/3)return base;
+        const Time reserve=std::max<Time>({500,peak/4,spread*2});
+        return std::min(base,std::max(dispatch+completion+host,peak+reserve));
+    }
     Time required(Time now)const{
         // Single dispatch-to-publication estimate plus presenter wake slack.
         return std::max<Time>(800,estimate(now)+250);

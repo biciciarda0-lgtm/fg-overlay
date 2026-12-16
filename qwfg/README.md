@@ -1,12 +1,12 @@
-# QWFG 1.1.0 Alpha 3.0 · Windows x64
+# QWFG 1.1.0 Alpha 3.1 · Windows x64
 
-X2 defaults to Alpha 3.0. F10 shows interval counts for GPU/request holds, estimate and window skips, and gaps between successful Presents. The 50 ms count includes 100 ms gaps. Residual includes host and synchronization time. Real counts presented source frames, not game FPS.
+X2 defaults to Alpha 3.1. F10 shows interval counts for GPU/request holds, estimate and window skips, and gaps between successful Presents. The 50 ms count includes 100 ms gaps. Residual includes host and synchronization time. Real counts presented source frames, not game FPS.
 
-Varsayılan X2 zamanlaması Alpha 3.0. Ayrıntılı F10 ekranı bütçe retlerini ve başarılı Present çağrıları arasındaki uzun aralıkları gösterir. 50 ms sayacı 100 ms üzerini de içerir. Residual, CPU ve senkronizasyon beklemelerini de kapsayabilir. Real, QWFG’nin sunduğu kaynak kareleri sayar. Oyun FPS’i farklı olabilir.
+Varsayılan X2 zamanlaması Alpha 3.1. Ayrıntılı F10 ekranı bütçe retlerini ve başarılı Present çağrıları arasındaki uzun aralıkları gösterir. 50 ms sayacı 100 ms üzerini de içerir. Residual, CPU ve senkronizasyon beklemelerini de kapsayabilir. Real, QWFG’nin sunduğu kaynak kareleri sayar. Oyun FPS’i farklı olabilir.
 
-Extract the entire ZIP and run QWFG.exe. Select your game window and try X2 pipeline / Alpha 3.0 with Adaptive scaling. F10 shows diagnostics. Ctrl+Shift+F11 stops the session.
+Extract the entire ZIP and run QWFG.exe. Select your game window and try X2 pipeline / Alpha 3.1 with Adaptive scaling. F10 shows diagnostics. Ctrl+Shift+F11 stops the session.
 
-ZIP’in tamamını çıkarıp QWFG.exe dosyasını aç. Oyun penceresini seç ve X2 pipeline / Alpha 3.0 ile Adaptive ölçeklemeyi dene. F10 istatistikleri açar. Ctrl+Shift+F11 oturumu durdurur.
+ZIP’in tamamını çıkarıp QWFG.exe dosyasını aç. Oyun penceresini seç ve X2 pipeline / Alpha 3.1 ile Adaptive ölçeklemeyi dene. F10 istatistikleri açar. Ctrl+Shift+F11 oturumu durdurur.
 
 Alpha 2.8 adjusts the frame budget using recent presentation and worker timings. Reduced modes can reuse a scaled input. Compare WGC, accepted and presented frames separately. Game FPS and physical scanout remain unknown.
 
@@ -47,7 +47,7 @@ Choose **System WGC**, **Auto**, **X2 / Game overlay / Native** and select one t
 | X2 balanced / Alpha 2.2 | Mixed-cadence recognition and balanced midpoint scheduling |
 | X2 stutter / Alpha 2.3 | A2.2 timing + original worker-spike recovery |
 | X2 recovery / Alpha 2.7 | Bounded adaptive retry policy |
-| X2 pipeline / Alpha 3.0 | Bounded capture and adaptive budget (default) |
+| X2 pipeline / Alpha 3.1 | Bounded capture and adaptive budget (default) |
 | X2 dynamic / Alpha 2.8 | Dynamic budget |
 
 Alpha 2.4 adds an optional way to find where a slow worker request spent

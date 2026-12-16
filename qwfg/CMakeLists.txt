@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(qwfg VERSION 1.1.0 LANGUAGES CXX) # Alpha 3.0
+project(qwfg VERSION 1.1.0 LANGUAGES CXX) # Alpha 3.1
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "64-bit build required")
 endif()
@@ -53,6 +53,9 @@ if(MSVC)
 endif()
 enable_testing()
 find_package(Threads REQUIRED)
+add_executable(alpha31_replay alpha31_replay.cpp)
+target_compile_features(alpha31_replay PRIVATE cxx_std_20)
+add_test(NAME alpha31_paced COMMAND alpha31_replay)
 add_executable(alpha29_replay alpha29_replay.cpp)
 target_compile_features(alpha29_replay PRIVATE cxx_std_20)
 target_link_libraries(alpha29_replay PRIVATE Threads::Threads)

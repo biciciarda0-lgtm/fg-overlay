@@ -71,12 +71,14 @@ struct Source {
     bool interrupted=false,trusted=true,jumped=false;
     bool adaptive;
     bool limiter29;
+    bool paced31=false;
+    unsigned fastRun=0;
     enum class Take {frame,invalid,limited};
     enum class Reject {none,zero,duplicate,backward,future,old};
     Reject reason=Reject::none;
     unsigned bad=0;
     explicit Source(unsigned cap,bool dynamic=false,bool optimize29=false):interval(period(cap)),adaptive(dynamic),limiter29(optimize29){}
-    void gap(){interrupted=true;target=0;}
+    void gap(){interrupted=true;target=0;fastRun=0;}
     Take reject(Reject why){
         reason=why;
         if(why!=Reject::duplicate && why!=Reject::backward && bad<3)++bad;
@@ -90,8 +92,14 @@ struct Source {
         if(stamp<last)return reject(Reject::backward);
         if(stamp>now+maxLead(interval))return reject(Reject::future);
         if(now-stamp>=maxAge(interval))return reject(Reject::old);
+        const Us raw=stamp-last;
+        if(paced31)fastRun=last&&raw>=interval*4/5&&raw<=interval*6/5?std::min(4u,fastRun+1):0;
         last=stamp;
-        const Us tolerance=limiter29?interval/6:interval/12;
+        // Allow at most one third of a period of phase lead at high rates.
+        // A single short callback after a slow stream must not change policy.
+        const bool fast=fastRun==4&&paced31&&limiter29&&interval<=period(60)&&target&&accepted&&
+                        stamp-accepted<=interval*2;
+        const Us tolerance=fast?interval/3:limiter29?interval/6:interval/12;
         if(limiter29 && target && accepted && stamp-accepted<interval*2/3)return Take::limited;
         if(target && stamp+tolerance<target)return Take::limited;
         // Only a confirmed break in accepted timestamps or a lost lease/focus
@@ -104,7 +112,10 @@ struct Source {
         // together once there is a pair. Never rewrite either timestamp.
         trusted=bad<3;
         bad=0;accepted=stamp;
-        if(!target || stamp-target>=(limiter29?interval:interval/2))target=stamp;
+        // Advance one whole slot even on an early acceptance. Keep only
+        // 1/6 period of late credit, so a stall cannot fund a burst.
+        if(fast&&!jumped)target=std::max(target,stamp-interval/6);
+        else if(!target || stamp-target>=(limiter29?interval:interval/2))target=stamp;
         else if(limiter29 && stamp>target && stamp-target>interval/3)
             target+=std::min(stamp-target-interval/3,interval/8);
         target+=interval;
@@ -425,6 +436,7 @@ struct Plan {
     BudgetDecision decision{};
     bool stable,a2,a21,a22,a23,a27,a28,a29;
     Budget29 budget29{};
+    bool paced31=false; // configuration survives focus resets
     Us lifetime()const{return a29?std::clamp<Us>(step*3/2,20000,50000):maxAge(step);}
     bool acceptsCapture()const{return !a29||!pending.id;}
     bool needsLaunchCredit()const{return !a29;}
@@ -729,8 +741,10 @@ struct Plan {
         const Us center=lastRealPresent+(targetReal-lastRealPresent)/2;
         const Us due=std::clamp(center,earliest,std::max(earliest,cutoff-250));
         balancedShift=due-midDue;midDelayed=due>midDue;midDue=due;
-        decision.estimate=budget29.estimate(now);
-        decision.slack=cutoff-now-budget29.required(now);
+        const bool fast=paced31&&step<=period(60)&&span<=20000&&
+                        pending.source-last.source<=20000&&pending.arrival-last.arrival<=20000;
+        decision.estimate=fast?budget29.fastEstimate(now):budget29.estimate(now);
+        decision.slack=cutoff-now-std::max<Us>(800,decision.estimate+250);
         if(now<budget29.until||decision.slack<=0){
             decision.reason=now<budget29.until?(budget29.gpuOverload()?"gpu_overload":"request_overload"):
                             cutoff-now<=800?"window_floor":"estimate";
