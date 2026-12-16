@@ -518,7 +518,11 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
             Us actionTime=nowUs();
             Kind kind=Kind::wait;
             if(s.cfg.priority40){
-                auto ev=sync.evaluate(p,actionTime,epoch,s.newer(),ws.ready,ws.rejected,ws.resultEpoch,ws.busy,ws.activeId,ws.activeEpoch);
+                // A published phase must match before the scheduler can authorize a draw.
+                const bool mismatch=ws.ready&&(ws.resultId!=ws.ready||
+                    (p.alpha50&&ws.resultSlot!=p.schedule50.cursor));
+                auto ev=sync.evaluate(p,actionTime,epoch,s.newer(),mismatch?0:ws.ready,
+                    mismatch?ws.ready:ws.rejected,ws.resultEpoch,ws.busy,ws.activeId,ws.activeEpoch);
                 ready=ev.cancelWorker||!p.mid||ws.resultId!=ws.ready||(p.alpha50&&ws.resultSlot!=p.schedule50.cursor)||ws.resultEpoch!=epoch?0:ws.ready;
                 if(ev.preempted)++s.audit.preempted;
                 if(ev.cancelWorker){

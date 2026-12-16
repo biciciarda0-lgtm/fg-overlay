@@ -1,4 +1,13 @@
-# QWFG 1.1.0 Alpha 4.1 · Stability test
+# QWFG 1.1.0 Alpha 5.0 · Windows x64 test
+
+Extract the entire archive to a writable folder. Keep the ten SPIR-V files in `shaders/` beside QWFG.exe. Start the game in windowed or borderless mode, select the game window and its GPU, then choose **FG / Game overlay / Native**, **Adaptive / Alpha 5.0** and **Dynamic 2x**. Try Paced WGC for comparison with System WGC.
+
+F10 cycles diagnostics. Ctrl+Shift+F11 stops capture. Check the session log for `qw_engine_active=1`. Initialization failure selects the single-midpoint fallback. Dynamic 3x and 4x are experimental ceilings. Camera Warp is experimental and off by default. Dispatch does not confirm visible compensation. Present counts do not measure physical scanout. Profiles are stored in profiles50.ini. QWFG does not set a game FPS limit.
+
+The new QW backend works at full resolution. Scale presets refer to the legacy interpolator. For a baseline select Stability / Alpha 4.1 and Dynamic 2x. Older notes below describe earlier releases and their controls.
+
+## Historical notes
+
 
 Select Stability / Alpha 4.1 (default). Use Paced WGC + Adaptive FG. Stable 30, 45 or 60 sets the QWFG source intake cap; **set the same limit inside the game**. QWFG does not change the game's renderer or driver settings. Auto retains fractional dynamic FG. 4.0 C and 3.1 remain selectable. Real diagnostic + F10 estimates a stable profile after four active one-second windows, without FG. Recommendation is based on captured cadence and display capacity, not game FPS. No game or driver settings are modified. QWFG saves its own output mode, source cap, WGC and timing preference per executable to profiles41.ini beside QWFG.exe. Games sharing an executable also share that preference.
 
