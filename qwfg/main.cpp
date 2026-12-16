@@ -828,10 +828,10 @@ struct Bench {
     }
     Sample finishSample(Sample result,bool stamps){
         if(reduced)front^=1;
+        // Clear every measurement even when the query count is missing or invalid.
+        result.gpu_ms=result.down=result.core=result.up=0;
+        result.motion_ms=result.synth_ms=result.cam_reduce_ms=result.cam_warp_ms=-1.0;
         if(stamps && result.query_count>=2 && result.query_count<=kMaxQueries){
-            // Missing or unavailable timestamps remain unknown (-1.0 for QW stages, 0 for total).
-            result.gpu_ms=result.down=result.core=result.up=0;
-            result.motion_ms=result.synth_ms=result.cam_reduce_ms=result.cam_warp_ms=-1.0;
             uint64_t ticks[kMaxQueries*2]{};
             auto rc=api.vkGetQueryPoolResults(device,queries,0,result.query_count,sizeof(ticks),ticks,sizeof(uint64_t)*2,
                 VK_QUERY_RESULT_64_BIT|VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);

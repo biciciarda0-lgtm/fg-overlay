@@ -26,9 +26,15 @@ struct FenceReplay {
             Bench b;
             b.reduced=true;
             b.api.vkGetQueryPoolResults=notReady;
-            auto sample=b.finishSample({1,2,3,4,5,0},true);
+            for(unsigned count:{0u,4u,5u,9u}){
+            Bench::Sample stale{1,2,3,4,5,6,7,8,9};
+            stale.query_count=count;
+            auto sample=b.finishSample(stale,true);
+            require(sample.motion_ms==-1&&sample.synth_ms==-1&&sample.cam_reduce_ms==-1&&
+                    sample.cam_warp_ms==-1,"Unavailable QW stage retained stale timing");
             require(!sample.gpu_ms&&!sample.down&&!sample.core&&!sample.up&&sample.host_ms==2,
                     "Unavailable GPU query retained stale timing");
+            }
         }
         for(auto result:{VK_SUCCESS,VK_NOT_READY,VK_TIMEOUT,VK_ERROR_DEVICE_LOST}){
             Bench b;
