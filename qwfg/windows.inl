@@ -549,7 +549,7 @@ void captureLoop(Session& s,Graphics& g,capture::GraphicsCaptureItem item){
     cap.session.StartCapture();
     interval.readback(s.cfg.paced);
     HANDLE waits[]={s.stop.h.get(),closed->h.get(),arrived->h.get()};
-    Source source(s.cfg.cap,true);
+    Source source(s.cfg.cap,true,s.cfg.pipeline29);
     Us lastKick=0,priorRaw=0,priorArrival=0,priorClose=0,priorWork=0;
     Us priorDequeued=0;
     unsigned queued=0;
