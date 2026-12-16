@@ -204,6 +204,23 @@ void patchARecovery(){
     CHECK(isolated.estimate(start+49999)>0);
     CHECK(isolated.estimate(start+50000)==0);
 }
+void patchDFixedCapture(){
+    for(unsigned hz:{60u,120u,144u,240u}){
+        CaptureInterval c;
+        const Us initial=c.start(autoCap(hz),hz,0,true);
+        CHECK(initial<=period(hz)*10);
+        Us t=start;
+        for(Us dt:{Us(12500),Us(14700),Us(33333),Us(16667),Us(3500)}){
+            for(unsigned i=0;i<100;++i){
+                t+=dt;CHECK(!c.observe(t,t));CHECK(c.current==initial);
+            }
+            t+=145000;c.gap();CHECK(!c.observe(t,t));
+        }
+    }
+    CaptureInterval fast;
+    CHECK(fast.start(72,144,5000,true)==5000);
+    CHECK(!fast.enabled);
+}
 void patchBSourceLimiter(){
     for(unsigned fps:{30u,60u,72u}){
         Source src(fps,true,true);
@@ -312,5 +329,5 @@ void drainAndCancel(){
 }
 }
 int main(){
-    capture();buffering();orderedTickets();presentation();budgets();patchARecovery();patchBSourceLimiter();patchCTiming();drainAndCancel();
+    capture();buffering();orderedTickets();presentation();budgets();patchARecovery();patchBSourceLimiter();patchCTiming();patchDFixedCapture();drainAndCancel();
 }
