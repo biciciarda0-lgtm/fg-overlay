@@ -452,9 +452,15 @@ struct Plan {
     void sample(Us duration,Us now,Us available=0,bool published=true,Us finished=0,bool changedScale=false,RequestCost stages={}){
         if(duration<=0)return;
         if(a29){
-            sampleEnd=finished?finished:now;
+            const Us end=finished?finished:now;
             if(stages.total()!=duration)stages=RequestCost::split(duration,0,0,0);
-            budget29.observe(stages,available,sampleEnd,changedScale);
+            // Invalid or out-of-order measurements must not refresh the
+            // scheduler's sample age or overwrite a valid request history.
+            if(!changedScale&&(available<=0||end<=budget29.request.last||
+               end>now||stages.dispatch<0||stages.compute<0||
+               stages.residual<0||stages.host<0))return;
+            sampleEnd=changedScale?0:end;
+            budget29.observe(stages,available,end,changedScale);
             cost=budget29.estimate(now);costAt=now;
             return;
         }
