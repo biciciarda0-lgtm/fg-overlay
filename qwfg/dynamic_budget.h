@@ -6,6 +6,30 @@
 
 namespace qw {
 
+// Updated only after retirement. A retry is applied at the next pair boundary.
+struct BackendRecovery {
+    int64_t retryAt = 0;
+    unsigned misses = 0, healthy = 0;
+    bool fallback = false;
+    bool retire(bool missed, int64_t now) {
+        if (fallback) {
+            healthy = missed ? 0 : std::min(30u, healthy + 1);
+            return false;
+        }
+        misses = missed ? misses + 1 : 0;
+        if (misses < 2) return false;
+        fallback = true;
+        retryAt = now + 5000000;
+        healthy = 0;
+        return true;
+    }
+    bool probe(unsigned slot, int64_t now) {
+        if (!fallback || slot || healthy < 30 || now < retryAt) return false;
+        *this = {};
+        return true;
+    }
+};
+
 enum class BudgetState : uint8_t {
     normal = 0,
     throttled = 1,
@@ -56,7 +80,7 @@ struct DynamicGpuBudget {
             const int64_t capped = (count >= 3 && baseline > 0)
                 ? std::min<int64_t>(value, std::max<int64_t>(baseline * 3, baseline + 2000))
                 : value;
-            ring[cursor] = value;
+            ring[cursor] = capped;
             cursor = (cursor + 1) % kWindow;
             count = std::min(kWindow, count + 1);
             ewma = (ewma == 0) ? capped : (ewma * 3 + capped) / 4;

@@ -117,6 +117,7 @@ struct BoundedFlightRing {
         if (slotIdx >= Capacity) return false;
         auto& s = slots[slotIdx];
         if (!s.resourceOwnedByGpu || s.frameId != frameId || s.epoch != epoch) return false;
+        if (s.state != FenceRetirementState::submitted) return false;
         if (outcome == FenceRetirementState::timedOut || outcome == FenceRetirementState::deviceLost) {
             s.state = outcome;
             // Do NOT clear resourceOwnedByGpu on timeout: GPU may still touch it.
@@ -124,12 +125,15 @@ struct BoundedFlightRing {
                 ++timeoutCount;
                 quarantined = true;
             } else {
+                quarantined = true;
                 // Device lost guarantees no further GPU execution.
                 s.resourceOwnedByGpu = false;
                 if (inFlight > 0) --inFlight;
             }
             return false;
         }
+        if (outcome != FenceRetirementState::polledReady && outcome != FenceRetirementState::waitedOk)
+            return false;
         s.state = FenceRetirementState::idle;
         s.resourceOwnedByGpu = false;
         s.frameId = 0;

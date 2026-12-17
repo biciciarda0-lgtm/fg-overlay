@@ -147,6 +147,8 @@ struct Interop {
     com_ptr<ID3D11Texture2D> result;
     std::array<com_ptr<ID3D11Texture2D>,3> resultRing{};
     InputCache cache;
+    BackendRecovery recovery;
+    Id pairEpoch=0;
     SubmitReserve reserve;
     double lastGpuMs=0;
     BoundedFlightRing<3> flightRing{};
@@ -183,6 +185,7 @@ struct Interop {
                 report("qw_engine_active=1 multiplier=",multiplierModeName(cfg.multiplier),
                        " camera_warp=",cfg.experimentalCameraWarp);
             }else{
+                require(cfg.autoBackend,"Locked QW backend unavailable");
                 report("qw_engine_init_failed=1 reason=missing_or_invalid_qw_shaders_or_device fallback=alpha41_zerofg");
             }
         }
@@ -218,8 +221,18 @@ struct Interop {
         const Us remaining=s.cfg.dynamic28?reserve.margin(nowUs(),job.deadline-job.enqueued):300;
         const Us beforeCopy=std::max<Us>(500,remaining);
         if(!fresh(beforeCopy))return false;
+        // Worker admission is serialized through fence retirement and output release.
+        if(s.cfg.alpha50 && (pairEpoch!=job.epoch || job.slotIndex==0)){
+            vk.qwEngine.invalidatePair();
+            if(pairEpoch!=job.epoch){cache={};pairEpoch=job.epoch;}
+            if(recovery.probe(job.slotIndex,nowUs())){
+                vk.useQwEngine=true;
+                reserve={};
+                report("backend=qw reason=healthy_compat_probe");
+            }
+        }
         auto& a=input[cache.front];auto& b=input[cache.front^1];
-        const bool privateA=s.cfg.dynamic28&&vk.hasScaledInput(job.a->frame.id);
+        const bool privateA=!vk.useQwEngine&&s.cfg.dynamic28&&vk.hasScaledInput(job.a->frame.id);
         const bool cached=privateA||cache.hit(job.a->frame.id);
         const bool reuseCanceled=!privateA&&cached&&cache.fromCanceled;
         // Copy only B on a consecutive pair. Key 0 returned by Vulkan
@@ -308,6 +321,7 @@ struct Interop {
             j.a.reset();j.b.reset();
         },&job};
         flight.hasFlightSlot=flightRing.tryAcquire(id,job.epoch,nowUs(),flight.flightSlot);
+        require(flight.hasFlightSlot,"GPU flight slot unavailable");
         flight.phase=job.phase;
         flight.slotIndex=job.slotIndex;
         try{
@@ -329,7 +343,15 @@ struct Interop {
         auto& job=flight.job;
         auto* phases=job.phases;
         const Id id=flight.id;
-        const auto duration=s.cfg.pipeline29?vk.retire(flight.sample):flight.sample;
+        Bench::Sample duration;
+        try{
+            duration=s.cfg.pipeline29?vk.retire(flight.sample):flight.sample;
+        }catch(...){
+            if(flight.hasFlightSlot)
+                flightRing.retire(flight.flightSlot,id,job.epoch,
+                    vk.uncertain?FenceRetirementState::timedOut:FenceRetirementState::deviceLost);
+            throw;
+        }
         auto fresh=[&]{
             return pub.accepts(id)&&s.running()&&focused(s.cfg.target)&&
                    s.ticketValid(job.epoch)&&copyBudget(nowUs(),job.deadline);
@@ -387,16 +409,21 @@ struct Interop {
             m.keyOut.add((acquired-keyStart)/1e3);
             m.resultHost.add((released-acquired)/1e3);
             m.queue.add(vk.queueMs);m.fence.add(vk.fenceMs);
-            if(gpuMs>0)m.fenceResidual.add(std::max(0.,completion-gpuMs));
+            if(gpuMs>0)m.fenceResidual.add(std::max(0.,vk.queueMs+completion-gpuMs));
             ++m.completed;m.cached+=flight.cached;
             if(outputUs>=0)m.outputFlush.add(outputUs/1000.);
             m.submit.add(duration.host_ms);
             if(gpuMs>0)m.flow.add(gpuMs);
             if(vk.useQwEngine){
                 m.qwEngineActive=true;
+                m.overloadFallback=false;
+                ++m.synthCount;
+                if(!duration.motion_reused){++m.prepCount;m.pairSynth=0;}
+                ++m.pairSynth;
+                m.pairB=id;
                 m.qwEngineFailed=false;
-                if(!duration.motion_reused&&duration.motion_ms>=0.0)m.motionEst.add(duration.motion_ms);
-                if(duration.synth_ms>=0.0)m.synthesis.add(duration.synth_ms);
+                if(!duration.motion_reused&&gpuMs>0&&duration.motion_ms>0.0)m.motionEst.add(duration.motion_ms);
+                if(gpuMs>0&&duration.synth_ms>0.0)m.synthesis.add(duration.synth_ms);
                 m.motionReuseHits+=duration.motion_reused;
                 m.lastPhase=flight.phase;
                 m.cameraWarpRequested=vk.qwEngine.config.experimentalCameraWarp;
@@ -405,24 +432,26 @@ struct Interop {
                 m.cameraWarpFallback=duration.cam_warp_fallback;
                 if(duration.cam_warp_dispatched){
                     ++m.camWarpDispatchedCount;
-                    if(duration.cam_reduce_ms>=0.0)m.camReduce.add(duration.cam_reduce_ms);
-                    if(duration.cam_warp_ms>=0.0)m.camWarp.add(duration.cam_warp_ms);
+                    if(gpuMs>0&&duration.cam_reduce_ms>0.0)m.camReduce.add(duration.cam_reduce_ms);
+                    if(gpuMs>0&&duration.cam_warp_ms>0.0)m.camWarp.add(duration.cam_warp_ms);
                 }else if(m.cameraWarpRequested){
                     ++m.camWarpFallbackCount;
                 }
             }else if(s.cfg.alpha50){
                 m.qwEngineActive=false;
-                m.qwEngineFailed=true;
+                m.overloadFallback=recovery.fallback;
+                m.qwEngineFailed=!recovery.fallback;
                 m.cameraWarpRequested=s.cfg.experimentalCameraWarp;
                 m.cameraWarpDispatched=false;
                 m.cameraWarpState=s.cfg.experimentalCameraWarp?CameraWarpState::fallback:CameraWarpState::off;
-                m.cameraWarpFallback=s.cfg.experimentalCameraWarp?CameraWarpFallbackReason::unavailable:CameraWarpFallbackReason::disabled;
+                m.cameraWarpFallback=!s.cfg.experimentalCameraWarp?CameraWarpFallbackReason::disabled:
+                    recovery.fallback?CameraWarpFallbackReason::gpuOverload:CameraWarpFallbackReason::unavailable;
             }
             m.downscales+=duration.shrinks;
-            m.upscales+=vk.reduced;
+            m.upscales+=vk.reduced&&!vk.useQwEngine;
             m.work=vk.work;m.activeHalf=vk.activeHalf;
-            if(vk.reduced){if(vk.activeHalf)++m.halfJobs;else ++m.balancedJobs;}
-            if(vk.reduced&&gpuMs>0){
+            if(vk.reduced&&!vk.useQwEngine){if(vk.activeHalf)++m.halfJobs;else ++m.balancedJobs;}
+            if(vk.reduced&&!vk.useQwEngine&&gpuMs>0){
                 m.down.add(duration.down);m.engine.add(duration.core);m.up.add(duration.up);
             }
         });
@@ -440,7 +469,8 @@ struct Interop {
                 m.queuePressureValid=qpValid;
                 m.queuePressure=qp;
             });
-            if(s.cfg.gpuPriorityMode!=GpuPriorityMode::normal){
+            std::lock_guard priorityLock(s.priorityMutex);
+            if(s.running()&&s.ticketValid(job.epoch)&&s.cfg.gpuPriorityMode!=GpuPriorityMode::normal){
                 if(auto dx=g.dev.try_as<IDXGIDevice>()){
                     const bool ok=s.gpuPriority.applyIfNeeded(
                         released,lastSubmission.gpuComputeValid,gpuMs,vk.fenceMs,qp,qpValid,
@@ -455,7 +485,18 @@ struct Interop {
             }
         }
         if(s.cfg.dynamic28)reserve.observe(Us(completion*1000),released);
-        if(vk.scale!=Scale::adaptive)return delivered;
+        if(s.cfg.alpha50 && s.cfg.autoBackend && vk.qwEngine.isAvailable() &&
+           s.running() && s.ticketValid(job.epoch) &&
+           recovery.retire(released>=job.deadline,released)){
+            // A missed result cannot publish. Keep both graphs alive until shutdown.
+            vk.useQwEngine=false;
+            vk.qwEngine.invalidatePair();
+            reserve={};
+            changedScale=true; // reset the previous backend's cost history
+            report("backend=alpha41 reason=two_deadline_misses retry_after_us=",recovery.retryAt);
+            return false;
+        }
+        if(vk.useQwEngine||vk.scale!=Scale::adaptive)return delivered;
         const double request=(released-job.enqueued)/1000.,budget=(job.deadline-job.enqueued)/1000.;
         const bool change=s.cfg.dynamic28?
             vk.load.observeDynamic(gpuMs,completion,request,budget,delivered,released,s.cfg.pipeline29,s.cfg.stability41):

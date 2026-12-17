@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <stdexcept>
 #include <vector>
 #include <vulkan/vulkan.h>
 
@@ -297,6 +298,7 @@ public:
     bool resize(uint32_t w, uint32_t h) {
         if (!initialized_ || w < 16 || h < 16) return false;
         if (w == width_ && h == height_ && featA_.image != VK_NULL_HANDLE) return true;
+        invalidatePair();
         destroyImagesAndBuffers();
         width_ = w;
         height_ = h;
@@ -345,9 +347,11 @@ public:
             ++motionReuseHits;
             if (ts) ts->mark(cmd, 0); // end of core motion (reused)
             if (runCamWarp != lastCameraWarpDispatched) {
-                VkImageMemoryBarrier bWarp = barrier(flowWarped_, VK_IMAGE_LAYOUT_GENERAL);
-                vk_.cmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                       0, 0, nullptr, 0, nullptr, 1, &bWarp);
+                if (runCamWarp) {
+                    VkImageMemoryBarrier bWarp = barrier(flowWarped_, VK_IMAGE_LAYOUT_GENERAL);
+                    vk_.cmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                           0, 0, nullptr, 0, nullptr, 1, &bWarp);
+                }
                 dispatchCameraWarpStages(cmd, runCamWarp, ts);
                 lastCameraWarpDispatched = runCamWarp;
             } else {
@@ -420,10 +424,10 @@ public:
         dispatchStage(cmd, 4, width_, height_, &p4, sizeof(p4));
 
         VkImageMemoryBarrier bOcc = barrier(occConf_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        VkImageMemoryBarrier bWarp = barrier(flowWarped_, VK_IMAGE_LAYOUT_GENERAL);
-        VkImageMemoryBarrier bw[2] = {bOcc, bWarp};
+        VkImageMemoryBarrier bw[2] = {bOcc, {}};
+        if (runCamWarp) bw[1] = barrier(flowWarped_, VK_IMAGE_LAYOUT_GENERAL);
         vk_.cmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                               0, 0, nullptr, 0, nullptr, 2, bw);
+                               0, 0, nullptr, 0, nullptr, runCamWarp ? 2u : 1u, bw);
 
         if (ts) ts->mark(cmd, 0); // end of core motion + occlusion
         lastCameraWarpDispatched = runCamWarp;
@@ -440,14 +444,14 @@ public:
     // motion, occlusion, and CameraMotionBuffer SSBO from preparePair().
     bool synthesizePhase(VkCommandBuffer cmd, VkImageView viewA, VkImageView viewB,
                          VkImageView dstView, float phase, bool sceneCut = false) {
-        if (!initialized_ || !pairPrepared) return false;
+        if (!initialized_ || !pairPrepared || !(phase>0.f && phase<1.f)) return false;
 
         VkImageMemoryBarrier bSynth = barrier(synthImg_, VK_IMAGE_LAYOUT_GENERAL);
         vk_.cmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                0, 0, nullptr, 0, nullptr, 1, &bSynth);
 
         // Stage 8: Arbitrary-phase synthesis + phase-dependent bounded camera compensation
-        bindSet(8, {viewA, viewB, flowWarped_.view, occConf_.view}, {synthImg_.view}, {camMotionBuf_.buffer});
+        bindSet(8, {viewA, viewB, lastCameraWarpDispatched ? flowWarped_.view : flowRefined_.view, occConf_.view}, {synthImg_.view}, {camMotionBuf_.buffer});
         struct { uint32_t w, h; float phase, flowScale; uint32_t sceneCut; float maxCorr; } p8{
             width_, height_, std::clamp(phase, 0.01f, 0.99f), 2.0f, sceneCut ? 1u : 0u, config.cameraWarpMaxCorrectionPx
         };
@@ -692,7 +696,11 @@ private:
         }
         if (ts) ts->mark(cmd, 1); // end of camera reduction
 
-        // Stage 7: Camera Warp regularization (pass-through when activeFlag == 0)
+        if (!runCamWarp) {
+            if (ts) ts->mark(cmd, 2);
+            return; // synthesis samples the already readable refined flow directly
+        }
+        // Stage 7: Camera Warp regularization
         bindSet(7, {flowRefined_.view, occConf_.view}, {flowWarped_.view}, {camMotionBuf_.buffer});
         struct { uint32_t w, h; float maxCorr, enabled; } p7{
             halfW_, halfH_, config.cameraWarpMaxCorrectionPx, runCamWarp ? 1.0f : 0.0f
@@ -716,24 +724,27 @@ private:
                    std::initializer_list<VkImageView> sampled,
                    std::initializer_list<VkImageView> storageImg,
                    std::initializer_list<VkBuffer> ssbos) {
-        std::vector<VkDescriptorImageInfo> imgInfos;
-        imgInfos.reserve(sampled.size() + storageImg.size());
+        // Largest layout is synthesis (four sampled, one storage, one SSBO).
+        constexpr size_t capacity = 6;
+        if (sampled.size()+storageImg.size()+ssbos.size()>capacity)
+            throw std::logic_error("QW descriptor capacity exceeded");
+        std::array<VkDescriptorImageInfo,capacity> imgInfos{};
+        size_t imageIndex=0, bufferIndex=0;
         for (VkImageView v : sampled) {
-            imgInfos.push_back({sampler_, v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
+            imgInfos[imageIndex++]={sampler_, v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         }
         for (VkImageView v : storageImg) {
-            imgInfos.push_back({VK_NULL_HANDLE, v, VK_IMAGE_LAYOUT_GENERAL});
+            imgInfos[imageIndex++]={VK_NULL_HANDLE, v, VK_IMAGE_LAYOUT_GENERAL};
         }
-        std::vector<VkDescriptorBufferInfo> bufInfos;
-        bufInfos.reserve(ssbos.size());
+        std::array<VkDescriptorBufferInfo,capacity> bufInfos{};
         for (VkBuffer b : ssbos) {
-            bufInfos.push_back({b, 0, VK_WHOLE_SIZE});
+            bufInfos[bufferIndex++]={b, 0, VK_WHOLE_SIZE};
         }
 
         const uint32_t sc = static_cast<uint32_t>(sampled.size());
         const uint32_t st = static_cast<uint32_t>(storageImg.size());
         const uint32_t total = sc + st + static_cast<uint32_t>(ssbos.size());
-        std::vector<VkWriteDescriptorSet> writes(total);
+        std::array<VkWriteDescriptorSet,capacity> writes{};
 
         for (uint32_t i = 0; i < total; ++i) {
             writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;

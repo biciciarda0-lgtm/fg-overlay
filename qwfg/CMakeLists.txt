@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(qwfg VERSION 1.1.0 LANGUAGES CXX) # Alpha 4.0 A
+project(qwfg VERSION 1.1.0 LANGUAGES CXX) # Alpha 5.1
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "64-bit build required")
 endif()
@@ -52,11 +52,11 @@ if(MSVC)
   target_compile_options(QWFG PRIVATE /bigobj /utf-8)
 endif()
 
-# Alpha 5.0: require compilation and packaging of all 10 QW Engine GLSL compute shaders.
+# Alpha 5.1: require compilation and packaging of all 10 QW Engine GLSL compute shaders.
 find_program(QW_GLSLC glslc HINTS "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/bin")
 find_program(QW_GLSLANG glslangValidator HINTS "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/bin")
 if(NOT QW_GLSLC AND NOT QW_GLSLANG)
-  message(FATAL_ERROR "Alpha 5.0 requires glslc or glslangValidator (Vulkan SDK) to compile all 10 QW Engine shaders.")
+  message(FATAL_ERROR "Alpha 5.1 requires glslc or glslangValidator (Vulkan SDK) to compile all 10 QW Engine shaders.")
 endif()
 set(QW_REQUIRED_SHADERS
   qw_prepare.comp
@@ -202,3 +202,7 @@ install(FILES README.md LICENSE NOTICE ARCHITECTURE.md TESTS.md DESTINATION .)
 install(FILES "${zerofg_SOURCE_DIR}/LICENSE" DESTINATION licenses RENAME ZeroFG-Apache-2.0.txt)
 install(FILES "${zerofg_SOURCE_DIR}/ATTRIBUTION.md" DESTINATION licenses RENAME ZeroFG-ATTRIBUTION.md)
 install(FILES "${vkh_SOURCE_DIR}/LICENSE.md" DESTINATION licenses RENAME Vulkan-Headers-LICENSE.md)
+
+add_executable(alpha51_test alpha51_test.cpp)
+target_compile_features(alpha51_test PRIVATE cxx_std_20)
+add_test(NAME alpha51_recovery COMMAND alpha51_test)

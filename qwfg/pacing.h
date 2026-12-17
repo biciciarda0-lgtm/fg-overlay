@@ -519,7 +519,9 @@ struct Plan {
     bool acceptsCapture()const{return !a29||!pending.id;}
     bool needsLaunchCredit()const{return !a29;}
     bool pairMatches(Id a,Id b)const{
-        return mid&&a&&last.id==a&&pending.id==b&&b==a+1&&!afterMid;
+        return mid&&a&&last.id==a&&pending.id==b&&b==a+1&&
+            (!alpha50 ? !afterMid : schedule50.hasActiveSlot()&&
+             schedule50.prevFrameId==a&&schedule50.currFrameId==b);
     }
     FrameBudget frameBudget{};
     Recovery27 recovery27{};
@@ -636,6 +638,7 @@ struct Plan {
         }
         if(replacing && mid)dropMid(now);
         pending=f;mid=afterMid=false;
+        if(alpha50){schedule50.clear();effectiveMultiplier=0;activePhase=0.5f;lastRejectReason=GenRejectReason::none;}
         expiry=f.source+lifetime();
         realDue=std::max(now,f.source);
         midDue=cutoff=0;
@@ -867,8 +870,13 @@ struct Plan {
             skip=Skip::budget;return Admission::budget;
         }
         cameraWarpAllowed=budget50.allowsCameraWarp(now,available);
-        const unsigned maxReq=std::max(maxGeneratedPerInterval,maxGeneratedForMode(requestedMultiplier));
+        const unsigned maxReq=maxGeneratedForMode(requestedMultiplier);
         unsigned targetGen=std::min(maxReq,budgetMaxGen);
+        if(displayPeriod>0){
+            // Fractional credit already gates the first slot. Bound extras even before PLL lock.
+            const unsigned whole=unsigned(span/displayPeriod);
+            targetGen=std::min(targetGen,whole>1?whole-1:1u);
+        }
         if(pll50.locked&&displayPeriod>0){
             if(pll50.spareDisplaySlots(displayPeriod)<=0.0){
                 effectiveMultiplier=0;
@@ -879,8 +887,16 @@ struct Plan {
             const unsigned pllGen=pll50.targetGeneratedCount(displayPeriod,targetGen);
             targetGen=std::min(targetGen,std::max(1u,pllGen));
         }
-        schedule50.build(last.id,pending.id,now,lastRealPresent,targetReal,expiry,
-                         minMidGap,draw,targetGen);
+        // Reserve room for the first submission as well as the later draws.
+        // Rebuild uniform phases when a higher multiplier cannot fit.
+        do {
+            schedule50.build(last.id,pending.id,now,lastRealPresent,targetReal,expiry,
+                             minMidGap,draw,targetGen);
+            if(schedule50.count==targetGen && schedule50.hasActiveSlot() &&
+               (targetGen==1 || schedule50.currentSlot()->safeDeadlineUs-now >
+                decision.estimate+DynamicGpuBudget::kMinSafetyMarginUs)) break;
+            schedule50.clear();
+        } while(targetGen && --targetGen);
         if(!schedule50.hasActiveSlot()){
             effectiveMultiplier=0;
             lastRejectReason=GenRejectReason::deadlineTooTight;

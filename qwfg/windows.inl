@@ -53,7 +53,7 @@ struct Config {
     GpuPriorityMode gpuPriorityMode=GpuPriorityMode::normal;
     bool explicitRealtimePriority=false;
     MultiplierMode multiplier=MultiplierMode::dynamic2x;
-    bool experimentalCameraWarp=false;
+    bool experimentalCameraWarp=false,autoBackend=true;
 };
 struct Average {
     uint64_t n=0;
@@ -122,7 +122,9 @@ struct Metrics {
     double queuePressure=-1.0;
     bool queuePressureValid=false;
     GpuPriorityState gpuPriorityState=GpuPriorityState::normal;
-    uint64_t repeatedFrames=0,motionReuseHits=0;
+    uint64_t repeatedFrames=0,motionReuseHits=0,prepCount=0,synthCount=0,pairSynth=0,pairB=0;
+    bool overloadFallback=false;
+    std::array<uint64_t,5> gaps{};
     Average motionEst,synthesis;
     float lastPhase=0.5f;
     unsigned requestedMultiplier=2,effectiveMultiplier=2;
@@ -151,6 +153,7 @@ struct Session {
     std::mutex mutex;
     Metrics totals;
     RealAudit audit;
+    std::mutex priorityMutex;
     GpuPriorityController gpuPriority;
     void terminal(const Real& r,Outcome why,Us at){
         if(!cfg.priority40||!r)return;
@@ -302,19 +305,23 @@ void summary(Session& s,Us start,const char* label){
         " mailbox_residence=",m.mailboxAge," mailbox_overwrite_age=",m.overwriteAge," queued_host_work=",m.overlap,
         " capture_to_publish=",m.handoff," worker_dispatch=",m.dispatch,
         " worker_request_to_completion=",m.requestCost," worker_request_budget=",m.requestBudget," input_key=",m.keyIn,
-        " queue_submit=",m.queue," fence_wait=",m.fence," fence_minus_measured_gpu=",m.fenceResidual," output_key=",m.keyOut," result_host=",m.resultHost,
+        " queue_submit=",m.queue," fence_wait=",m.fence," submit_completion_minus_gpu=",m.fenceResidual," output_key=",m.keyOut," result_host=",m.resultHost,
         " pool_query=",m.queryCall," copy_end=",m.copyCall," frame_close=",m.close," WGC_age=",m.age," capture_copy_host=",m.copy," shared_flush=",m.flush,
         " downscale_gpu=",m.down," engine_gpu=",m.engine," upscale_gpu=",m.up,
         " output_flush=",m.outputFlush," capture_flush=",m.captureFlush," worker=",m.worker," worker_submitted=",m.workerSubmitted," interpolate_gpu=",m.flow," submit_fence_host=",m.submit,
         " input_context_enter=",m.inputContext," back_context_enter=",m.backContext," back_copy_host=",m.backcopy," Present_host=",m.present," gap=",m.gap,
         " credit_wait_mid=",m.creditMid," credit_wait_real=",m.creditReal,
-        " present_block=",m.presentBlock," queue_pressure=",m.queuePressure,
+        " present_block=",m.presentBlock," submit_span_budget_ratio=",m.queuePressure,
         " gpu_priority_state=",gpuPriorityStateName(m.gpuPriorityState),
         " repeated_frames=",m.repeatedFrames,
         " actual_gen_ratio=",(m.real?double(m.mid)/double(m.real):0.0),
-        " requested_mult=",m.requestedMultiplier," effective_mult=",m.effectiveMultiplier,
-        " phase=",m.lastPhase," motion_est_ms=",m.motionEst," synth_ms=",m.synthesis,
-        " qw_engine=",(m.qwEngineActive?"active":m.qwEngineFailed?"FAILED(alpha41_fallback)":"off"),
+        " requested_mult=",m.requestedMultiplier," scheduled_mult=",m.effectiveMultiplier,
+        " achieved_mult=",(m.real?std::to_string(1.+double(m.mid)/m.real):"NA"),
+        " game_fps=NA scanout=NA gpu_busy_ms=NA cam_confirmed=NA",
+        " qw_prepare=",m.prepCount," qw_synth=",m.synthCount," last_qw_pair_b=",m.pairB," pair_synth=",m.pairSynth,
+        " gap_bins_lt8_12_17_34_ge34_ms=",m.gaps[0],",",m.gaps[1],",",m.gaps[2],",",m.gaps[3],",",m.gaps[4],
+        " phase=",m.lastPhase," prepare_occlusion_ms=",m.motionEst," synth_reconstruct_blit_ms=",m.synthesis,
+        " qw_engine=",(m.qwEngineActive?"active":m.overloadFallback?"alpha41_deadline":m.qwEngineFailed?"alpha41_init":"off"),
         " motion_reuse=",m.motionReuseHits," gen_reject=",genRejectReasonName(m.lastRejectReason),
         " camera_warp_req=",m.cameraWarpRequested," camera_warp_dispatched=",m.cameraWarpDispatched,
         " camera_warp_state=",cameraWarpStateName(m.cameraWarpState),
@@ -333,7 +340,7 @@ struct Sample {
     bool reduced=false,activeHalf=false;
     double down=-1,engine=-1,up=-1,fenceResidual=-1;
     uint64_t gpuHolds=0,requestHolds=0;
-    double seconds=0,capture=0,accepted=0,real=0,mid=0,coverage=0;
+    double seconds=0,validSelected=0,capture=0,accepted=0,real=0,mid=0,coverage=0;
     double gpu=-1,worker=-1,submitted=-1,copy=-1,present=-1,credit=-1,gap=-1;
     uint64_t jobs=0,late=0,replace=0,budget=0,noCredit=0,earlyReject=0,preSubmitAbort=0,noResult=0;
     uint64_t paceSkip=0,paceDelayed=0,shortToMid=0,shortToReal=0;
@@ -351,7 +358,9 @@ struct Sample {
     double admitDelay=-1,presentBlock=-1,queuePressure=-1.0,actualGenRatio=0.0;
     bool queuePressureValid=false;
     GpuPriorityState gpuPriorityState=GpuPriorityState::normal;
-    uint64_t repeatedFrames=0,motionReuseHits=0;
+    uint64_t repeatedFrames=0,motionReuseHits=0,prepCount=0,synthCount=0,pairSynth=0,pairB=0;
+    bool overloadFallback=false;
+    std::array<uint64_t,5> gaps{};
     double motionEstMs=-1.0,synthesisMs=-1.0;
     float lastPhase=0.5f;
     unsigned requestedMultiplier=2,effectiveMultiplier=2;
@@ -367,6 +376,7 @@ struct Sample {
     }
     Sample(const Metrics& a,const Metrics& b,Us duration){
         seconds=std::max<Us>(1,duration)/1e6;
+        validSelected=(double(a.evaluated-b.evaluated)-double(a.invalid-b.invalid))/seconds;
         capture=(a.captured-b.captured)/seconds;accepted=(a.accepted-b.accepted)/seconds;
         real=(a.real-b.real)/seconds;mid=(a.mid-b.mid)/seconds;
         coverage=real>0?100*mid/real:-1;
@@ -441,6 +451,9 @@ struct Sample {
         gpuPriorityState=a.gpuPriorityState;
         repeatedFrames=a.repeatedFrames-b.repeatedFrames;
         motionReuseHits=a.motionReuseHits-b.motionReuseHits;
+        prepCount=a.prepCount-b.prepCount;synthCount=a.synthCount-b.synthCount;
+        pairSynth=a.pairSynth;pairB=a.pairB;overloadFallback=a.overloadFallback;
+        for(size_t i=0;i<gaps.size();++i)gaps[i]=a.gaps[i]-b.gaps[i];
         motionEstMs=mean(a.motionEst,b.motionEst);
         synthesisMs=mean(a.synthesis,b.synthesis);
         lastPhase=a.lastPhase;
@@ -465,7 +478,7 @@ void intervalLog(const Sample& v,unsigned hud){
         " notices=",v.notices," wakes=",v.wakes," empty_wakes=",v.empty," multi_batches=",v.multiple,
         " drained_extra=",v.extra," evaluated=",v.evaluated," focus_discard=",v.unfocused,
         " raw_bins=",v.stamps," arrival_bins=",v.arrivals,
-        " capture_fps=",v.capture," accepted_fps=",v.accepted," real_present_fps=",v.real,
+        " capture_fps=",v.capture," valid_selected_fps=",v.validSelected," accepted_fps=",v.accepted," real_present_fps=",v.real,
         " generated_present_fps=",v.mid," total_present_fps=",v.real+v.mid," generated_per_real_pct=",v.coverage,
         " paired_real_pct=",v.pairedPct," game_fps=unknown scanout=unknown",
         " wgc_positive_interval_ms=",v.sourceInterval," batch_interval_ms=",v.arrivalInterval,
@@ -479,7 +492,7 @@ void intervalLog(const Sample& v,unsigned hud){
         " capture_to_publish_ms=",v.handoff," frame_close_ms=",v.close," capture_context_ms=",v.context,
         " worker_dispatch_ms=",v.dispatch," worker_request_ms=",v.requestCost," worker_budget_ms=",v.requestBudget,
         " input_key_ms=",v.keyIn," shared_flush_ms=",v.flush,
-        " queue_submit_ms=",v.queue," fence_wait_ms=",v.fence," fence_minus_measured_gpu_ms=",v.fenceResidual," output_key_ms=",v.keyOut,
+        " queue_submit_ms=",v.queue," fence_wait_ms=",v.fence," submit_completion_minus_gpu_ms=",v.fenceResidual," output_key_ms=",v.keyOut,
         " queued_host_work_ms=",v.overlap," fence_already_ready=",v.fenceReady," private_input_hits=",v.privateHits,
         " result_deadline_misses=",v.deadlineMisses,
         " result_host_ms=",v.resultHost," mid_credit_ms=",v.creditMid,
@@ -501,11 +514,15 @@ void intervalLog(const Sample& v,unsigned hud){
         " drop_focus=",v.dropFocus," drop_stop=",v.dropStop," stall_recoveries=",v.stallRecoveries,
         " buffer_coalesced=",v.coalesced," buffered_waits=",v.bufferedWaits," buffer_peak=",v.bufferPeak,
         " scale_switches=",v.scaleSwitches," admit_delay_ms=",v.admitDelay,
-        " present_block_ms=",v.presentBlock," queue_pressure=",v.queuePressure,
+        " present_block_ms=",v.presentBlock," submit_span_budget_ratio=",v.queuePressure,
         " gpu_priority_state=",gpuPriorityStateName(v.gpuPriorityState),
-        " requested_mult=",v.requestedMultiplier," effective_mult=",v.effectiveMultiplier,
-        " phase=",v.lastPhase," motion_est_ms=",v.motionEstMs," synth_ms=",v.synthesisMs,
-        " qw_engine=",(v.qwEngineActive?"active":v.qwEngineFailed?"FAILED(alpha41_fallback)":"off"),
+        " requested_mult=",v.requestedMultiplier," scheduled_mult=",v.effectiveMultiplier,
+        " achieved_mult=",(v.real?std::to_string(1.+double(v.mid)/v.real):"NA"),
+        " game_fps=NA scanout=NA gpu_busy_ms=NA cam_confirmed=NA",
+        " qw_prepare=",v.prepCount," qw_synth=",v.synthCount," last_qw_pair_b=",v.pairB," pair_synth=",v.pairSynth,
+        " gap_bins_lt8_12_17_34_ge34_ms=",v.gaps[0],",",v.gaps[1],",",v.gaps[2],",",v.gaps[3],",",v.gaps[4],
+        " phase=",v.lastPhase," prepare_occlusion_ms=",v.motionEstMs," synth_reconstruct_blit_ms=",v.synthesisMs,
+        " qw_engine=",(v.qwEngineActive?"active":v.overloadFallback?"alpha41_deadline":v.qwEngineFailed?"alpha41_init":"off"),
         " motion_reuse=",v.motionReuseHits," gen_reject=",genRejectReasonName(v.lastRejectReason),
         " camera_warp_req=",v.cameraWarpRequested," camera_warp_dispatched=",v.cameraWarpDispatched,
         " camera_warp_state=",cameraWarpStateName(v.cameraWarpState),

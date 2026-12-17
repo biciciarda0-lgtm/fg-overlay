@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: MIT
 #version 450
-layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
-
-layout(set = 0, binding = 0) uniform sampler2D uFeatA;
-layout(set = 0, binding = 1) uniform sampler2D uFeatB;
-layout(set = 0, binding = 2) uniform sampler2D uCoarseFlow; // RG = fwd, BA = bwd (ignored on coarsest)
-layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D uOutFlow;
-
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(set=0,binding=0) uniform sampler2D uFeatA;
+layout(set=0,binding=1) uniform sampler2D uFeatB;
+layout(set=0,binding=2) uniform sampler2D uCoarseFlow; // reserved, single pyramid level
+layout(set=0,binding=3,rgba16f) uniform writeonly image2D uOutFlow;
 layout(push_constant) uniform Push {
     uint width;
     uint height;
@@ -14,59 +12,49 @@ layout(push_constant) uniform Push {
     uint hasCoarse;
 } pc;
 
-float blockSad(vec2 uvA, vec2 uvB, vec2 invSize) {
-    float err = 0.0;
-    for (int dy = -1; dy <= 1; ++dy) {
-        for (int dx = -1; dx <= 1; ++dx) {
-            vec2 off = vec2(float(dx), float(dy)) * invSize;
-            vec3 a = texture(uFeatA, uvA + off).rgb;
-            vec3 b = texture(uFeatB, uvB + off).rgb;
-            err += abs(a.x - b.x) + 0.35 * (abs(a.y - b.y) + abs(a.z - b.z));
-        }
-    }
-    return err;
+// Radius four plus one SAD texel on each side. RGBA16F round-trips
+// through packed halves. Both tiles together occupy 10,816 bytes.
+const int side = 26;
+shared uvec4 tile[side * side];
+int indexOf(ivec2 p) { return p.y * side + p.x; }
+float error3(vec3 a, vec3 b) {
+    vec3 d = abs(a - b);
+    return d.x + 0.35 * (d.y + d.z);
 }
-
 void main() {
-    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-    if (p.x >= int(pc.width) || p.y >= int(pc.height)) return;
-
-    vec2 invSize = 1.0 / vec2(float(pc.width), float(pc.height));
-    vec2 uv = (vec2(p) + 0.5) * invSize;
-
-    vec2 baseFwd = vec2(0.0);
-    vec2 baseBwd = vec2(0.0);
-    if (pc.hasCoarse != 0u) {
-        vec4 c = texture(uCoarseFlow, uv);
-        baseFwd = c.rg * 2.0;
-        baseBwd = c.ba * 2.0;
+    ivec2 origin = ivec2(gl_WorkGroupID.xy) * 16 - 5;
+    ivec2 limit = ivec2(pc.width, pc.height) - 1;
+    for (int i = int(gl_LocalInvocationIndex); i < side * side; i += 256) {
+        ivec2 q = clamp(origin + ivec2(i % side, i / side), ivec2(0), limit);
+        vec3 a = texelFetch(uFeatA, q, 0).rgb;
+        vec3 b = texelFetch(uFeatB, q, 0).rgb;
+        tile[i] = uvec4(packHalf2x16(a.xy), packHalf2x16(b.xy),
+                        packHalf2x16(vec2(a.z,b.z)), 0u);
     }
-
-    vec2 bestFwd = baseFwd;
-    float bestFwdErr = 1e9;
-    vec2 bestBwd = baseBwd;
-    float bestBwdErr = 1e9;
-
-    int r = pc.searchRadius;
-    for (int dy = -r; dy <= r; ++dy) {
-        for (int dx = -r; dx <= r; ++dx) {
-            vec2 candFwd = baseFwd + vec2(float(dx), float(dy));
-            float ef = blockSad(uv, clamp(uv + candFwd * invSize, vec2(0.0), vec2(1.0)), invSize);
-            ef += 0.0008 * dot(candFwd, candFwd);
-            if (ef < bestFwdErr) {
-                bestFwdErr = ef;
-                bestFwd = candFwd;
+    barrier(); // partial workgroups must participate before returning
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThan(p, limit))) return;
+    vec4 best = vec4(0);
+    vec2 cost = vec2(1e9);
+    int r = clamp(pc.searchRadius, 0, 4);
+    for (int y = -r; y <= r; ++y) {
+        for (int x = -r; x <= r; ++x) {
+            ivec2 delta = ivec2(x,y);
+            vec2 e = vec2(0);
+            for (int j = -1; j <= 1; ++j) {
+                for (int i = -1; i <= 1; ++i) {
+                    ivec2 local = p - origin + ivec2(i,j);
+                    uvec4 a = tile[indexOf(local)];
+                    uvec4 b = tile[indexOf(local + delta)];
+                    vec2 za = unpackHalf2x16(a.z), zb = unpackHalf2x16(b.z);
+                    e.x += error3(vec3(unpackHalf2x16(a.x),za.x),vec3(unpackHalf2x16(b.y),zb.y));
+                    e.y += error3(vec3(unpackHalf2x16(b.x),zb.x),vec3(unpackHalf2x16(a.y),za.y));
+                }
             }
-
-            vec2 candBwd = baseBwd + vec2(float(dx), float(dy));
-            float eb = blockSad(clamp(uv + candBwd * invSize, vec2(0.0), vec2(1.0)), uv, invSize);
-            eb += 0.0008 * dot(candBwd, candBwd);
-            if (eb < bestBwdErr) {
-                bestBwdErr = eb;
-                bestBwd = candBwd;
-            }
+            e += 0.0008 * float(x*x + y*y);
+            if (e.x < cost.x) { cost.x = e.x; best.xy = vec2(delta); }
+            if (e.y < cost.y) { cost.y = e.y; best.zw = vec2(delta); }
         }
     }
-
-    imageStore(uOutFlow, p, vec4(bestFwd, bestBwd));
+    imageStore(uOutFlow, p, best);
 }

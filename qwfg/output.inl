@@ -255,7 +255,7 @@ struct Hud {
         value<<L"QWFG  |  Present FPS "<<fmt(sample.real+sample.mid)<<L"\n"
              <<L"Source present "<<fmt(sample.real)<<L"  +  Generated "<<fmt(sample.mid)<<L"  FPS\n"
              <<L"WGC FPS "<<fmt(sample.capture)<<L"  |  Accepted "<<fmt(sample.accepted)<<L"\n"
-             <<L"GPU "<<fmt(sample.gpu)<<L" ms  |  Fence wait "<<fmt(sample.fence)<<L" ms\n"
+             <<L"GPU span "<<fmt(sample.gpu)<<L" ms  |  Fence wait "<<fmt(sample.fence)<<L" ms\n"
              <<L"Game FPS N/A  |  Scanout N/A";
         if(s.cfg.stability41){
             if(s.cfg.mode==Mode::realDiagnostic){
@@ -265,15 +265,17 @@ struct Hud {
         }
         if(requested==2)value<<L"\nWorker "<<fmt(sample.submitted)<<L" ms   Copy "<<fmt(sample.copy)
             <<L" ms\nPresent "<<fmt(sample.present)<<L" ms   Block "<<fmt(sample.presentBlock)
-            <<L" ms\nSubmit->Fence "<<fmt(sample.fence)<<L" ms   Credit "<<fmt(sample.credit)
-            <<L" ms\nQueue press "<<(sample.queuePressureValid?fmt(sample.queuePressure*100.0)+L"%":L"N/A")<<L"   Gen ratio "<<fmt(sample.actualGenRatio)
-            <<L"\nMult "<<sample.effectiveMultiplier<<L"x/"<<sample.requestedMultiplier<<L"x   Phase "<<fmt(sample.lastPhase)
-            <<L"   CamWarp "<<winrt::to_hstring(cameraWarpStateName(sample.cameraWarpState)).c_str()
+            <<L" ms\nDeadline misses "<<sample.deadlineMisses<<L"   Credit "<<fmt(sample.credit)
+            <<L" ms\nSubmit/budget "<<(sample.queuePressureValid?fmt(sample.queuePressure*100.0)+L"%":L"N/A")<<L"   Gen ratio "<<fmt(sample.actualGenRatio)
+            <<L"\nActual "<<fmt(sample.real>0?1.+sample.mid/sample.real:-1.)<<L"x / req "<<sample.requestedMultiplier<<L"x   Phase "<<fmt(sample.lastPhase)
+            <<L"\nCam active N/A  "<<winrt::to_hstring(cameraWarpStateName(sample.cameraWarpState)).c_str()
             <<L" ("<<winrt::to_hstring(cameraWarpFallbackName(sample.cameraWarpFallback)).c_str()<<L")"
-            <<(sample.qwEngineFailed?L"  [QW FAILED->4.1]":L"")
+            <<L"\n"<<(sample.qwEngineActive?L"QW":sample.overloadFallback?L"4.1 deadline":sample.qwEngineFailed?L"4.1 init":L"QW off")
+            <<L" prep "<<sample.prepCount<<L" synth "<<sample.synthCount<<L" pair "<<sample.pairSynth
             <<L"\nCamRed "<<fmt(sample.camReduceMs)<<L" ms   CamWarp "<<fmt(sample.camWarpMs)<<L" ms"
-            <<L"\nMotion "<<fmt(sample.motionEstMs)<<L" ms (reuse "<<sample.motionReuseHits
+            <<L"\nPrep "<<fmt(sample.motionEstMs)<<L" ms (reuse "<<sample.motionReuseHits
             <<L")  Synth "<<fmt(sample.synthesisMs)<<L" ms"
+            <<L"\nGaps <8/12/17/34/+ ms "<<sample.gaps[0]<<L"/"<<sample.gaps[1]<<L"/"<<sample.gaps[2]<<L"/"<<sample.gaps[3]<<L"/"<<sample.gaps[4]
             <<L"\nGen reject "<<winrt::to_hstring(genRejectReasonName(sample.lastRejectReason)).c_str()
             <<L"\nGPU prio "<<winrt::to_hstring(gpuPriorityStateName(sample.gpuPriorityState)).c_str()
             <<L"   Repeated "<<sample.repeatedFrames
@@ -303,7 +305,7 @@ struct Hud {
         RECT r{};
         if(FAILED(DwmGetWindowAttribute(s.cfg.target.hwnd,DWMWA_EXTENDED_FRAME_BOUNDS,&r,sizeof(r)))&&
            !GetWindowRect(s.cfg.target.hwnd,&r))return;
-        int width=std::min<int>(410,r.right-r.left),height=(requested==2?585:105)+(s.cfg.stability41?24:0);
+        int width=std::min<int>(410,r.right-r.left),height=(requested==2?665:105)+(s.cfg.stability41?24:0);
         if(width<=0)return;
         int y=r.top+12;
         if(s.cfg.mode==Mode::preview)y=out.rect.bottom+8;
@@ -319,11 +321,11 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
     p.paced31=p.a29&&s.cfg.paced;
     p.priority40=s.cfg.priority40;
     p.stability41=s.cfg.stability41;
-    p.alpha50=s.cfg.alpha50&&worker.gpu&&worker.gpu->vk.useQwEngine;
+    p.alpha50=s.cfg.alpha50&&worker.gpu&&p.priority40;
     p.requestedMultiplier=p.alpha50?s.cfg.multiplier:MultiplierMode::dynamic2x;
     p.maxGeneratedPerInterval=maxGeneratedForMode(p.requestedMultiplier);
     auto* slots=display.trace?&display.trace->phase:nullptr;
-    report("x2_timing=",s.cfg.mode==Mode::realDiagnostic?"real_diagnostic":p.alpha50?"adaptive_alpha50":s.cfg.stability41?"stability_alpha41":s.cfg.priority40?"priority_alpha40":p.paced31?"pipeline_alpha31":p.a29?"pipeline_alpha30":p.a28?"dynamic_alpha28":p.a27?"recovery_alpha27":p.a23?"stutter_alpha23":p.a22?"balanced_alpha22":p.a21?"cadence_alpha21":p.a2?"adaptive_alpha2":p.stable?"stable_alpha11":p.enabled?"legacy":"off",
+    report("x2_timing=",s.cfg.mode==Mode::realDiagnostic?"real_diagnostic":p.alpha50?"adaptive_alpha51":s.cfg.stability41?"stability_alpha41":s.cfg.priority40?"priority_alpha40":p.paced31?"pipeline_alpha31":p.a29?"pipeline_alpha30":p.a28?"dynamic_alpha28":p.a27?"recovery_alpha27":p.a23?"stutter_alpha23":p.a22?"balanced_alpha22":p.a21?"cadence_alpha21":p.a2?"adaptive_alpha2":p.stable?"stable_alpha11":p.enabled?"legacy":"off",
            " paced31=",p.paced31," priority40=",p.priority40," explicit_cap=",s.cfg.explicitCap," recovery27=",p.a27," phase_limit_us=",p.stable?RealPhase::limit:0," physical_scanout=unknown");
     unsigned earlyProbes=0,guardClamps=0,balancedShifts=0,spikeProbes=0,boundedProbes=0;
     Real previous,current;
@@ -340,6 +342,7 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
         if(s.cfg.priority40){sync.onFocusReset();s.count([&](Metrics& m){m.sync=sync.counters;});}
         if(s.cfg.alpha50){
             if(auto dx=g.dev.try_as<IDXGIDevice>()){
+                std::lock_guard priorityLock(s.priorityMutex);
                 if(!s.gpuPriority.restore([&](int orig){return SUCCEEDED(dx->SetGPUThreadPriority(orig));})){
                     report("gpu_priority_focus_restore_failed=1 applied=",s.gpuPriority.appliedDxgiPriority,
                            " retries=",s.gpuPriority.restoreRetries);
@@ -507,11 +510,12 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
             });
         }
         if(current&&s.ticketValid(epoch)){
-            if(p.alpha50&&p.mid&&!s.newer()&&previous&&p.pairMatches(previous->frame.id,current->frame.id)&&
+            if(p.alpha50&&p.mid&&p.schedule50.cursor>0&&!s.newer()&&previous&&p.pairMatches(previous->frame.id,current->frame.id)&&
                p.schedule50.hasActiveSlot()&&ws.hasGpu&&!ws.busy&&
                ws.ready!=current->frame.id&&ws.rejected!=current->frame.id){
                 worker.start({previous,current,p.cutoff,nullptr,0,epoch,p.activePhase,p.schedule50.cursor,p.cameraWarpAllowed});
-                if(s.cfg.priority40){ws.busy=true;ws.activeId=current->frame.id;ws.activeEpoch=epoch;ws.activeSlot=p.schedule50.cursor;ws.ready=0;ws.rejected=0;}
+                s.count([](Metrics& m){++m.jobs;});
+                ws.busy=true;ws.activeId=current->frame.id;ws.activeEpoch=epoch;ws.activeSlot=p.schedule50.cursor;ws.ready=0;ws.rejected=0;
             }
             if(p.a29&&s.newer())s.count([](Metrics& m){++m.bufferedWaits;});
             bool wasMid=p.mid;
@@ -570,6 +574,7 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                 if(mid)require(previous&&p.pairMatches(previous->frame.id,current->frame.id),"Obsolete midpoint");
                 auto* texture=mid?(s.cfg.alpha50?worker.resultTexture(ws.resultSlot):worker.gpu->result.get()):current->tex.get();
                 Us submit=0;
+                const float drawPhase=p.activePhase;
                 auto drawStart=nowUs();
                 auto result=display.draw(texture,current->frame.id*2-(mid?1:0),mid?p.cutoff:p.expiry,submit,
                                          p.realDue+p.minMidGap,epoch);
@@ -599,15 +604,16 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                 if(result==Draw::ok){
                     if(!mid)s.terminal(current,Outcome::shown,end);
                     lastSuccess=end;
-                    auto source=mid?(current->frame.source+previous->frame.source)/2:current->frame.source;
+                    auto source=mid?previous->frame.source+Us((current->frame.source-previous->frame.source)*double(drawPhase)):current->frame.source;
                     s.count([&](Metrics& m){
                         if(s.cfg.priority40)m.sync=sync.counters;
-                        if(s.cfg.alpha50){m.requestedMultiplier=multiplierFactor(p.requestedMultiplier);m.effectiveMultiplier=p.effectiveMultiplier+1;m.lastPhase=p.activePhase;m.lastRejectReason=p.lastRejectReason;}
+                        if(s.cfg.alpha50){m.requestedMultiplier=multiplierFactor(p.requestedMultiplier);m.effectiveMultiplier=p.effectiveMultiplier+1;if(mid)m.lastPhase=drawPhase;m.lastRejectReason=p.lastRejectReason;}
                         if(mid){++m.mid;m.midAge.add((end-source)/1e3);}
                         else{++m.real;m.paired+=paired;m.realAge.add((end-source)/1e3);}
                         if(m.last){
                             Us gap=end-m.last;
                             m.gap.add(gap/1e3);
+                            ++m.gaps[gap<8000?0:gap<12000?1:gap<17000?2:gap<34000?3:4];
                             m.gap50+=gap>=50000;m.gap100+=gap>=100000;
                             if(gap<minPresentGap(m.hz)){
                                 if(mid)++m.shortToMid;else ++m.shortToReal;
@@ -619,6 +625,8 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                     if(mid&&display.trace&&display.trace->rows.size()<Trace::limit&&!s.newer())
                         display.trace->content.submit(g,previous->tex.get(),current->tex.get(),texture,
                             current->frame.id*2-1,nowUs());
+                    // Collect fresh worker and capture state before launching the next phase.
+                    if(mid&&p.alpha50&&p.mid)continue;
                     bool clockFallback=!current->frame.trusted||p.skip==Skip::clock;
                     if(!mid)previous=std::move(current);
                     s.state(p.enabled&&clockFallback?L"Real only  /  checking capture clock":
@@ -626,7 +634,7 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                         p.enabled&&p.skip==Skip::credit?L"Real priority  /  output busy":
                         p.enabled&&p.skip==Skip::pacing?L"Real priority  /  pacing guard":
                         p.enabled&&p.skip==Skip::presentPressure?L"Real priority  /  slow output":
-                        p.enabled?L"Active  /  adaptive X2":
+                        p.enabled?L"Active  /  adaptive FG":
                         s.cfg.mode==Mode::realDiagnostic?L"Active  /  real diagnostic":s.cfg.mode==Mode::real?L"Active  /  real only":L"Real only  /  refresh below X2 target");
                 }else if(result==Draw::late){
                     s.count([&](Metrics& m){if(s.cfg.priority40)m.sync=sync.counters;if(mid){++m.late;++m.cancelLate;}else{++m.stale;++m.lateReal;}});
@@ -680,6 +688,7 @@ void runSession(Session& s){
         ~GpuPriorityRestorer(){
             if(!s.cfg.alpha50)return;
             if(auto dx=g.dev.try_as<IDXGIDevice>()){
+                std::lock_guard priorityLock(s.priorityMutex);
                 if(!s.gpuPriority.restore([&](int orig){return SUCCEEDED(dx->SetGPUThreadPriority(orig));})){
                     report("gpu_priority_guard_restore_failed=1 applied=",s.gpuPriority.appliedDxgiPriority,
                            " retries=",s.gpuPriority.restoreRetries);
@@ -697,7 +706,7 @@ void runSession(Session& s){
     if(s.cfg.mode==Mode::realDiagnostic)s.cfg.cap=autoCap(hz?hz:120);
     else if(automatic)s.cfg.cap=autoCap(hz?hz:120);
     s.count([&](Metrics& m){m.hz=hz;m.frameBytes=uint64_t(g.w)*g.h*4;});
-    report("QWFG 1.1.0 Alpha 5.0 start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
+    report("QWFG 1.1.0 Alpha 5.1 start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
         " adapter=",winrt::to_string(s.cfg.adapter)," dimensions=",g.w,"x",g.h,
         " frame_payload_bytes=",uint64_t(g.w)*g.h*4," cap=",s.cfg.cap," automatic=",automatic," explicit_cap=",s.cfg.explicitCap," hz=",hz," mode=",s.cfg.mode==Mode::x2?"X2":s.cfg.mode==Mode::preview?"preview":
         s.cfg.mode==Mode::realDiagnostic?"real_diagnostic":s.cfg.mode==Mode::real?"real_only":"capture_only"," qpc_hz=",qpcFrequency()," wgc_tick_ns=100");
@@ -711,6 +720,7 @@ void runSession(Session& s){
         worker.gpu->open(g,s.cfg);
         s.count([&](Metrics& m){
             m.work=worker.gpu->vk.work;m.reduced=worker.gpu->vk.reduced;m.activeHalf=worker.gpu->vk.activeHalf;
+            m.requestedMultiplier=multiplierFactor(s.cfg.multiplier);
             m.qwEngineActive=worker.gpu->vk.useQwEngine;
             m.qwEngineFailed=s.cfg.alpha50&&!worker.gpu->vk.useQwEngine;
         });
@@ -723,6 +733,7 @@ void runSession(Session& s){
     auto finish=[&]{
         s.stop.set();display.hide();
         if(auto dx=g.dev.try_as<IDXGIDevice>()){
+            std::lock_guard priorityLock(s.priorityMutex);
             if(!s.gpuPriority.restore([&](int orig){return SUCCEEDED(dx->SetGPUThreadPriority(orig));})){
                 report("gpu_priority_shutdown_restore_failed=1 applied=",s.gpuPriority.appliedDxgiPriority,
                        " retries=",s.gpuPriority.restoreRetries);

@@ -105,7 +105,7 @@ constexpr auto packed=VK_FORMAT_A2B10G10R10_UNORM_PACK32;
 struct Options {
     unsigned w=1280,h=720;
     std::optional<unsigned> adapter;
-    bool list=false, smoke=false, software=false;
+    bool list=false, smoke=false, software=false, qwTest=false;
     Scale scale=Scale::native;
 };
 Options parse(int argc, char** argv) {
@@ -121,6 +121,7 @@ Options parse(int argc, char** argv) {
             require(r.ec==std::errc{} && r.ptr==end,"Invalid adapter index");
             o.adapter=n;
         } else if (a=="--list-adapters" && argc==2) o.list=true;
+        else if (a=="--qw-test" && !o.qwTest) o.qwTest=true;
         else if (a=="--smoke" && !o.smoke) o.smoke=true;
         else if (a=="--reduced" && o.scale==Scale::native) o.scale=Scale::half;
         else if (a=="--balanced" && o.scale==Scale::native) o.scale=Scale::balanced;
@@ -131,6 +132,7 @@ Options parse(int argc, char** argv) {
             if (a=="--1080p") { o.w=1920; o.h=1080; }
         } else throw std::runtime_error("Invalid or duplicate option. See --help");
     }
+    require(!o.qwTest || (o.smoke && o.scale==Scale::native),"QW test requires native --smoke");
     require(!o.software || (o.smoke && o.adapter),"Software requires --smoke --adapter N");
 
     if (o.smoke && !resolution) { o.w=320; o.h=192; }
@@ -170,11 +172,12 @@ double mae(const Pixels& x,const Pixels& y) {
     return double(sum)/(3*x.size()); // 8-bit RGB levels
 }
 double elapsed(uint64_t a,uint64_t b,unsigned bits,double period,double host_ms) {
-    if (!bits || bits>64 || !(period>0) || !std::isfinite(period)) return 0;
+    if (!(host_ms>0) || !std::isfinite(host_ms) || !bits || bits>64 || !(period>0) || !std::isfinite(period)) return 0;
     // Reject a possible full wrap even if the masked difference looks small.
     if (host_ms*1e6>=std::ldexp(period,int(bits))) return 0;
     uint64_t mask=UINT64_MAX>>(64-bits);
-    return double((b-a)&mask)*period/1e6;
+    const double ms=double((b-a)&mask)*period/1e6;
+    return std::isfinite(ms)&&ms<=host_ms+0.25?ms:0;
 }
 std::pair<double,double> stats(std::vector<double> values) {
     std::sort(values.begin(),values.end());
@@ -227,6 +230,7 @@ void selfTest() {
     require(odd.w==961&&odd.h==541,"Odd source dimensions");
     require(stats({5,1,2,4})==std::pair{3.,5.},"Percentiles");
     require(elapsed(0xfffffffe,3,32,2,1)==1e-5 && elapsed(3,3,64,1,1)==0,"Timestamp wrap");
+    require(elapsed(0,10000000,64,1,1)==0 && elapsed(1,2,64,1,NAN)==0,"Invalid timestamp scope");
     require(elapsed(1,2,0,1,1)==0 && elapsed(1,2,16,1,1)==0,"Unavailable timestamp");
     auto a=scene(320,192,0),m=scene(320,192,4),b=scene(320,192,8);
     require(a==scene(320,192,0) && mae(m,a)>1 && mae(m,b)>1,"Scene");
@@ -783,11 +787,11 @@ struct Bench {
         };
         result.phase=phase;
         if(useQwEngine&&qwEngine.isAvailable()){
-            const uint64_t prevHits=qwEngine.motionReuseHits;
+            const uint64_t prevHits=qwEngine.motionReuseHits,prevCam=qwEngine.camReducePasses;
             qw::QwTimestampHook tsHook{stamps?queries:VK_NULL_HANDLE,stamps?api.vkCmdWriteTimestamp:nullptr,1};
             require(qwEngine.preparePair(cmd,prev.view,next.view,prev.sequence,next.sequence,allowCameraWarp,&tsHook),"QW preparePair");
             result.motion_reused=(qwEngine.motionReuseHits>prevHits);
-            result.cam_warp_dispatched=qwEngine.lastCameraWarpDispatched;
+            result.cam_warp_dispatched=qwEngine.camReducePasses>prevCam;
             result.cam_warp_fallback=qwEngine.lastCameraWarpFallback;
             if(!qwEngine.config.experimentalCameraWarp){
                 result.cam_warp_state=qw::CameraWarpState::off;
@@ -843,14 +847,14 @@ struct Bench {
                         return elapsed(ticks[a*2],ticks[b*2],gpu.bits,gpu.prop.limits.timestampPeriod,result.host_ms);
                     };
                     result.gpu_ms=ms(0,result.query_count-1);
-                    if(useQwEngine&&qwEngine.isAvailable()&&result.query_count>=5){
+                    if(result.gpu_ms>0&&useQwEngine&&qwEngine.isAvailable()&&result.query_count>=5){
                         if(!result.motion_reused)result.motion_ms=ms(0,1);
                         if(result.cam_warp_dispatched){
                             result.cam_reduce_ms=ms(1,2);
                             result.cam_warp_ms=ms(2,3);
                         }
                         result.synth_ms=ms(3,4);
-                    }else if(reduced&&result.query_count>=4){result.down=ms(0,1);result.core=ms(1,2);result.up=ms(2,3);}
+                    }else if(!useQwEngine&&reduced&&result.query_count>=4){result.down=ms(0,1);result.core=ms(1,2);result.up=ms(2,3);}
                 }
             }else if(rc!=VK_NOT_READY)check(rc,"GetQueryPoolResults");
         }
@@ -972,7 +976,7 @@ void endSessionLog(bool trace,bool saved){
 int command(int argc,char** argv){
     try {
         if(argc==2 && argv[1]=="--help"sv){
-            report("QWFG 1.1.0 Alpha 5.0 | --list-adapters | --self-test | --warp-test | --benchmark [--adapter N] [--720p | --1080p] [--smoke] [--software] [--reduced | --balanced | --adaptive]");
+            report("QWFG 1.1.0 Alpha 5.1 | --list-adapters | --self-test | --warp-test | --benchmark [--adapter N] [--720p | --1080p] [--smoke] [--qw-test] [--software] [--reduced | --balanced | --adaptive]");
             return 0;
         }
         if(argc==2 && argv[1]=="--self-test"sv){selfTest();FenceReplay::run();return 0;}
@@ -985,11 +989,54 @@ int command(int argc,char** argv){
         Options o=bench?parse(argc-1,argv+1):parse(argc,argv);
         require(!bench||!o.list,"Unexpected list flag");
         openLog("qwfg-benchmark.log");
-        report("QWFG 1.1.0 Alpha 5.0 offline | ReallyZero 1.3.0 + cleanup barrier | unix_s=",
+        report("QWFG 1.1.0 Alpha 5.1 offline | ",o.qwTest?"QW Vulkan":"ReallyZero 1.3.0 + cleanup barrier"," | unix_s=",
                std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()));
         Bench test;
         test.open();
-        if(test.select(o)){test.prepare(o);test.run(o.smoke);}
+        if(test.select(o)){
+            test.prepare(o);
+            if(!o.qwTest)test.run(o.smoke);
+            else {
+                require(test.prepareQwEngine({},logPath("shaders")),"QW shader initialization");
+                test.upload();
+                auto a=test.frames[0].desc,b=test.frames[1].desc;
+                a.sequence=1;b.sequence=2;
+                Pixels previous;
+                for(float phase:{0.25f,0.5f,0.75f}){
+                    test.begin();
+                    auto result=test.execute(a,b,test.out.desc,true,nullptr,nullptr,nullptr,false,nullptr,false,phase);
+                    require(result.motion_reused==!previous.empty(),"Unexpected reuse");
+                    auto image=test.readback();
+                    require(image!=previous && image!=scene(test.w,test.h,test.offset(0),false)
+                            && image!=scene(test.w,test.h,test.offset(1),false),"Duplicate QW output");
+                    previous=std::move(image);
+                }
+                auto& engine=test.qwEngine;
+                require(engine.motionEstPasses==1 && engine.motionReuseHits==2 &&
+                        engine.synthesisPasses==3,"QW pair accounting");
+                report("QW prepare=1 reuse=2 synthesis=3 distinct adjacent phases");
+                require(!test.pair(1,2,2,true).motion_reused,"Stale pair");
+                engine.invalidatePair();
+                require(!test.pair(1,2,2,true).motion_reused,"Invalidated pair");
+                engine.config.experimentalCameraWarp=true;
+                require(test.pair(2,3,3,true).cam_warp_dispatched,"Camera dispatch");
+                require(!test.pair(2,3,3,true).cam_warp_dispatched,"Duplicate camera dispatch");
+                engine.config.experimentalCameraWarp=false;
+                require(!test.pair(2,3,3,true).cam_warp_dispatched,"Disabled camera");
+                // Exercise both resident paths after retiring the previous submission.
+                for(bool qw : {false,true}){
+                    test.useQwEngine=qw;
+                    engine.invalidatePair();
+                    test.begin();
+                    test.transition(test.out.desc,test.outputLayout());
+                    test.submit();
+                    require(!test.pair(3,4,4,true).motion_reused,"Backend boundary");
+                    require(!test.readback().empty(),"Backend output");
+                }
+                require(engine.resize(test.w+2,test.h+2) && !engine.pairPrepared,"Resize invalidation");
+                report("QW stale pair, camera toggle, QW/Compat/QW and resize passed");
+            }
+        }
         require(file.good(),"Failed writing benchmark log");
         return 0;
     }catch(const std::filesystem::filesystem_error& e){report("ERROR file code=",e.code().value());return 1;}

@@ -143,7 +143,7 @@ void testExperimentalCameraWarpAndNeuralInterface() {
 }
 
 void testDynamicMultipliersOverloadAndDisplays() {
-    const unsigned sourceRates[] = {30, 45, 60, 72, 90, 120, 144};
+    const unsigned sourceRates[] = {30, 45, 60, 72, 90, 100, 120, 144};
     const unsigned displayRates[] = {60, 120, 144, 240};
 
     for (unsigned hz : displayRates) {
@@ -167,6 +167,7 @@ void testDynamicMultipliersOverloadAndDisplays() {
                 if (ad.decision == Admission::generate) {
                     // Present all scheduled generated slots up to effectiveMultiplier.
                     while (p.mid && p.schedule50.hasActiveSlot()) {
+                        check(p.pairMatches(f.id-1,f.id) && !p.pairMatches(f.id-2,f.id),"worker pair gate on every slot");
                         const int64_t due = std::max(t + 150, p.midDue);
                         if (due >= p.cutoff) break;
                         p.sample(1200, due, p.cutoff - (t + 100), true, due, false,

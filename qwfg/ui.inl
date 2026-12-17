@@ -107,7 +107,8 @@ struct App {
         add(timing,L"X2 pipeline / Alpha 3.1");
         add(timing,L"X2 real priority / 4.0 C");
         add(timing,L"Stability / Alpha 4.1");
-        add(timing,L"Adaptive / Alpha 5.0");
+        add(timing,L"Adaptive / Alpha 5.1");
+        add(timing,L"QW locked / Alpha 5.1");
         SendMessageW(timing,CB_SETCURSEL,11,0);
         camWarp=CreateWindowExW(0,L"BUTTON",L"Camera Warp (Experimental)  \x2014  global motion compensation (off by default)",
             WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_AUTOCHECKBOX,px(32),px(384),px(636),px(24),
@@ -191,7 +192,8 @@ struct App {
             selected(timing)==3,selected(timing)==4,selected(timing)>=5,option==4,
             mode==10?Scale::native:mode>=8?Scale::adaptive:mode>=6?Scale::balanced:mode>=4?Scale::half:Scale::native,
             selected(timing)>=6,selected(timing)>=7,selected(timing)>=8||mode==10,
-            mode==10||(selected(timing)>=9&&mode!=3),false,selected(timing)>=10,selected(timing)==11};
+            mode==10||(selected(timing)>=9&&mode!=3),false,selected(timing)>=10,selected(timing)>=11};
+        cfg.autoBackend=selected(timing)!=12;
         cfg.multiplier=MultiplierMode(rate);
         cfg.experimentalCameraWarp=(SendMessageW(camWarp,BM_GETCHECK,0,0)==BST_CHECKED);
         auto run=std::make_shared<Session>(std::move(cfg));
@@ -204,7 +206,7 @@ struct App {
             thread=std::thread([run,key=hudKey]{
                 run->protect([&]{
                     beginSessionLog(logPath("logs"));
-                    report("QWFG 1.1.0 Alpha 5.0 hud_hotkey=",run->hudPlain?"F10":key?"Ctrl+Shift+F10":"unavailable");
+                    report("QWFG 1.1.0 Alpha 5.1 hud_hotkey=",run->hudPlain?"F10":key?"Ctrl+Shift+F10":"unavailable");
                     runSession(*run);
                 });
                 if(!run->error.empty())report("stop_error=",run->error);
@@ -276,7 +278,7 @@ struct App {
         fill(dc,r,bg);
         for(int i=0;i<3;i++)fill(dc,box(32+i*10,29+i*4,6,30-i*4),i==1?blue:mint);
         text(dc,box(75,16,160,54),L"QWFG",large,ink);
-        text(dc,box(234,25,220,36),L"1.1.0 Alpha 5.0",bold,muted);
+        text(dc,box(234,25,220,36),L"1.1.0 Alpha 5.1",bold,muted);
         text(dc,box(449,25,219,36),session?L"●   SESSION ON":L"○   IDLE",bold,session?mint:muted,DT_RIGHT);
         fill(dc,box(32,80,636,1),edge);
         text(dc,box(32,97,636,23),L"Source window",bold,muted);
@@ -374,13 +376,13 @@ int gui(bool test=false){
         RECT r=app.box(0,0,700,736);
         DWORD style=WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX;
         AdjustWindowRectExForDpi(&r,style,FALSE,0,app.dpi);
-        auto h=CreateWindowExW(0,wc.lpszClassName,L"QWFG 1.1.0 Alpha 5.0   /   External frame generation",
+        auto h=CreateWindowExW(0,wc.lpszClassName,L"QWFG 1.1.0 Alpha 5.1   /   External frame generation",
             style,CW_USEDEFAULT,CW_USEDEFAULT,r.right-r.left,r.bottom-r.top,nullptr,nullptr,wc.hInstance,&app);
         require(h!=nullptr,"Cannot open control panel");
         app.init();
         if(test){
             bool defaults=App::selected(app.targets)==0&&App::selected(app.modes)==0&&
-                App::selected(app.timing)==11&&SendMessageW(app.timing,CB_GETCOUNT,0,0)==12&&SendMessageW(app.rates,CB_GETCOUNT,0,0)==3&&
+                App::selected(app.timing)==11&&SendMessageW(app.timing,CB_GETCOUNT,0,0)==13&&SendMessageW(app.rates,CB_GETCOUNT,0,0)==3&&
                 App::selected(app.options)==0&&SendMessageW(app.options,CB_GETCOUNT,0,0)==5&&
                 App::selected(app.rates)==0&&SendMessageW(app.modes,CB_GETCOUNT,0,0)==11&&
                 SendMessageW(app.camWarp,BM_GETCHECK,0,0)==BST_UNCHECKED&&!app.session&&
