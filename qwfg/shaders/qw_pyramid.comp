@@ -8,20 +8,26 @@ layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D uDst;
 layout(push_constant) uniform Push {
     uint dstWidth;
     uint dstHeight;
+    float uvScaleX;
+    float uvScaleY;
+    float uvMaxX;
+    float uvMaxY;
 } pc;
 
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (p.x >= int(pc.dstWidth) || p.y >= int(pc.dstHeight)) return;
 
+    vec2 uvScale = vec2(pc.uvScaleX, pc.uvScaleY);
+    vec2 uvMax = vec2(pc.uvMaxX, pc.uvMaxY);
     vec2 invDst = 1.0 / vec2(float(pc.dstWidth), float(pc.dstHeight));
-    vec2 uv = (vec2(p) + 0.5) * invDst;
-    vec2 d = 0.25 * invDst;
+    vec2 uv = (vec2(p) + 0.5) * invDst * uvScale;
+    vec2 d = 0.25 * invDst * uvScale;
 
-    vec4 s0 = texture(uSrc, uv + vec2(-d.x, -d.y));
-    vec4 s1 = texture(uSrc, uv + vec2( d.x, -d.y));
-    vec4 s2 = texture(uSrc, uv + vec2(-d.x,  d.y));
-    vec4 s3 = texture(uSrc, uv + vec2( d.x,  d.y));
+    vec4 s0 = texture(uSrc, clamp(uv + vec2(-d.x, -d.y), vec2(0.0), uvMax));
+    vec4 s1 = texture(uSrc, clamp(uv + vec2( d.x, -d.y), vec2(0.0), uvMax));
+    vec4 s2 = texture(uSrc, clamp(uv + vec2(-d.x,  d.y), vec2(0.0), uvMax));
+    vec4 s3 = texture(uSrc, clamp(uv + vec2( d.x,  d.y), vec2(0.0), uvMax));
 
     vec4 avg = 0.25 * (s0 + s1 + s2 + s3);
     avg.a = max(max(s0.a, s1.a), max(s2.a, s3.a));

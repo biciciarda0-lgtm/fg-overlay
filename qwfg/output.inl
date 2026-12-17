@@ -275,6 +275,9 @@ struct Hud {
             <<L"\nCamRed "<<fmt(sample.camReduceMs)<<L" ms   CamWarp "<<fmt(sample.camWarpMs)<<L" ms"
             <<L"\nPrep "<<fmt(sample.motionEstMs)<<L" ms (reuse "<<sample.motionReuseHits
             <<L")  Synth "<<fmt(sample.synthesisMs)<<L" ms"
+            <<L"\nQW proc "<<sample.qwProcW<<L"x"<<sample.qwProcH<<L" ("<<fmt(sample.qwProcScale*100.0)<<L"% sw "<<sample.qwResSwitches<<L")"
+            <<L"\nBackend "<<winrt::to_hstring(sample.backendSwitchReason).c_str()<<L" (c:"<<sample.backendSwitchesToCompat<<L" q:"<<sample.backendSwitchesToQw<<L")"
+            <<L"\nGap P50/P95/P99 "<<fmt(sample.gapP50Ms)<<L"/"<<fmt(sample.gapP95Ms)<<L"/"<<fmt(sample.gapP99Ms)<<L" ms"
             <<L"\nGaps <8/12/17/34/+ ms "<<sample.gaps[0]<<L"/"<<sample.gaps[1]<<L"/"<<sample.gaps[2]<<L"/"<<sample.gaps[3]<<L"/"<<sample.gaps[4]
             <<L"\nGen reject "<<winrt::to_hstring(genRejectReasonName(sample.lastRejectReason)).c_str()
             <<L"\nGPU prio "<<winrt::to_hstring(gpuPriorityStateName(sample.gpuPriorityState)).c_str()
@@ -305,7 +308,7 @@ struct Hud {
         RECT r{};
         if(FAILED(DwmGetWindowAttribute(s.cfg.target.hwnd,DWMWA_EXTENDED_FRAME_BOUNDS,&r,sizeof(r)))&&
            !GetWindowRect(s.cfg.target.hwnd,&r))return;
-        int width=std::min<int>(410,r.right-r.left),height=(requested==2?665:105)+(s.cfg.stability41?24:0);
+        int width=std::min<int>(420,r.right-r.left),height=(requested==2?725:105)+(s.cfg.stability41?24:0);
         if(width<=0)return;
         int y=r.top+12;
         if(s.cfg.mode==Mode::preview)y=out.rect.bottom+8;
@@ -325,7 +328,7 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
     p.requestedMultiplier=p.alpha50?s.cfg.multiplier:MultiplierMode::dynamic2x;
     p.maxGeneratedPerInterval=maxGeneratedForMode(p.requestedMultiplier);
     auto* slots=display.trace?&display.trace->phase:nullptr;
-    report("x2_timing=",s.cfg.mode==Mode::realDiagnostic?"real_diagnostic":p.alpha50?"adaptive_alpha51":s.cfg.stability41?"stability_alpha41":s.cfg.priority40?"priority_alpha40":p.paced31?"pipeline_alpha31":p.a29?"pipeline_alpha30":p.a28?"dynamic_alpha28":p.a27?"recovery_alpha27":p.a23?"stutter_alpha23":p.a22?"balanced_alpha22":p.a21?"cadence_alpha21":p.a2?"adaptive_alpha2":p.stable?"stable_alpha11":p.enabled?"legacy":"off",
+    report("x2_timing=",s.cfg.mode==Mode::realDiagnostic?"real_diagnostic":p.alpha50?"adaptive_alpha52":s.cfg.stability41?"stability_alpha41":s.cfg.priority40?"priority_alpha40":p.paced31?"pipeline_alpha31":p.a29?"pipeline_alpha30":p.a28?"dynamic_alpha28":p.a27?"recovery_alpha27":p.a23?"stutter_alpha23":p.a22?"balanced_alpha22":p.a21?"cadence_alpha21":p.a2?"adaptive_alpha2":p.stable?"stable_alpha11":p.enabled?"legacy":"off",
            " paced31=",p.paced31," priority40=",p.priority40," explicit_cap=",s.cfg.explicitCap," recovery27=",p.a27," phase_limit_us=",p.stable?RealPhase::limit:0," physical_scanout=unknown");
     unsigned earlyProbes=0,guardClamps=0,balancedShifts=0,spikeProbes=0,boundedProbes=0;
     Real previous,current;
@@ -613,6 +616,7 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                         if(m.last){
                             Us gap=end-m.last;
                             m.gap.add(gap/1e3);
+                            m.frameIntervals.addUs(gap);
                             ++m.gaps[gap<8000?0:gap<12000?1:gap<17000?2:gap<34000?3:4];
                             m.gap50+=gap>=50000;m.gap100+=gap>=100000;
                             if(gap<minPresentGap(m.hz)){
@@ -706,7 +710,7 @@ void runSession(Session& s){
     if(s.cfg.mode==Mode::realDiagnostic)s.cfg.cap=autoCap(hz?hz:120);
     else if(automatic)s.cfg.cap=autoCap(hz?hz:120);
     s.count([&](Metrics& m){m.hz=hz;m.frameBytes=uint64_t(g.w)*g.h*4;});
-    report("QWFG 1.1.0 Alpha 5.1 start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
+    report(QWFG_VERSION_STR " start unix_s=",std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()),
         " adapter=",winrt::to_string(s.cfg.adapter)," dimensions=",g.w,"x",g.h,
         " frame_payload_bytes=",uint64_t(g.w)*g.h*4," cap=",s.cfg.cap," automatic=",automatic," explicit_cap=",s.cfg.explicitCap," hz=",hz," mode=",s.cfg.mode==Mode::x2?"X2":s.cfg.mode==Mode::preview?"preview":
         s.cfg.mode==Mode::realDiagnostic?"real_diagnostic":s.cfg.mode==Mode::real?"real_only":"capture_only"," qpc_hz=",qpcFrequency()," wgc_tick_ns=100");

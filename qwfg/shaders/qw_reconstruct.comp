@@ -13,6 +13,10 @@ layout(push_constant) uniform Push {
     uint height;
     float phase;
     float clampStrength;
+    float occUvScaleX;
+    float occUvScaleY;
+    float occUvMaxX;
+    float occUvMaxY;
 } pc;
 
 void main() {
@@ -21,9 +25,10 @@ void main() {
 
     vec2 invSize = 1.0 / vec2(float(pc.width), float(pc.height));
     vec2 uv = (vec2(p) + 0.5) * invSize;
+    vec2 occUv = clamp(uv * vec2(pc.occUvScaleX, pc.occUvScaleY), vec2(0.0), vec2(pc.occUvMaxX, pc.occUvMaxY));
 
     vec4 center = texture(uSynth, uv);
-    vec4 oc = texture(uOccConf, uv);
+    vec4 oc = texture(uOccConf, occUv);
     if (oc.a > 0.5) {
         imageStore(uOutput, p, center);
         return;

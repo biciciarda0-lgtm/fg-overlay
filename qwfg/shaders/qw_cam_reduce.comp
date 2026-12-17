@@ -3,7 +3,7 @@
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) uniform sampler2D uFlow;    // half-res RG=fwd, BA=bwd
-layout(set = 0, binding = 1) uniform sampler2D uOccConf; // full-res R=conf, G=occA, B=occB, A=hud
+layout(set = 0, binding = 1) uniform sampler2D uOccConf; // proc-res R=conf, G=occA, B=occB, A=hud
 layout(set = 0, binding = 2) uniform sampler2D uHalfA;   // half-res R=lumaA
 layout(set = 0, binding = 3) uniform sampler2D uHalfB;   // half-res R=lumaB
 
@@ -20,8 +20,18 @@ layout(push_constant) uniform Push {
     uint halfWidth;
     uint halfHeight;
     uint groupsX;
-    float minPixelConf;
-} pc;
+    float minPixelConf; // < 0.0 means scene-cut-only mode (AUD-05 / QW-03: skips flow/occ fetches)
+    float flowUvScaleX;
+    float flowUvScaleY;
+    float flowUvMaxX;
+    float flowUvMaxY;
+    float occUvScaleX;
+    float occUvScaleY;
+    float occUvMaxX;
+    float occUvMaxY;
+    float flowScaleX;
+    float flowScaleY;
+} pc; // 56 bytes
 
 shared float sVx[256];
 shared float sVy[256];
@@ -40,26 +50,32 @@ void main() {
     uint pix = 0u;
 
     if (p.x < int(pc.halfWidth) && p.y < int(pc.halfHeight)) {
-        vec2 uv = (vec2(p) + 0.5) / vec2(float(pc.halfWidth), float(pc.halfHeight));
-        vec4 fl = texture(uFlow, uv);
-        vec4 oc = texture(uOccConf, uv);
-        float yA = texture(uHalfA, uv).r;
-        float yB = texture(uHalfB, uv).r;
+        vec2 normUv = (vec2(p) + 0.5) / vec2(float(pc.halfWidth), float(pc.halfHeight));
+        vec2 flowUv = clamp(normUv * vec2(pc.flowUvScaleX, pc.flowUvScaleY), vec2(0.0), vec2(pc.flowUvMaxX, pc.flowUvMaxY));
+        float yA = texture(uHalfA, flowUv).r;
+        float yB = texture(uHalfB, flowUv).r;
 
         diff = abs(yA - yB);
         pix = 1u;
 
-        float conf = oc.r;
-        float occA = oc.g;
-        float occB = oc.b;
-        float hud  = oc.a;
-        float fbErr = length(fl.rg + fl.ba);
+        // AUD-05 / QW-03: only read flow/occlusion when Camera Warp reduction is actually requested.
+        if (pc.minPixelConf >= 0.0) {
+            vec2 occUv = clamp(normUv * vec2(pc.occUvScaleX, pc.occUvScaleY), vec2(0.0), vec2(pc.occUvMaxX, pc.occUvMaxY));
+            vec4 fl = texture(uFlow, flowUv);
+            vec4 oc = texture(uOccConf, occUv);
 
-        // Reject HUD elements, occluded regions, low-confidence vectors, and inconsistent flow.
-        if (hud < 0.5 && occA <= 0.35 && occB <= 0.35 && conf >= pc.minPixelConf && fbErr <= 1.5) {
-            vx = fl.r * 2.0; // convert half-res pixels to full-res pixels
-            vy = fl.g * 2.0;
-            valid = 1u;
+            float conf = oc.r;
+            float occA = oc.g;
+            float occB = oc.b;
+            float hud  = oc.a;
+            float fbErr = length(fl.rg + fl.ba);
+
+            // Reject HUD elements, occluded regions, low-confidence vectors, and inconsistent flow.
+            if (hud < 0.5 && occA <= 0.35 && occB <= 0.35 && conf >= pc.minPixelConf && fbErr <= 1.5) {
+                vx = fl.r * pc.flowScaleX; // convert proc half-res pixels to full-res output pixels
+                vy = fl.g * pc.flowScaleY;
+                valid = 1u;
+            }
         }
     }
 

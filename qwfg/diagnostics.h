@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "pacing.h"
+#include <algorithm>
 #include <array>
 #include <ostream>
 
@@ -41,6 +42,38 @@ inline Cadence difference(Cadence a,const Cadence& b){
     for(size_t i=0;i<a.counts.size();++i)a.counts[i]-=b.counts[i];
     return a;
 }
+
+// Fixed-size ring buffer for accurate presentation frame-interval percentiles
+// (P50 / P95 / P99) in milliseconds without heap allocation. Returns -1 when empty.
+struct FrameIntervalStats {
+    static constexpr size_t kCapacity = 256;
+    std::array<Us, kCapacity> samplesUs{};
+    size_t count = 0;
+    size_t cursor = 0;
+
+    void reset() { *this = {}; }
+
+    void addUs(Us dtUs) {
+        if (dtUs <= 0) return;
+        samplesUs[cursor] = dtUs;
+        cursor = (cursor + 1) % kCapacity;
+        if (count < kCapacity) ++count;
+    }
+
+    double percentileMs(double p) const {
+        if (count == 0) return -1.0;
+        std::array<Us, kCapacity> sorted{};
+        for (size_t i = 0; i < count; ++i) sorted[i] = samplesUs[i];
+        std::sort(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(count));
+        const double clampedP = std::clamp(p, 0.0, 1.0);
+        const size_t idx = std::min(count - 1, static_cast<size_t>(clampedP * static_cast<double>(count - 1)));
+        return static_cast<double>(sorted[idx]) / 1000.0;
+    }
+
+    double p50Ms() const { return percentileMs(0.50); }
+    double p95Ms() const { return percentileMs(0.95); }
+    double p99Ms() const { return percentileMs(0.99); }
+};
 
 // The caller has already submitted a copy to the protected immediate
 // context. Release can block. It only touches the producer's WGC handles.

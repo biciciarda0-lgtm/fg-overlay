@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(qwfg VERSION 1.1.0 LANGUAGES CXX) # Alpha 5.1
+project(qwfg VERSION 1.1.0 LANGUAGES CXX) # Alpha 5.2 Revision 4
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "64-bit build required")
 endif()
@@ -52,7 +52,7 @@ if(MSVC)
   target_compile_options(QWFG PRIVATE /bigobj /utf-8)
 endif()
 
-# Alpha 5.1: require compilation and packaging of all 10 QW Engine GLSL compute shaders.
+# Alpha 5.2 Revision 4: require compilation and packaging of all 10 QW Engine GLSL compute shaders.
 find_program(QW_GLSLC glslc HINTS "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/bin")
 find_program(QW_GLSLANG glslangValidator HINTS "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/bin")
 if(NOT QW_GLSLC AND NOT QW_GLSLANG)
@@ -206,3 +206,21 @@ install(FILES "${vkh_SOURCE_DIR}/LICENSE.md" DESTINATION licenses RENAME Vulkan-
 add_executable(alpha51_test alpha51_test.cpp)
 target_compile_features(alpha51_test PRIVATE cxx_std_20)
 add_test(NAME alpha51_recovery COMMAND alpha51_test)
+
+add_executable(alpha52_test alpha52_test.cpp)
+target_compile_features(alpha52_test PRIVATE cxx_std_20)
+target_include_directories(alpha52_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+add_test(NAME alpha52_performance_pacing COMMAND alpha52_test)
+set_tests_properties(alpha52_performance_pacing PROPERTIES TIMEOUT 15)
+
+add_executable(alpha52_rev3_test alpha52_rev3_test.cpp)
+target_compile_features(alpha52_rev3_test PRIVATE cxx_std_20)
+target_include_directories(alpha52_rev3_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+add_test(NAME alpha52_rev3_corrections COMMAND alpha52_rev3_test)
+set_tests_properties(alpha52_rev3_corrections PROPERTIES TIMEOUT 30)
+
+add_executable(alpha52_rev4_test alpha52_rev4_test.cpp)
+target_compile_features(alpha52_rev4_test PRIVATE cxx_std_20)
+target_include_directories(alpha52_rev4_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+add_test(NAME alpha52_rev4_stabilization COMMAND alpha52_rev4_test)
+set_tests_properties(alpha52_rev4_stabilization PROPERTIES TIMEOUT 30)

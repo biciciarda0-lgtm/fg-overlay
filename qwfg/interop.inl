@@ -125,8 +125,11 @@ struct Flight {
     Job job;
     Id id;
     Us picked;
+    Id inputAId=0;
     Us releasedInputs=0;
-    bool cached=false,privateA=false;
+    bool cached=false,cachedB=false,privateA=false;
+    bool sharedAValid=false,sharedBValid=false;
+    unsigned slotA=0,slotB=1;
     Bench::Sample sample{};
     Us key=0,flush=0,context=0;
     bool reuseCanceled=false;
@@ -136,7 +139,7 @@ struct Flight {
     unsigned slotIndex=0;
     void recordInputs(Metrics& m)const{
         m.keyIn.add(key/1e3);m.flush.add(flush/1e3);m.inputContext.add(context/1e3);
-        m.inputCopies+=cached?1:2;
+        m.inputCopies+=cachedB?0:(cached?1:2);
         m.cacheReuseAfterCancel+=reuseCanceled;
     }
 };
@@ -153,6 +156,9 @@ struct Interop {
     double lastGpuMs=0;
     BoundedFlightRing<3> flightRing{};
     SubmissionTiming lastSubmission{};
+    // QW-04: bound how many consecutive deadline misses adaptive resolution may defer Compat fallback.
+    static constexpr unsigned kMaxAdaptiveDeferredMisses = 6;
+    unsigned adaptiveDeferredMisses = 0;
     com_ptr<ID3D11Multithread> mt;
     void open(Graphics& g,const Config& cfg){
         vk.open();
@@ -177,6 +183,8 @@ struct Interop {
         if(!cfg.alpha50)result=g.texture();
         if(cfg.alpha50)for(auto& rt:resultRing)rt=g.texture();
         mt=g.ctx.as<ID3D11Multithread>();
+        recovery.missesToFallback=3;
+        recovery.minQwDwellUs=2000000;
         if(cfg.alpha50){
             qw::QwEngineConfig qwCfg{};
             qwCfg.multiplier=cfg.multiplier;
@@ -214,6 +222,7 @@ struct Interop {
         auto& job=flight.job;
         auto* phases=job.phases;
         const Id id=job.b->frame.id;
+        flight.inputAId=job.a->frame.id;
         auto fresh=[&](Us margin){
             return pub.accepts(id)&&s.running()&&focused(s.cfg.target)&&
                    s.ticketValid(job.epoch)&&copyBudget(nowUs(),job.deadline,margin);
@@ -224,22 +233,38 @@ struct Interop {
         // Worker admission is serialized through fence retirement and output release.
         if(s.cfg.alpha50 && (pairEpoch!=job.epoch || job.slotIndex==0)){
             vk.qwEngine.invalidatePair();
-            if(pairEpoch!=job.epoch){cache={};pairEpoch=job.epoch;}
+            if(pairEpoch!=job.epoch){cache={};pairEpoch=job.epoch;adaptiveDeferredMisses=0;}
             if(recovery.probe(job.slotIndex,nowUs())){
                 vk.useQwEngine=true;
                 reserve={};
+                adaptiveDeferredMisses=0;
                 report("backend=qw reason=healthy_compat_probe");
             }
         }
-        auto& a=input[cache.front];auto& b=input[cache.front^1];
+        unsigned slotA=cache.front,slotB=cache.front^1;
+        bool exactPairCached=false;
+        if(s.cfg.alpha50 && cache.hitPair(job.a->frame.id,id,job.epoch)){
+            cache.slotOf(job.a->frame.id,job.epoch,slotA);
+            cache.slotOf(id,job.epoch,slotB);
+            exactPairCached=(slotA!=slotB);
+        }
+        auto& a=input[slotA];auto& b=input[slotB];
         const bool privateA=!vk.useQwEngine&&s.cfg.dynamic28&&vk.hasScaledInput(job.a->frame.id);
-        const bool cached=privateA||cache.hit(job.a->frame.id);
-        const bool reuseCanceled=!privateA&&cached&&cache.fromCanceled;
-        // Copy only B on a consecutive pair. Key 0 returned by Vulkan
-        // already permits the next acquire of cached A without D3D access.
+        const bool sharedHitA=exactPairCached||cache.hitSlot(slotA,job.a->frame.id,job.epoch);
+        const bool cached=exactPairCached||privateA||sharedHitA;
+        const bool cachedB=exactPairCached;
+        // GPT-01: track whether the *shared* textures actually contain frame A / frame B.
+        // If privateA is used and sharedHitA is false, input[slotA] was NOT updated and must NOT be stamped.
+        const bool sharedAValid=exactPairCached||sharedHitA||!cached;
+        const bool sharedBValid=true; // either exactPairCached (already verified) or copied & flushed below
+        const bool reuseCanceled=exactPairCached?(cache.slotCanceled[slotA]||cache.slotCanceled[slotB]):(!privateA&&sharedHitA&&cache.slotCanceled[slotA]);
+        // Copy only missing slots. When both A and B already match the current
+        // (A, B, epoch) pair on an extra phase, skip D3D CopyResource, Flush and mutex waits.
         Us lockStart=nowUs();
         if(!cached)a.lock(0);
-        try{b.lock(0);}catch(...){if(!cached)a.unlock(0);throw;}
+        if(!cachedB){
+            try{b.lock(0);}catch(...){if(!cached)a.unlock(0);throw;}
+        }
         Us lockCost=nowUs()-lockStart;
         if(phases)phases->inputKey=lockCost;
         // The keyed waits can consume the remaining budget. Never submit
@@ -247,41 +272,46 @@ struct Interop {
         auto abandonUntouched=[&]{
             Us start=phases?nowUs():0;
             if(!cached)a.unlock(0);
-            b.unlock(0);
+            if(!cachedB)b.unlock(0);
             if(phases){phases->inputRelease=nowUs()-start;phases->inputCopies=0;}
-            s.count([&](Metrics& m){m.keyIn.add(lockCost/1e3);m.inputAvoided+=cached?1:2;++m.inputAbortBeforeCopy;});
+            s.count([&](Metrics& m){m.keyIn.add(lockCost/1e3);m.inputAvoided+=cachedB?2:(cached?1:2);++m.inputAbortBeforeCopy;});
         };
         if(!fresh(beforeCopy)){abandonUntouched();return false;}
         CopyTiming copyTiming;
-        bool copied=false;
-        Us copyStart=0;
-        {
-            ContextGuard guard(mt.get(),copyTiming);
-            // The context lock itself can stall behind capture or Present.
-            // Only check the clock, publication and stop here; never take a
-            // session mutex or wait for a keyed mutex/GPU while holding it.
-            if(copyBudget(guard.entered,job.deadline,beforeCopy)&&pub.accepts(id)&&s.running()&&s.ticketValid(job.epoch)){
-                if(!cached)g.ctx->CopyResource(a.tex.get(),job.a->tex.get());
-                g.ctx->CopyResource(b.tex.get(),job.b->tex.get());
-                copyStart=guard.entered;
-                copied=true;
+        bool copied=cachedB;
+        Us copyStart=nowUs();
+        auto before=copyStart,flushed=copyStart;
+        if(!cachedB){
+            {
+                ContextGuard guard(mt.get(),copyTiming);
+                // The context lock itself can stall behind capture or Present.
+                // Only check the clock, publication and stop here; never take a
+                // session mutex or wait for a keyed mutex/GPU while holding it.
+                if(copyBudget(guard.entered,job.deadline,beforeCopy)&&pub.accepts(id)&&s.running()&&s.ticketValid(job.epoch)){
+                    if(!cached)g.ctx->CopyResource(a.tex.get(),job.a->tex.get());
+                    g.ctx->CopyResource(b.tex.get(),job.b->tex.get());
+                    copyStart=guard.entered;
+                    copied=true;
+                }
             }
+            if(!copied){
+                if(phases)phases->inputContext=copyTiming.enter;
+                s.count([&](Metrics& m){m.inputContext.add(copyTiming.enter/1000.);});
+                abandonUntouched();return false;
+            }
+            before=nowUs();
+            g.ctx->Flush(); // publish shared writes together before cross-API release
+            flushed=nowUs();
         }
-        if(!copied){
-            if(phases)phases->inputContext=copyTiming.enter;
-            s.count([&](Metrics& m){m.inputContext.add(copyTiming.enter/1000.);});
-            abandonUntouched();return false;
-        }
-        auto before=nowUs();
-        g.ctx->Flush(); // publish shared writes together before cross-API release
-        auto flushed=nowUs();
         if(phases){
             phases->inputContext=copyTiming.enter;
-            phases->inputCopies=cached?1:2;
-            phases->inputCopy=before-copyStart;
-            phases->inputFlush=flushed-before;
+            phases->inputCopies=cachedB?0:(cached?1:2);
+            phases->inputCopy=cachedB?0:(before-copyStart);
+            phases->inputFlush=cachedB?0:(flushed-before);
         }
-        flight.cached=cached;flight.privateA=privateA;flight.reuseCanceled=reuseCanceled;
+        flight.cached=cached;flight.cachedB=cachedB;flight.privateA=privateA;flight.reuseCanceled=reuseCanceled;
+        flight.sharedAValid=sharedAValid;flight.sharedBValid=sharedBValid;
+        flight.slotA=slotA;flight.slotB=slotB;
         flight.key=lockCost;flight.flush=flushed-before;flight.context=copyTiming.enter;
         bool submit=fresh(remaining);
         if(submit&&s.cfg.alpha50&&!flightRing.canAcquire()){
@@ -290,20 +320,22 @@ struct Interop {
         }
         Us releaseStart=phases?nowUs():0;
         if(!cached)a.unlock(submit?1:0);
-        b.unlock(submit?1:0);
+        if(!cachedB)b.unlock(submit?1:0);
         Us releasedInputs=phases?nowUs():0;
         if(phases)phases->inputRelease=releasedInputs-releaseStart;
         if(!submit){
-            // B is fully copied, flushed and released on key 0. If it is
-            // later the exact A of a new pair, keep it instead of reuploading.
-            cache.publishB(id,true);
+            // Keep copied & flushed slots cached for potential exact pair reuse.
+            // GPT-01: never stamp input[slotA] when privateA skipped copying into the shared texture.
+            cache.publishPair(slotA,job.a->frame.id,sharedHitA?cache.slotCanceled[slotA]:true,
+                              slotB,id,true,job.epoch,
+                              sharedAValid,sharedBValid);
             s.count([&](Metrics& m){flight.recordInputs(m);++m.cachedAfterCancel;});
             return false;
         }
         // From here the worker must drain key 1, even after cancellation.
         a.desc.sequence=job.a->frame.id;b.desc.sequence=id;
         vk.begin();
-        Transfer transfer{vk,a,b,output,Keys(cached,privateA)};
+        Transfer transfer{vk,a,b,output,Keys(cached,privateA,cachedB)};
         transfer.barriers(true);
         VkDeviceMemory mem[]={a.mem,b.mem,output.mem};
         auto& keys=transfer.keys;
@@ -359,7 +391,7 @@ struct Interop {
         // A timestamp outside the full submit/wait interval is not trustworthy.
         lastGpuMs=std::isfinite(duration.gpu_ms)&&duration.gpu_ms>0&&
             duration.gpu_ms<=duration.host_ms+0.25?duration.gpu_ms:0;
-        cache.publishB(id,false);
+        cache.publishPair(flight.slotA,flight.inputAId,false,flight.slotB,id,false,job.epoch,flight.sharedAValid,flight.sharedBValid);
         const double completion=vk.fenceMs+(s.cfg.pipeline29?vk.overlapMs:0.);
         const double gpuMs=s.cfg.pipeline29?lastGpuMs:duration.gpu_ms;
         if(flight.hasFlightSlot){
@@ -450,6 +482,16 @@ struct Interop {
             m.downscales+=duration.shrinks;
             m.upscales+=vk.reduced&&!vk.useQwEngine;
             m.work=vk.work;m.activeHalf=vk.activeHalf;
+            if(vk.useQwEngine){
+                m.qwProcW=vk.qwEngine.processingWidth();
+                m.qwProcH=vk.qwEngine.processingHeight();
+                m.qwProcScale=vk.qwEngine.processingScale();
+                m.qwResSwitches=vk.qwEngine.resolutionSwitchCount;
+                m.qwResReason=vk.qwAdaptiveRes.lastReason;
+            }
+            m.backendSwitchReason=recovery.lastSwitchReason;
+            m.backendSwitchesToCompat=recovery.switchToCompatCount;
+            m.backendSwitchesToQw=recovery.switchToQwCount;
             if(vk.reduced&&!vk.useQwEngine){if(vk.activeHalf)++m.halfJobs;else ++m.balancedJobs;}
             if(vk.reduced&&!vk.useQwEngine&&gpuMs>0){
                 m.down.add(duration.down);m.engine.add(duration.core);m.up.add(duration.up);
@@ -485,18 +527,79 @@ struct Interop {
             }
         }
         if(s.cfg.dynamic28)reserve.observe(Us(completion*1000),released);
+        // Alpha 5.2 Rev 2: allow QW Adaptive Resolution to step down before falling back to Compat,
+        // unless the current job timed out / is uncertain or we are already at the lowest tier (0.50x).
+        bool qwSteppedDown=false;
+        const bool missedDeadline=(released>=job.deadline);
+        if(vk.useQwEngine && vk.scale==Scale::adaptive && vk.qwEngine.isAvailable() && !vk.uncertain){
+            const double request=(released-job.enqueued)/1000.,budget=(job.deadline-job.enqueued)/1000.;
+            const size_t prevTier=vk.qwAdaptiveRes.tier;
+            // QW-R5: pass motion_reused so cheap reused synthesis phases do not inflate recovery headroom.
+            if(vk.qwAdaptiveRes.observe(gpuMs,completion,request,budget,delivered,released,duration.motion_reused)){
+                const float nextScale=vk.qwAdaptiveRes.currentScale();
+                if(vk.qwEngine.setProcessingScale(nextScale)){
+                    qwSteppedDown=(vk.qwAdaptiveRes.tier>prevTier);
+                    reserve={};
+                    changedScale=true;
+                    if(qwSteppedDown){
+                        // Give the newly lowered QW resolution a clean dwell window before backend fallback.
+                        recovery.misses=0;
+                        recovery.lastSwitchAtUs=released;
+                        adaptiveDeferredMisses=0;
+                    }
+                    s.count([&](Metrics& m){
+                        ++m.scaleSwitches;
+                        m.qwProcW=vk.qwEngine.processingWidth();
+                        m.qwProcH=vk.qwEngine.processingHeight();
+                        m.qwProcScale=vk.qwEngine.processingScale();
+                        m.qwResSwitches=vk.qwEngine.resolutionSwitchCount;
+                        m.qwResReason=vk.qwAdaptiveRes.lastReason;
+                    });
+                    report("qw_adaptive_scale=",nextScale,
+                           " proc=",vk.qwEngine.processingWidth(),"x",vk.qwEngine.processingHeight(),
+                           " out=",vk.qwEngine.outputWidth(),"x",vk.qwEngine.outputHeight(),
+                           " reason=",vk.qwAdaptiveRes.lastReason,
+                           " fence_ms=",vk.fenceMs," gpu_ms=",gpuMs);
+                }
+            }
+        }
+        // QW-04: never let adaptive resolution indefinitely block Compat fallback.
+        // Only defer when a step-down just occurred OR valid GPU timestamps exist and
+        // consecutive deferred misses remain below kMaxAdaptiveDeferredMisses.
+        bool deferFallbackForAdaptive=false;
+        if(vk.useQwEngine && vk.scale==Scale::adaptive && !vk.uncertain){
+            if(qwSteppedDown){
+                deferFallbackForAdaptive=true;
+                adaptiveDeferredMisses=0;
+            }else if(!missedDeadline){
+                adaptiveDeferredMisses=0;
+            }else if(gpuMs>0.0 && vk.qwAdaptiveRes.canStepDown() &&
+                     adaptiveDeferredMisses<kMaxAdaptiveDeferredMisses){
+                ++adaptiveDeferredMisses;
+                deferFallbackForAdaptive=true;
+            }
+        }
+        const char* fallbackReason=vk.uncertain?"qw_fence_timeout":
+            (gpuMs<=0.0)?"qw_deadlines_invalid_timestamp":
+            vk.qwAdaptiveRes.canStepDown()?"qw_deadlines_deferred_exhausted":
+            "qw_deadlines_exhausted_at_min_scale";
         if(s.cfg.alpha50 && s.cfg.autoBackend && vk.qwEngine.isAvailable() &&
-           s.running() && s.ticketValid(job.epoch) &&
-           recovery.retire(released>=job.deadline,released)){
+           s.running() && s.ticketValid(job.epoch) && !deferFallbackForAdaptive &&
+           recovery.retire(missedDeadline,released,vk.uncertain,fallbackReason)){
             // A missed result cannot publish. Keep both graphs alive until shutdown.
             vk.useQwEngine=false;
             vk.qwEngine.invalidatePair();
             reserve={};
+            adaptiveDeferredMisses=0;
             changedScale=true; // reset the previous backend's cost history
-            report("backend=alpha41 reason=two_deadline_misses retry_after_us=",recovery.retryAt);
+            report("backend=alpha41 reason=",recovery.lastSwitchReason,
+                   " backoff_level=",recovery.backoffLevel,
+                   " retry_after_us=",recovery.retryAt,
+                   " cooldown_us=",recovery.cooldownRemainingUs(released));
             return false;
         }
-        if(vk.useQwEngine||vk.scale!=Scale::adaptive)return delivered;
+        if(vk.useQwEngine)return delivered;
+        if(vk.scale!=Scale::adaptive)return delivered;
         const double request=(released-job.enqueued)/1000.,budget=(job.deadline-job.enqueued)/1000.;
         const bool change=s.cfg.dynamic28?
             vk.load.observeDynamic(gpuMs,completion,request,budget,delivered,released,s.cfg.pipeline29,s.cfg.stability41):

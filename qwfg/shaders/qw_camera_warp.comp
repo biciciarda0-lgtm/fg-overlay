@@ -16,30 +16,41 @@ layout(push_constant) uniform Push {
     uint height;
     float maxCorrectionPx;
     float enabled;
-} pc;
+    float flowUvScaleX;
+    float flowUvScaleY;
+    float flowUvMaxX;
+    float flowUvMaxY;
+    float occUvScaleX;
+    float occUvScaleY;
+    float occUvMaxX;
+    float occUvMaxY;
+    float flowScaleX;
+    float flowScaleY;
+} pc; // 56 bytes
 
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (p.x >= int(pc.width) || p.y >= int(pc.height)) return;
 
-    vec2 invSize = 1.0 / vec2(float(pc.width), float(pc.height));
-    vec2 uv = (vec2(p) + 0.5) * invSize;
-    vec4 flow = texture(uFlow, uv);
-    vec4 oc = texture(uOccConf, uv);
+    vec2 normUv = (vec2(p) + 0.5) / vec2(float(pc.width), float(pc.height));
+    vec2 flowUv = clamp(normUv * vec2(pc.flowUvScaleX, pc.flowUvScaleY), vec2(0.0), vec2(pc.flowUvMaxX, pc.flowUvMaxY));
+    vec2 occUv  = clamp(normUv * vec2(pc.occUvScaleX, pc.occUvScaleY),   vec2(0.0), vec2(pc.occUvMaxX, pc.occUvMaxY));
+    vec4 flow = texture(uFlow, flowUv);
+    vec4 oc = texture(uOccConf, occUv);
 
     // Read GPU-reduced camera motion and scene-cut flag directly from SSBO.
     // Never double-compensate: convexly blend low-confidence background vectors
-    // toward bounded half-res camera motion while preserving HUD and screen borders.
+    // toward bounded proc half-res camera motion while preserving HUD and screen borders.
     if (pc.enabled > 0.5 && camMotion.w > 0.5 && sceneInfo.y < 0.5 && oc.a < 0.5) {
         vec2 camFull = camMotion.xy;
         float mag = length(camFull);
         if (mag > pc.maxCorrectionPx && mag > 1e-4) {
             camFull *= pc.maxCorrectionPx / mag;
         }
-        vec2 camHalf = camFull * 0.5; // uFlow is in half-res pixels
+        vec2 camHalf = camFull / max(vec2(pc.flowScaleX, pc.flowScaleY), vec2(1.0));
 
         // Attenuate near screen boundaries to avoid edge stretching/bleeding.
-        vec2 borderDist = min(uv, 1.0 - uv);
+        vec2 borderDist = min(normUv, 1.0 - normUv);
         float edgeFade = clamp(min(borderDist.x, borderDist.y) / 0.03, 0.0, 1.0);
 
         // Only regularize uncertain/occluded background regions; keep crisp foreground flow intact.

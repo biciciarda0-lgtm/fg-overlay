@@ -14,13 +14,22 @@ layout(std430, set = 0, binding = 5) readonly buffer CameraMotionBuffer {
 };
 
 layout(push_constant) uniform Push {
-    uint width;
-    uint height;
+    uint width;       // full output width
+    uint height;      // full output height
     float phase;      // arbitrary phase t in (0, 1)
-    float flowScale;  // flow pixel scale from flow resolution to full resolution
     uint sceneCut;
+    float flowScaleX; // outWidth / procHalfWidth
+    float flowScaleY; // outHeight / procHalfHeight
     float maxCorrectionPx;
-} pc;
+    float flowUvScaleX;
+    float flowUvScaleY;
+    float flowUvMaxX;
+    float flowUvMaxY;
+    float occUvScaleX;
+    float occUvScaleY;
+    float occUvMaxX;
+    float occUvMaxY;
+} pc; // 60 bytes
 
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
@@ -28,8 +37,10 @@ void main() {
 
     vec2 invSize = 1.0 / vec2(float(pc.width), float(pc.height));
     vec2 uv = (vec2(p) + 0.5) * invSize;
+    vec2 flowUv = clamp(uv * vec2(pc.flowUvScaleX, pc.flowUvScaleY), vec2(0.0), vec2(pc.flowUvMaxX, pc.flowUvMaxY));
+    vec2 occUv  = clamp(uv * vec2(pc.occUvScaleX, pc.occUvScaleY),   vec2(0.0), vec2(pc.occUvMaxX, pc.occUvMaxY));
 
-    vec4 oc = texture(uOccConf, uv);
+    vec4 oc = texture(uOccConf, occUv);
     float conf = oc.r;
     float occA = oc.g;
     float occB = oc.b;
@@ -48,24 +59,13 @@ void main() {
         return;
     }
 
-    vec4 flow = texture(uFlow, uv) * pc.flowScale;
+    vec4 flow = texture(uFlow, flowUv);
+    vec2 scale = vec2(pc.flowScaleX, pc.flowScaleY);
+    vec2 fwdFull = flow.rg * scale;
+    vec2 bwdFull = flow.ba * scale;
 
-    // Phase-dependent, bounded camera compensation for unreliable background/border regions.
-    // Avoids double compensation by convexly blending flow toward camMotion rather than adding.
-    vec2 fwdFull = flow.rg;
-    vec2 bwdFull = flow.ba;
-    if (camMotion.w > 0.5 && conf < 0.70) {
-        vec2 cam = camMotion.xy;
-        float mag = length(cam);
-        if (mag > pc.maxCorrectionPx && mag > 1e-4) {
-            cam *= pc.maxCorrectionPx / mag;
-        }
-        vec2 borderDist = min(uv, 1.0 - uv);
-        float edgeFade = clamp(min(borderDist.x, borderDist.y) / 0.03, 0.0, 1.0);
-        float wCam = camMotion.z * (1.0 - conf) * edgeFade * 0.35;
-        fwdFull = mix(fwdFull, cam, wCam);
-        bwdFull = mix(bwdFull, -cam, wCam);
-    }
+    // AUD-06: camera regularization is applied once in qw_camera_warp.comp with bgAgree
+    // filtering so low-confidence foreground edges are never pulled toward camera motion.
 
     vec2 uvFromA = clamp(uv - fwdFull * pc.phase * invSize, vec2(0.0), vec2(1.0));
     vec2 uvFromB = clamp(uv - bwdFull * (1.0 - pc.phase) * invSize, vec2(0.0), vec2(1.0));

@@ -873,8 +873,10 @@ struct Plan {
         const unsigned maxReq=maxGeneratedForMode(requestedMultiplier);
         unsigned targetGen=std::min(maxReq,budgetMaxGen);
         if(displayPeriod>0){
-            // Fractional credit already gates the first slot. Bound extras even before PLL lock.
-            const unsigned whole=unsigned(span/displayPeriod);
+            // QW-08: bounded 5% display-period tolerance prevents phase flapping from tiny
+            // capture jitter (e.g., 20800 us vs 20833 us at 48 FPS / 144 Hz) without exceeding budget.
+            const Us tol=std::max<Us>(1,displayPeriod/20);
+            const unsigned whole=unsigned((span+tol)/displayPeriod);
             targetGen=std::min(targetGen,whole>1?whole-1:1u);
         }
         if(pll50.locked&&displayPeriod>0){
@@ -891,7 +893,7 @@ struct Plan {
         // Rebuild uniform phases when a higher multiplier cannot fit.
         do {
             schedule50.build(last.id,pending.id,now,lastRealPresent,targetReal,expiry,
-                             minMidGap,draw,targetGen);
+                             minMidGap,draw,targetGen,nullptr,displayPeriod);
             if(schedule50.count==targetGen && schedule50.hasActiveSlot() &&
                (targetGen==1 || schedule50.currentSlot()->safeDeadlineUs-now >
                 decision.estimate+DynamicGpuBudget::kMinSafetyMarginUs)) break;
@@ -1097,8 +1099,64 @@ struct InputCache {
     unsigned front=0;
     Id id=0;
     bool fromCanceled=false;
+    // QW-07: track both shared input slots (A & B) with epoch validation so extra phases
+    // of the same (A, B) pair reuse both textures without redundant D3D copies/flushes.
+    Id slotId[2]{0,0};
+    Id slotEpoch[2]{0,0};
+    bool slotCanceled[2]{false,false};
+
     bool hit(Id a)const{return id!=0&&id==a;}
-    void publishB(Id b,bool canceled){front^=1;id=b;fromCanceled=canceled;}
+    bool hitSlot(unsigned s,Id frameId,Id epoch)const{
+        return s<2&&frameId!=0&&slotId[s]==frameId&&slotEpoch[s]==epoch;
+    }
+    bool hitPair(Id a,Id b,Id epoch)const{
+        return a!=0&&b!=0&&
+               ((hitSlot(0,a,epoch)&&hitSlot(1,b,epoch))||
+                (hitSlot(1,a,epoch)&&hitSlot(0,b,epoch)));
+    }
+    bool slotOf(Id frameId,Id epoch,unsigned& outSlot)const{
+        for(unsigned s=0;s<2;++s){
+            if(hitSlot(s,frameId,epoch)){outSlot=s;return true;}
+        }
+        return false;
+    }
+    void publishSlot(unsigned slot,Id frameId,bool canceled,Id epoch){
+        if(slot>=2)return;
+        slotId[slot]=frameId;
+        slotEpoch[slot]=epoch;
+        slotCanceled[slot]=canceled;
+        front=slot;
+        id=frameId;
+        fromCanceled=canceled;
+    }
+    void invalidateSlot(unsigned slot){
+        if(slot>=2)return;
+        if(id!=0&&slotId[slot]==id){id=0;fromCanceled=false;}
+        slotId[slot]=0;
+        slotEpoch[slot]=0;
+        slotCanceled[slot]=false;
+    }
+    // GPT-01: publishA/publishB booleans ensure a slot is ONLY stamped when the
+    // corresponding shared texture actually contains that source frame ID.
+    void publishPair(unsigned slotA,Id idA,bool cancelA,unsigned slotB,Id idB,bool cancelB,Id epoch,
+                     bool publishA=true,bool publishB=true){
+        if(publishA&&slotA<2){slotId[slotA]=idA;slotEpoch[slotA]=epoch;slotCanceled[slotA]=cancelA;}
+        if(publishB&&slotB<2){
+            slotId[slotB]=idB;slotEpoch[slotB]=epoch;slotCanceled[slotB]=cancelB;
+            front=slotB&1u;
+            id=idB;
+            fromCanceled=cancelB;
+        }
+    }
+    void publishB(Id b,bool canceled,Id epoch=0){
+        const unsigned next=front^1;
+        slotId[next]=b;
+        slotEpoch[next]=epoch;
+        slotCanceled[next]=canceled;
+        front=next;
+        id=b;
+        fromCanceled=canceled;
+    }
 };
 inline bool copyBudget(Us now,Us deadline,Us margin=0){
     return deadline>now && deadline-now>margin;
@@ -1117,8 +1175,8 @@ struct Keys {
     // [A, B, output]. An exact private scaled A is never accessed through
     // the imported image. Omit it from both ownership and key transfers.
     unsigned first;
-    explicit Keys(bool cached,bool privateA=false):
-        acquire{cached?0u:1u,1,0},release{0,0,1},first(privateA?1:0){}
+    explicit Keys(bool cachedA,bool privateA=false,bool cachedB=false):
+        acquire{cachedA?0u:1u,cachedB?0u:1u,0},release{0,0,1},first(privateA?1:0){}
     unsigned count()const{return 3-first;}
 };
 }

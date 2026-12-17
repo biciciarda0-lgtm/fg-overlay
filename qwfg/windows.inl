@@ -135,6 +135,14 @@ struct Metrics {
     CameraWarpFallbackReason cameraWarpFallback=CameraWarpFallbackReason::disabled;
     Average camReduce,camWarp;
     uint64_t camWarpDispatchedCount=0,camWarpFallbackCount=0;
+    // Alpha 5.2 diagnostics
+    uint32_t qwProcW=0,qwProcH=0;
+    float qwProcScale=1.0f;
+    uint64_t qwResSwitches=0;
+    const char* qwResReason="initial_full";
+    const char* backendSwitchReason="initial_qw";
+    uint64_t backendSwitchesToCompat=0,backendSwitchesToQw=0;
+    FrameIntervalStats frameIntervals{};
     Us last=0;
     unsigned hz=0,recommendedCap=0;
 };
@@ -328,7 +336,12 @@ void summary(Session& s,Us start,const char* label){
         " camera_warp_fallback=",cameraWarpFallbackName(m.cameraWarpFallback),
         " cam_reduce_ms=",m.camReduce," cam_warp_ms=",m.camWarp,
         " cam_warp_dispatches=",m.camWarpDispatchedCount," cam_warp_skips=",m.camWarpFallbackCount,
-        " real_age=",m.realAge," mid_age=",m.midAge);
+        " real_age=",m.realAge," mid_age=",m.midAge,
+        " qw_proc=",m.qwProcW,"x",m.qwProcH," qw_scale=",m.qwProcScale,
+        " qw_res_switches=",m.qwResSwitches," qw_res_reason=",m.qwResReason,
+        " backend_reason=",m.backendSwitchReason,
+        " backend_sw_compat=",m.backendSwitchesToCompat," backend_sw_qw=",m.backendSwitchesToQw,
+        " gap_p50_ms=",m.frameIntervals.p50Ms()," gap_p95_ms=",m.frameIntervals.p95Ms()," gap_p99_ms=",m.frameIntervals.p99Ms());
 }
 // Interval deltas, not session averages. The HUD and interval log share the
 // same definitions. These are capture/present rates, never game-engine FPS.
@@ -371,6 +384,13 @@ struct Sample {
     CameraWarpFallbackReason cameraWarpFallback=CameraWarpFallbackReason::disabled;
     double camReduceMs=-1.0,camWarpMs=-1.0;
     uint64_t camWarpDispatchedCount=0,camWarpFallbackCount=0;
+    uint32_t qwProcW=0,qwProcH=0;
+    float qwProcScale=1.0f;
+    uint64_t qwResSwitches=0;
+    const char* qwResReason="initial_full";
+    const char* backendSwitchReason="initial_qw";
+    uint64_t backendSwitchesToCompat=0,backendSwitchesToQw=0;
+    double gapP50Ms=-1.0,gapP95Ms=-1.0,gapP99Ms=-1.0;
     static double mean(const Average& a,const Average& b){
         return a.n>b.n?(a.sum-b.sum)/(a.n-b.n):-1.;
     }
@@ -471,6 +491,14 @@ struct Sample {
         camWarpDispatchedCount=a.camWarpDispatchedCount-b.camWarpDispatchedCount;
         camWarpFallbackCount=a.camWarpFallbackCount-b.camWarpFallbackCount;
         actualGenRatio=real>0?mid/real:0.0;
+        qwProcW=a.qwProcW;qwProcH=a.qwProcH;qwProcScale=a.qwProcScale;
+        qwResSwitches=a.qwResSwitches;qwResReason=a.qwResReason;
+        backendSwitchReason=a.backendSwitchReason;
+        backendSwitchesToCompat=a.backendSwitchesToCompat;
+        backendSwitchesToQw=a.backendSwitchesToQw;
+        gapP50Ms=a.frameIntervals.p50Ms();
+        gapP95Ms=a.frameIntervals.p95Ms();
+        gapP99Ms=a.frameIntervals.p99Ms();
     }
 };
 void intervalLog(const Sample& v,unsigned hud){
@@ -530,6 +558,11 @@ void intervalLog(const Sample& v,unsigned hud){
         " cam_reduce_ms=",v.camReduceMs," cam_warp_ms=",v.camWarpMs,
         " cam_warp_dispatches=",v.camWarpDispatchedCount," cam_warp_skips=",v.camWarpFallbackCount,
         " actual_gen_ratio=",v.actualGenRatio," repeated_frames=",v.repeatedFrames,
+        " qw_proc=",v.qwProcW,"x",v.qwProcH," qw_scale=",v.qwProcScale,
+        " qw_res_switches=",v.qwResSwitches," qw_res_reason=",v.qwResReason,
+        " backend_reason=",v.backendSwitchReason,
+        " backend_sw_compat=",v.backendSwitchesToCompat," backend_sw_qw=",v.backendSwitchesToQw,
+        " gap_p50_ms=",v.gapP50Ms," gap_p95_ms=",v.gapP95Ms," gap_p99_ms=",v.gapP99Ms,
         " logical_copy_mib_s=",v.logicalCopyMiBs," stale_copies_avoided=",v.avoided," canceled_input_reused=",v.reused," hud=",hud);
 }
 unsigned refresh(HMONITOR monitor){

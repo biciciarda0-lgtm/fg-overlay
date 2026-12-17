@@ -116,10 +116,14 @@ struct QwEngineConfig {
     bool experimentalCameraWarp = false; // Disabled by default
     float cameraWarpMaxCorrectionPx = 24.0f;
     float cameraWarpMinConfidence = 0.65f;
-    float sceneCutThreshold = 0.40f;
+    float sceneCutThreshold = 0.40f; // Proven baseline; tune only with real gameplay luma logs (QW-R4)
     float hudDiffThreshold = 0.04f;
     float antiGhostStrength = 0.65f;
-    int motionSearchRadius = 4; // Coarse-to-fine search radius per pyramid level
+    int motionSearchRadius = 4;      // Exhaustive radius at coarsest level (or single-level fallback)
+    int pyramidRefineRadius = 2;     // Local refinement radius at seeded L2/L1 pyramid levels
+    bool usePyramidMotion = true;    // Alpha 5.2 Rev 3: 3-level pyramid (L3 -> L2 -> L1); false = exhaustive L1 fallback
+    bool refineBackwardFlow = true;  // AUD-04: symmetric Gauss-Newton sub-pixel refinement on backward flow
+    bool useGuardedTwoStepFallback = false; // Keep defective 33-candidate mode strictly opt-in off by default
 };
 
 struct QwPairAnalysis {
@@ -139,6 +143,127 @@ struct QwPairAnalysis {
     uint64_t motionReuseCount = 0;
 };
 
+// Alpha 5.2: Real QW Engine adaptive processing resolution controller.
+// Scales only internal feature/pyramid/motion/occlusion passes while keeping
+// output synthesis at full display resolution. Reuses pre-allocated full-res
+// GPU textures via sub-rectangle push constants (zero reallocation on switch).
+struct AdaptiveResolutionControl {
+    static constexpr size_t kTierCount = 5;
+    static constexpr std::array<float, kTierCount> kScales = {1.00f, 0.85f, 0.75f, 0.67f, 0.50f};
+    static constexpr int64_t kMinDwellUs = 2000000;      // 2 s min dwell between switches
+    static constexpr unsigned kCoolToStepUp = 45;        // sustained healthy jobs before step up
+
+    size_t tier = 0; // 0 = 1.00x (full), 4 = 0.50x (half)
+    unsigned hot = 0;
+    unsigned cool = 0;
+    uint32_t missMask = 0;
+    uint32_t tightMask = 0;
+    int64_t lastSwitchAtUs = 0;
+    int64_t lastCompletionUs = 0;
+    uint64_t switchCount = 0;
+    const char* lastReason = "initial_full";
+
+    void reset() { *this = {}; }
+
+    float currentScale() const { return kScales[std::min(tier, kTierCount - 1)]; }
+    bool canStepDown() const { return tier + 1 < kTierCount; }
+
+    static void alignedDimensions(uint32_t outW, uint32_t outH, float scale,
+                                  uint32_t& procW, uint32_t& procH) {
+        const float clamped = std::clamp(scale, 0.50f, 1.00f);
+        auto alignEven = [](uint32_t v, uint32_t maxV) -> uint32_t {
+            const uint32_t floored = std::max<uint32_t>(16u, std::min(maxV, v));
+            const uint32_t even = floored & ~1u;
+            return std::max<uint32_t>(16u, even);
+        };
+        if (clamped >= 0.999f || outW <= 16u || outH <= 16u) {
+            procW = outW;
+            procH = outH;
+            return;
+        }
+        procW = alignEven(static_cast<uint32_t>(std::lround(static_cast<double>(outW) * clamped)), outW);
+        procH = alignEven(static_cast<uint32_t>(std::lround(static_cast<double>(outH) * clamped)), outH);
+    }
+
+    static unsigned popcount16(uint32_t m) {
+        unsigned c = 0;
+        for (unsigned i = 0; i < 16; ++i) c += (m >> i) & 1u;
+        return c;
+    }
+
+    uint64_t prepObservations = 0;
+    uint64_t reusedObservations = 0;
+
+    // Observe a completed QW Engine job. Returns true if processing tier changed.
+    // QW-R5: motionReused=true marks inexpensive synthesis-only phases so they never
+    // inflate recovery headroom (cool counter) ahead of expensive motion prep passes.
+    bool observe(double gpuMs, double fenceMs, double requestMs, double budgetMs,
+                 bool delivered, int64_t endUs, bool motionReused = false) {
+        if (endUs <= 0) return false;
+        if (!lastCompletionUs || endUs <= lastCompletionUs || endUs - lastCompletionUs > 1500000) {
+            missMask = tightMask = 0;
+            hot = cool = 0;
+        }
+        lastCompletionUs = endUs;
+
+        const bool valid = std::isfinite(gpuMs) && gpuMs > 0.0 &&
+                           std::isfinite(fenceMs) && fenceMs >= 0.0 &&
+                           std::isfinite(requestMs) && requestMs > 0.0 &&
+                           std::isfinite(budgetMs) && budgetMs > 0.0;
+        if (!valid) return false;
+        if (motionReused) ++reusedObservations;
+        else ++prepObservations;
+
+        const bool late = requestMs >= budgetMs;
+        const bool pressure = (gpuMs >= budgetMs * 0.30 || fenceMs >= budgetMs * 0.50);
+        const bool tight = delivered && pressure && requestMs >= budgetMs * 0.72;
+        missMask = ((missMask << 1) | static_cast<uint32_t>((late && pressure) ? 1u : 0u)) & 0xFFFFu;
+        tightMask = ((tightMask << 1) | static_cast<uint32_t>(tight ? 1u : 0u)) & 0xFFFFu;
+        hot = popcount16(tightMask);
+
+        const bool inDwell = (lastSwitchAtUs > 0 && endUs > lastSwitchAtUs &&
+                              (endUs - lastSwitchAtUs) < kMinDwellUs);
+
+        if (tier + 1 < kTierCount) {
+            const bool needDown = (popcount16(missMask) >= 2 || hot >= 6);
+            if (needDown && !inDwell) {
+                ++tier;
+                missMask = tightMask = 0;
+                hot = cool = 0;
+                lastSwitchAtUs = endUs;
+                ++switchCount;
+                lastReason = (late && pressure) ? "qw_gpu_deadlines" : "qw_tight_budget";
+                return true;
+            }
+        }
+
+        if (tier > 0) {
+            const float nextScale = kScales[tier - 1];
+            const float curScale = kScales[tier];
+            const double extraRatio = std::max(0.0, (double(nextScale) * nextScale) / (double(curScale) * curScale) - 1.0);
+            const double projected = requestMs + gpuMs * extraRatio;
+            if (late || pressure || projected >= budgetMs * 0.65) {
+                cool = 0;
+            } else if (delivered && !motionReused && projected < budgetMs * 0.52) {
+                // Only expensive motion-prep jobs earn recovery credit toward a higher scale.
+                ++cool;
+            } else if (!motionReused && cool > 0) {
+                cool -= std::min(2u, cool);
+            }
+            if (cool >= kCoolToStepUp && !inDwell) {
+                --tier;
+                missMask = tightMask = 0;
+                hot = cool = 0;
+                lastSwitchAtUs = endUs;
+                ++switchCount;
+                lastReason = "qw_recovered_headroom";
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
 struct QwPhaseSynthesisStats {
     float phase = 0.5f;
     bool usedCameraWarp = false;
@@ -155,6 +280,10 @@ struct QwEngineCpuReference {
     uint32_t height = 0;
     uint32_t halfW = 0;
     uint32_t halfH = 0;
+    uint32_t quarterW = 0;
+    uint32_t quarterH = 0;
+    uint32_t eighthW = 0;
+    uint32_t eighthH = 0;
     QwEngineConfig cfg{};
 
     struct FeaturePixel {
@@ -182,6 +311,12 @@ struct QwEngineCpuReference {
     std::vector<FeaturePixel> featB;
     std::vector<FeaturePixel> halfA;
     std::vector<FeaturePixel> halfB;
+    std::vector<FeaturePixel> quarterA;
+    std::vector<FeaturePixel> quarterB;
+    std::vector<FeaturePixel> eighthA;
+    std::vector<FeaturePixel> eighthB;
+    std::vector<FlowPixel> flowEighth;
+    std::vector<FlowPixel> flowQuarter;
     std::vector<FlowPixel> flowHalf;
     std::vector<OccPixel> occFull;
     QwPairAnalysis analysis{};
@@ -220,12 +355,24 @@ struct QwEngineCpuReference {
         height = h;
         halfW = std::max(1u, w / 2);
         halfH = std::max(1u, h / 2);
+        quarterW = std::max(1u, halfW / 2);
+        quarterH = std::max(1u, halfH / 2);
+        eighthW = std::max(1u, quarterW / 2);
+        eighthH = std::max(1u, quarterH / 2);
         const size_t n = size_t(w) * h;
         const size_t nh = size_t(halfW) * halfH;
+        const size_t nq = size_t(quarterW) * quarterH;
+        const size_t ne = size_t(eighthW) * eighthH;
         featA.assign(n, {});
         featB.assign(n, {});
         halfA.assign(nh, {});
         halfB.assign(nh, {});
+        quarterA.assign(nq, {});
+        quarterB.assign(nq, {});
+        eighthA.assign(ne, {});
+        eighthB.assign(ne, {});
+        flowEighth.assign(ne, {});
+        flowQuarter.assign(nq, {});
         flowHalf.assign(nh, {});
         occFull.assign(n, {});
         analysis = {};
@@ -342,48 +489,169 @@ struct QwEngineCpuReference {
             }
         }
 
-        // Stage 3: Bidirectional motion estimation on half-res features.
-        auto blockSadHalf = [&](const std::vector<FeaturePixel>& f1, int x1, int y1,
-                                const std::vector<FeaturePixel>& f2, int x2, int y2) -> float {
+        // Stage 2b: Build quarter (L2) and eighth (L3) feature pyramid levels.
+        auto downsample2x = [](const std::vector<FeaturePixel>& srcFeat, uint32_t sw, uint32_t sh,
+                               std::vector<FeaturePixel>& dstFeat, uint32_t dw, uint32_t dh) {
+            for (uint32_t y = 0; y < dh; ++y) {
+                for (uint32_t x = 0; x < dw; ++x) {
+                    const uint32_t sx = std::min(sw - 1, x * 2);
+                    const uint32_t sy = std::min(sh - 1, y * 2);
+                    const uint32_t sx1 = std::min(sw - 1, sx + 1);
+                    const uint32_t sy1 = std::min(sh - 1, sy + 1);
+                    const auto& p0 = srcFeat[size_t(sy) * sw + sx];
+                    const auto& p1 = srcFeat[size_t(sy) * sw + sx1];
+                    const auto& p2 = srcFeat[size_t(sy1) * sw + sx];
+                    const auto& p3 = srcFeat[size_t(sy1) * sw + sx1];
+                    dstFeat[size_t(y) * dw + x] = {
+                        0.25f * (p0.y + p1.y + p2.y + p3.y),
+                        0.25f * (p0.gx + p1.gx + p2.gx + p3.gx),
+                        0.25f * (p0.gy + p1.gy + p2.gy + p3.gy),
+                        std::max({p0.hud, p1.hud, p2.hud, p3.hud})
+                    };
+                }
+            }
+        };
+        downsample2x(halfA, halfW, halfH, quarterA, quarterW, quarterH);
+        downsample2x(halfB, halfW, halfH, quarterB, quarterW, quarterH);
+        downsample2x(quarterA, quarterW, quarterH, eighthA, eighthW, eighthH);
+        downsample2x(quarterB, quarterW, quarterH, eighthB, eighthW, eighthH);
+
+        // Stage 3: Bidirectional motion estimation (3-level pyramid or single-level exhaustive fallback).
+        auto blockSadLevel = [](const std::vector<FeaturePixel>& f1, const std::vector<FeaturePixel>& f2,
+                                uint32_t lw, uint32_t lh, int x1, int y1, int x2, int y2) -> float {
             float err = 0.0f;
             for (int dy = -1; dy <= 1; ++dy) {
                 for (int dx = -1; dx <= 1; ++dx) {
-                    const int ax = std::clamp(x1 + dx, 0, static_cast<int>(halfW) - 1);
-                    const int ay = std::clamp(y1 + dy, 0, static_cast<int>(halfH) - 1);
-                    const int bx = std::clamp(x2 + dx, 0, static_cast<int>(halfW) - 1);
-                    const int by = std::clamp(y2 + dy, 0, static_cast<int>(halfH) - 1);
-                    const auto& pa = f1[size_t(ay) * halfW + ax];
-                    const auto& pb = f2[size_t(by) * halfW + bx];
+                    const int ax = std::clamp(x1 + dx, 0, static_cast<int>(lw) - 1);
+                    const int ay = std::clamp(y1 + dy, 0, static_cast<int>(lh) - 1);
+                    const int bx = std::clamp(x2 + dx, 0, static_cast<int>(lw) - 1);
+                    const int by = std::clamp(y2 + dy, 0, static_cast<int>(lh) - 1);
+                    const auto& pa = f1[size_t(ay) * lw + ax];
+                    const auto& pb = f2[size_t(by) * lw + bx];
                     err += std::abs(pa.y - pb.y) + 0.35f * (std::abs(pa.gx - pb.gx) + std::abs(pa.gy - pb.gy));
                 }
             }
             return err;
         };
 
-        const int r = cfg.motionSearchRadius;
-        for (uint32_t y = 0; y < halfH; ++y) {
-            for (uint32_t x = 0; x < halfW; ++x) {
-                float bestFErr = 1e9f, bestBErr = 1e9f;
-                float fx = 0.0f, fy = 0.0f, bx = 0.0f, by = 0.0f;
-                for (int dy = -r; dy <= r; ++dy) {
-                    for (int dx = -r; dx <= r; ++dx) {
-                        const float reg = 0.0008f * static_cast<float>(dx * dx + dy * dy);
-                        const float ef = blockSadHalf(halfA, int(x), int(y), halfB, int(x) + dx, int(y) + dy) + reg;
-                        if (ef < bestFErr) {
-                            bestFErr = ef;
-                            fx = static_cast<float>(dx);
-                            fy = static_cast<float>(dy);
+        auto searchExhaustive = [&](const std::vector<FeaturePixel>& fA, const std::vector<FeaturePixel>& fB,
+                                    uint32_t lw, uint32_t lh, int r, std::vector<FlowPixel>& outFlow,
+                                    bool twoStepOptIn) {
+            outFlow.assign(size_t(lw) * lh, {});
+            for (uint32_t y = 0; y < lh; ++y) {
+                for (uint32_t x = 0; x < lw; ++x) {
+                    float bestFErr = 1e9f, bestBErr = 1e9f;
+                    int bfx = 0, bfy = 0, bbx = 0, bby = 0;
+                    if (twoStepOptIn && r >= 2) {
+                        for (int dy = -r; dy <= r; dy += 2) {
+                            for (int dx = -r; dx <= r; dx += 2) {
+                                const float reg = 0.0008f * static_cast<float>(dx * dx + dy * dy);
+                                const float ef = blockSadLevel(fA, fB, lw, lh, int(x), int(y), int(x) + dx, int(y) + dy) + reg;
+                                if (ef < bestFErr) { bestFErr = ef; bfx = dx; bfy = dy; }
+                                const float eb = blockSadLevel(fB, fA, lw, lh, int(x), int(y), int(x) + dx, int(y) + dy) + reg;
+                                if (eb < bestBErr) { bestBErr = eb; bbx = dx; bby = dy; }
+                            }
                         }
-                        const float eb = blockSadHalf(halfB, int(x), int(y), halfA, int(x) + dx, int(y) + dy) + reg;
-                        if (eb < bestBErr) {
-                            bestBErr = eb;
-                            bx = static_cast<float>(dx);
-                            by = static_cast<float>(dy);
+                        const int cfx = bfx, cfy = bfy, cbx = bbx, cby = bby;
+                        for (int j = -1; j <= 1; ++j) {
+                            for (int i = -1; i <= 1; ++i) {
+                                if (i == 0 && j == 0) continue;
+                                const int dfx = std::clamp(cfx + i, -r, r);
+                                const int dfy = std::clamp(cfy + j, -r, r);
+                                if (dfx != cfx || dfy != cfy) {
+                                    const float ef = blockSadLevel(fA, fB, lw, lh, int(x), int(y), int(x) + dfx, int(y) + dfy) + 0.0008f * float(dfx * dfx + dfy * dfy);
+                                    if (ef < bestFErr) { bestFErr = ef; bfx = dfx; bfy = dfy; }
+                                }
+                                const int dbx = std::clamp(cbx + i, -r, r);
+                                const int dby = std::clamp(cby + j, -r, r);
+                                if (dbx != cbx || dby != cby) {
+                                    const float eb = blockSadLevel(fB, fA, lw, lh, int(x), int(y), int(x) + dbx, int(y) + dby) + 0.0008f * float(dbx * dbx + dby * dby);
+                                    if (eb < bestBErr) { bestBErr = eb; bbx = dbx; bby = dby; }
+                                }
+                            }
+                        }
+                    } else {
+                        for (int dy = -r; dy <= r; ++dy) {
+                            for (int dx = -r; dx <= r; ++dx) {
+                                const float reg = 0.0008f * static_cast<float>(dx * dx + dy * dy);
+                                const float ef = blockSadLevel(fA, fB, lw, lh, int(x), int(y), int(x) + dx, int(y) + dy) + reg;
+                                if (ef < bestFErr) { bestFErr = ef; bfx = dx; bfy = dy; }
+                                const float eb = blockSadLevel(fB, fA, lw, lh, int(x), int(y), int(x) + dx, int(y) + dy) + reg;
+                                if (eb < bestBErr) { bestBErr = eb; bbx = dx; bby = dy; }
+                            }
                         }
                     }
+                    outFlow[size_t(y) * lw + x] = {float(bfx), float(bfy), float(bbx), float(bby)};
                 }
-                flowHalf[size_t(y) * halfW + x] = {fx, fy, bx, by};
             }
+        };
+
+        auto searchSeeded = [&](const std::vector<FeaturePixel>& fA, const std::vector<FeaturePixel>& fB,
+                                uint32_t lw, uint32_t lh,
+                                const std::vector<FlowPixel>& coarse, uint32_t cw, uint32_t ch,
+                                int r, int maxS, std::vector<FlowPixel>& outFlow) {
+            outFlow.assign(size_t(lw) * lh, {});
+            for (uint32_t y = 0; y < lh; ++y) {
+                const uint32_t cy = std::min(ch - 1, y / 2);
+                for (uint32_t x = 0; x < lw; ++x) {
+                    const uint32_t cx = std::min(cw - 1, x / 2);
+                    const auto& cf = coarse[size_t(cy) * cw + cx];
+                    const int sfx = std::clamp(int(std::lround(cf.fx * 2.0f)), -maxS, maxS);
+                    const int sfy = std::clamp(int(std::lround(cf.fy * 2.0f)), -maxS, maxS);
+                    const int sbx = std::clamp(int(std::lround(cf.bx * 2.0f)), -maxS, maxS);
+                    const int sby = std::clamp(int(std::lround(cf.by * 2.0f)), -maxS, maxS);
+
+                    int bfx = 0, bfy = 0, bbx = 0, bby = 0;
+                    float bestFErr = blockSadLevel(fA, fB, lw, lh, int(x), int(y), int(x), int(y));
+                    float bestBErr = blockSadLevel(fB, fA, lw, lh, int(x), int(y), int(x), int(y));
+
+                    auto testF = [&](int dfx, int dfy) {
+                        dfx = std::clamp(dfx, -maxS, maxS);
+                        dfy = std::clamp(dfy, -maxS, maxS);
+                        if (dfx == 0 && dfy == 0) return;
+                        const float ef = blockSadLevel(fA, fB, lw, lh, int(x), int(y), int(x) + dfx, int(y) + dfy)
+                                         + 0.0006f * float(dfx * dfx + dfy * dfy);
+                        if (ef < bestFErr) { bestFErr = ef; bfx = dfx; bfy = dfy; }
+                    };
+                    auto testB = [&](int dbx, int dby) {
+                        dbx = std::clamp(dbx, -maxS, maxS);
+                        dby = std::clamp(dby, -maxS, maxS);
+                        if (dbx == 0 && dby == 0) return;
+                        const float eb = blockSadLevel(fB, fA, lw, lh, int(x), int(y), int(x) + dbx, int(y) + dby)
+                                         + 0.0006f * float(dbx * dbx + dby * dby);
+                        if (eb < bestBErr) { bestBErr = eb; bbx = dbx; bby = dby; }
+                    };
+
+                    // 1. Refine around upsampled coarse seed (tracks large displacements cleanly).
+                    for (int dy = -r; dy <= r; ++dy) {
+                        for (int dx = -r; dx <= r; ++dx) {
+                            testF(sfx + dx, sfy + dy);
+                            testB(sbx + dx, sby + dy);
+                        }
+                    }
+                    // 2. Compete against a local neighborhood around (0,0) so fine/4px textures
+                    //    that aliased at coarser levels never get trapped by a bad coarse seed.
+                    const int rLocal = 3;
+                    for (int dy = -rLocal; dy <= rLocal; ++dy) {
+                        for (int dx = -rLocal; dx <= rLocal; ++dx) {
+                            if (dx == 0 && dy == 0) continue;
+                            if (std::abs(dx - sfx) > r || std::abs(dy - sfy) > r) testF(dx, dy);
+                            if (std::abs(dx - sbx) > r || std::abs(dy - sby) > r) testB(dx, dy);
+                        }
+                    }
+                    outFlow[size_t(y) * lw + x] = {float(bfx), float(bfy), float(bbx), float(bby)};
+                }
+            }
+        };
+
+        const int rCoarse = std::clamp(cfg.motionSearchRadius, 0, 4);
+        const int rRefine = std::clamp(cfg.pyramidRefineRadius, 1, 3);
+        if (cfg.usePyramidMotion && eighthW >= 2 && eighthH >= 2) {
+            searchExhaustive(eighthA, eighthB, eighthW, eighthH, rCoarse, flowEighth, false);
+            searchSeeded(quarterA, quarterB, quarterW, quarterH, flowEighth, eighthW, eighthH, rRefine, 16, flowQuarter);
+            searchSeeded(halfA, halfB, halfW, halfH, flowQuarter, quarterW, quarterH, rRefine, 32, flowHalf);
+        } else {
+            searchExhaustive(halfA, halfB, halfW, halfH, rCoarse, flowHalf, cfg.useGuardedTwoStepFallback);
         }
 
         // Stage 4: Motion refinement (3x3 luma-bilateral smooth).
@@ -397,7 +665,7 @@ struct QwEngineCpuReference {
                         const int nx = std::clamp(int(x) + dx, 0, static_cast<int>(halfW) - 1);
                         const int ny = std::clamp(int(y) + dy, 0, static_cast<int>(halfH) - 1);
                         const float nyVal = halfA[size_t(ny) * halfW + nx].y;
-                        const float w = std::exp(-std::abs(nyVal - cy) * 18.0f);
+                        const float w = std::exp(-std::abs(nyVal - cy) * 18.0f) * (dx == 0 && dy == 0 ? 1.5f : 1.0f);
                         const auto& fl = flowHalf[size_t(ny) * halfW + nx];
                         sfx += w * fl.fx; sfy += w * fl.fy;
                         sbx += w * fl.bx; sby += w * fl.by;

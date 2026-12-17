@@ -142,10 +142,19 @@ public:
     uint64_t motionReuseHits = 0;
     uint64_t synthesisPasses = 0;
     uint64_t camReducePasses = 0;
+    uint64_t resolutionSwitchCount = 0;
 
     ~QwVulkanEngine() { shutdown(); }
 
     bool isAvailable() const noexcept { return initialized_; }
+    uint32_t outputWidth() const noexcept { return width_; }
+    uint32_t outputHeight() const noexcept { return height_; }
+    uint32_t processingWidth() const noexcept { return procWidth_; }
+    uint32_t processingHeight() const noexcept { return procHeight_; }
+    float processingScale() const noexcept { return procScale_; }
+    uint32_t currentTileCount() const noexcept { return tileCount_; }
+    uint32_t allocatedTileCount() const noexcept { return allocatedTileCount_; }
+    uint64_t sceneCutReducePasses = 0;
 
     bool initialize(VkPhysicalDevice phys, VkDevice dev,
                     PFN_vkGetDeviceProcAddr gdpa,
@@ -196,12 +205,12 @@ public:
         const uint32_t ssboCounts[kStageCount] = {0, 0, 0, 0, 0, 1, 2, 1, 1, 0};
 
         std::array<VkDescriptorPoolSize, 3> poolSizes{{
-            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 40},
-            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 18},
-            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8}
+            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 64},
+            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 32},
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 10}
         }};
         VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        dpci.maxSets = kStageCount + 4;
+        dpci.maxSets = kStageCount + 12;
         dpci.poolSizeCount = 3;
         dpci.pPoolSizes = poolSizes.data();
         if (vk_.createDescriptorPool(device_, &dpci, nullptr, &descPool_) != VK_SUCCESS) {
@@ -247,7 +256,7 @@ public:
                 return false;
             }
 
-            VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 32};
+            VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 64};
             VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
             plci.setLayoutCount = 1;
             plci.pSetLayouts = &setLayouts_[s];
@@ -282,11 +291,20 @@ public:
             }
         }
 
-        VkDescriptorSetAllocateInfo dsaiB{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-        dsaiB.descriptorPool = descPool_;
-        dsaiB.descriptorSetCount = 1;
-        dsaiB.pSetLayouts = &setLayouts_[1];
-        if (vk_.allocateDescriptorSets(device_, &dsaiB, &descSetPyramidB_) != VK_SUCCESS) {
+        auto allocExtraSet = [&](uint32_t stageIdx, VkDescriptorSet& outSet) -> bool {
+            VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+            ai.descriptorPool = descPool_;
+            ai.descriptorSetCount = 1;
+            ai.pSetLayouts = &setLayouts_[stageIdx];
+            return vk_.allocateDescriptorSets(device_, &ai, &outSet) == VK_SUCCESS;
+        };
+        if (!allocExtraSet(1, descSetPyramidB_) ||
+            !allocExtraSet(1, descSetPyramidQtrA_) ||
+            !allocExtraSet(1, descSetPyramidQtrB_) ||
+            !allocExtraSet(1, descSetPyramidEighthA_) ||
+            !allocExtraSet(1, descSetPyramidEighthB_) ||
+            !allocExtraSet(2, descSetMotionEighth_) ||
+            !allocExtraSet(2, descSetMotionQtr_)) {
             shutdown();
             return false;
         }
@@ -304,21 +322,35 @@ public:
         height_ = h;
         halfW_ = std::max(1u, w / 2);
         halfH_ = std::max(1u, h / 2);
-        tileGroupsX_ = (halfW_ + 15) / 16;
-        tileGroupsY_ = (halfH_ + 15) / 16;
-        tileCount_ = std::max(1u, tileGroupsX_ * tileGroupsY_);
+        quarterW_ = std::max(1u, halfW_ / 2);
+        quarterH_ = std::max(1u, halfH_ / 2);
+        eighthW_ = std::max(1u, quarterW_ / 2);
+        eighthH_ = std::max(1u, quarterH_ / 2);
+        // AUD-01 / QW-06: always allocate tileStatsBuf_ for full 1.00x output tile count
+        // so scaling up after a low-scale resize can never write out of bounds on GPU.
+        maxTileGroupsX_ = (halfW_ + 15) / 16;
+        maxTileGroupsY_ = (halfH_ + 15) / 16;
+        allocatedTileCount_ = std::max(1u, maxTileGroupsX_ * maxTileGroupsY_);
+        updateProcessingDims(procScale_);
+        cachedCamWarpZeroed_ = false;
 
         const VkImageUsageFlags rwUsage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
         bool ok = createImage(featA_, width_, height_, VK_FORMAT_R16G16B16A16_SFLOAT, rwUsage) &&
                   createImage(featB_, width_, height_, VK_FORMAT_R16G16B16A16_SFLOAT, rwUsage) &&
                   createImage(halfA_, halfW_, halfH_, VK_FORMAT_R16G16B16A16_SFLOAT, rwUsage) &&
                   createImage(halfB_, halfW_, halfH_, VK_FORMAT_R16G16B16A16_SFLOAT, rwUsage) &&
+                  createImage(quarterA_, quarterW_, quarterH_, VK_FORMAT_R16G16B16A16_SFLOAT, rwUsage) &&
+                  createImage(quarterB_, quarterW_, quarterH_, VK_FORMAT_R16G16B16A16_SFLOAT, rwUsage) &&
+                  createImage(eighthA_, eighthW_, eighthH_, VK_FORMAT_R16G16B16A16_SFLOAT, rwUsage) &&
+                  createImage(eighthB_, eighthW_, eighthH_, VK_FORMAT_R16G16B16A16_SFLOAT, rwUsage) &&
+                  createImage(flowEighth_, eighthW_, eighthH_, VK_FORMAT_R16G16B16A16_SFLOAT, rwUsage) &&
+                  createImage(flowQuarter_, quarterW_, quarterH_, VK_FORMAT_R16G16B16A16_SFLOAT, rwUsage) &&
                   createImage(flowRaw_, halfW_, halfH_, VK_FORMAT_R16G16B16A16_SFLOAT, rwUsage) &&
                   createImage(flowRefined_, halfW_, halfH_, VK_FORMAT_R16G16B16A16_SFLOAT, rwUsage) &&
                   createImage(flowWarped_, halfW_, halfH_, VK_FORMAT_R16G16B16A16_SFLOAT, rwUsage) &&
                   createImage(occConf_, width_, height_, VK_FORMAT_R16G16B16A16_SFLOAT, rwUsage) &&
                   createImage(synthImg_, width_, height_, VK_FORMAT_R8G8B8A8_UNORM, rwUsage) &&
-                  createBuffer(tileStatsBuf_, VkDeviceSize(tileCount_) * 32) &&
+                  createBuffer(tileStatsBuf_, VkDeviceSize(allocatedTileCount_) * 32) &&
                   createBuffer(camMotionBuf_, 64);
         if (!ok) {
             destroyImagesAndBuffers();
@@ -326,6 +358,27 @@ public:
         }
         cachedPairAId = cachedPairBId = 0;
         pairPrepared = false;
+        return true;
+    }
+
+    // Alpha 5.2: Update active internal processing resolution WITHOUT reallocating
+    // GPU images or buffers. Invalidates incompatible cached motion pairs safely.
+    bool setProcessingScale(float scale) {
+        if (!initialized_ || width_ == 0 || height_ == 0) return false;
+        const float clamped = std::clamp(scale, 0.50f, 1.00f);
+        uint32_t newW = width_, newH = height_;
+        AdaptiveResolutionControl::alignedDimensions(width_, height_, clamped, newW, newH);
+        const bool changed = (newW != procWidth_ || newH != procHeight_);
+        procScale_ = clamped;
+        if (!changed) return false;
+        invalidatePair();
+        updateProcessingDims(clamped);
+        if (tileCount_ > allocatedTileCount_) {
+            // Defensive invariant check (AUD-01 / QW-06): never allow out-of-bounds tile reduction.
+            updateProcessingDims(procScale_);
+            return false;
+        }
+        ++resolutionSwitchCount;
         return true;
     }
 
@@ -367,18 +420,50 @@ public:
             invalidatePair();
         }
 
-        std::array<VkImageMemoryBarrier, 7> initBarriers{};
-        GpuImage* targets[7] = {&featA_, &featB_, &halfA_, &halfB_, &flowRaw_, &flowRefined_, &occConf_};
-        for (size_t i = 0; i < 7; ++i) {
-            initBarriers[i] = barrier(*targets[i], VK_IMAGE_LAYOUT_GENERAL);
+        const bool usePyramid = config.usePyramidMotion && procEighthW_ >= 2 && procEighthH_ >= 2;
+        if (usePyramid) {
+            std::array<VkImageMemoryBarrier, 13> initBarriers{};
+            GpuImage* targets[13] = {
+                &featA_, &featB_, &halfA_, &halfB_,
+                &quarterA_, &quarterB_, &eighthA_, &eighthB_,
+                &flowEighth_, &flowQuarter_, &flowRaw_, &flowRefined_, &occConf_
+            };
+            for (size_t i = 0; i < 13; ++i) {
+                initBarriers[i] = barrier(*targets[i], VK_IMAGE_LAYOUT_GENERAL);
+            }
+            vk_.cmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                   0, 0, nullptr, 0, nullptr, 13, initBarriers.data());
+        } else {
+            std::array<VkImageMemoryBarrier, 7> initBarriers{};
+            GpuImage* targets[7] = {&featA_, &featB_, &halfA_, &halfB_, &flowRaw_, &flowRefined_, &occConf_};
+            for (size_t i = 0; i < 7; ++i) {
+                initBarriers[i] = barrier(*targets[i], VK_IMAGE_LAYOUT_GENERAL);
+            }
+            vk_.cmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                   0, 0, nullptr, 0, nullptr, 7, initBarriers.data());
         }
-        vk_.cmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                               0, 0, nullptr, 0, nullptr, 7, initBarriers.data());
 
-        // Stage 0: Prepare
+        const float featUvSX = float(procWidth_) / float(width_);
+        const float featUvSY = float(procHeight_) / float(height_);
+        const float featUvMX = (float(procWidth_) - 0.5f) / float(width_);
+        const float featUvMY = (float(procHeight_) - 0.5f) / float(height_);
+        const float flowUvSX = float(procHalfW_) / float(halfW_);
+        const float flowUvSY = float(procHalfH_) / float(halfH_);
+        const float flowUvMX = (float(procHalfW_) - 0.5f) / float(halfW_);
+        const float flowUvMY = (float(procHalfH_) - 0.5f) / float(halfH_);
+        const float qtrUvSX = float(procQuarterW_) / float(std::max(1u, quarterW_));
+        const float qtrUvSY = float(procQuarterH_) / float(std::max(1u, quarterH_));
+        const float qtrUvMX = (float(procQuarterW_) - 0.5f) / float(std::max(1u, quarterW_));
+        const float qtrUvMY = (float(procQuarterH_) - 0.5f) / float(std::max(1u, quarterH_));
+        const float eigUvSX = float(procEighthW_) / float(std::max(1u, eighthW_));
+        const float eigUvSY = float(procEighthH_) / float(std::max(1u, eighthH_));
+        const float eigUvMX = (float(procEighthW_) - 0.5f) / float(std::max(1u, eighthW_));
+        const float eigUvMY = (float(procEighthH_) - 0.5f) / float(std::max(1u, eighthH_));
+
+        // Stage 0: Prepare (reads full-res external inputs, writes procWidth_ x procHeight_)
         bindSet(0, {viewA, viewB}, {featA_.view, featB_.view}, {});
-        struct { uint32_t w, h; float hud, pad; } p0{width_, height_, config.hudDiffThreshold, 0.0f};
-        dispatchStage(cmd, 0, width_, height_, &p0, sizeof(p0));
+        struct { uint32_t w, h; float hud, pad; } p0{procWidth_, procHeight_, config.hudDiffThreshold, 0.0f};
+        dispatchStage(cmd, 0, procWidth_, procHeight_, &p0, sizeof(p0));
 
         VkImageMemoryBarrier bFeat[2] = {
             barrier(featA_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
@@ -387,12 +472,14 @@ public:
         vk_.cmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                0, 0, nullptr, 0, nullptr, 2, bFeat);
 
-        // Stage 1: Pyramid downsample A & B using separate descriptor sets (no update hazard)
-        struct { uint32_t w, h; } p1{halfW_, halfH_};
+        // Stage 1: Pyramid L1 downsample (feat -> half)
+        struct { uint32_t w, h; float uvSX, uvSY, uvMX, uvMY; } p1Half{
+            procHalfW_, procHalfH_, featUvSX, featUvSY, featUvMX, featUvMY
+        };
         bindSetTo(descSets_[1], {featA_.view}, {halfA_.view}, {});
-        dispatchStageWithSet(cmd, 1, descSets_[1], halfW_, halfH_, &p1, sizeof(p1));
+        dispatchStageWithSet(cmd, 1, descSets_[1], procHalfW_, procHalfH_, &p1Half, sizeof(p1Half));
         bindSetTo(descSetPyramidB_, {featB_.view}, {halfB_.view}, {});
-        dispatchStageWithSet(cmd, 1, descSetPyramidB_, halfW_, halfH_, &p1, sizeof(p1));
+        dispatchStageWithSet(cmd, 1, descSetPyramidB_, procHalfW_, procHalfH_, &p1Half, sizeof(p1Half));
 
         VkImageMemoryBarrier bHalf[2] = {
             barrier(halfA_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
@@ -401,18 +488,100 @@ public:
         vk_.cmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                0, 0, nullptr, 0, nullptr, 2, bHalf);
 
-        // Stage 2: Bidirectional motion estimation
-        bindSet(2, {halfA_.view, halfB_.view, halfA_.view}, {flowRaw_.view}, {});
-        struct { uint32_t w, h; int32_t r; uint32_t hasCoarse; } p2{halfW_, halfH_, config.motionSearchRadius, 0u};
-        dispatchStage(cmd, 2, halfW_, halfH_, &p2, sizeof(p2));
+        struct MotionPush {
+            uint32_t w, h;
+            int32_t r;
+            uint32_t searchMode;
+            uint32_t useCoarse;
+            float coarseUvSX, coarseUvSY, coarseUvMX, coarseUvMY;
+            float maxSearchPx;
+        };
+        static_assert(sizeof(MotionPush) == 40, "MotionPush must match qw_motion_est.comp");
+
+        if (usePyramid) {
+            // Stage 1b: Pyramid L2 downsample (half -> quarter)
+            struct { uint32_t w, h; float uvSX, uvSY, uvMX, uvMY; } p1Qtr{
+                procQuarterW_, procQuarterH_, flowUvSX, flowUvSY, flowUvMX, flowUvMY
+            };
+            bindSetTo(descSetPyramidQtrA_, {halfA_.view}, {quarterA_.view}, {});
+            dispatchStageWithSet(cmd, 1, descSetPyramidQtrA_, procQuarterW_, procQuarterH_, &p1Qtr, sizeof(p1Qtr));
+            bindSetTo(descSetPyramidQtrB_, {halfB_.view}, {quarterB_.view}, {});
+            dispatchStageWithSet(cmd, 1, descSetPyramidQtrB_, procQuarterW_, procQuarterH_, &p1Qtr, sizeof(p1Qtr));
+
+            VkImageMemoryBarrier bQtr[2] = {
+                barrier(quarterA_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+                barrier(quarterB_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+            };
+            vk_.cmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                   0, 0, nullptr, 0, nullptr, 2, bQtr);
+
+            // Stage 1c: Pyramid L3 downsample (quarter -> eighth)
+            struct { uint32_t w, h; float uvSX, uvSY, uvMX, uvMY; } p1Eig{
+                procEighthW_, procEighthH_, qtrUvSX, qtrUvSY, qtrUvMX, qtrUvMY
+            };
+            bindSetTo(descSetPyramidEighthA_, {quarterA_.view}, {eighthA_.view}, {});
+            dispatchStageWithSet(cmd, 1, descSetPyramidEighthA_, procEighthW_, procEighthH_, &p1Eig, sizeof(p1Eig));
+            bindSetTo(descSetPyramidEighthB_, {quarterB_.view}, {eighthB_.view}, {});
+            dispatchStageWithSet(cmd, 1, descSetPyramidEighthB_, procEighthW_, procEighthH_, &p1Eig, sizeof(p1Eig));
+
+            VkImageMemoryBarrier bEig[2] = {
+                barrier(eighthA_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+                barrier(eighthB_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+            };
+            vk_.cmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                   0, 0, nullptr, 0, nullptr, 2, bEig);
+
+            // Stage 2a: Exhaustive coarse search at L3 (1/8 proc res -> +-32 full-res px reach)
+            bindSetTo(descSetMotionEighth_, {eighthA_.view, eighthB_.view, eighthA_.view}, {flowEighth_.view}, {});
+            MotionPush p2Eig{procEighthW_, procEighthH_, std::clamp(config.motionSearchRadius, 0, 4), 0u, 0u,
+                             0.0f, 0.0f, 0.0f, 0.0f, 8.0f};
+            dispatchStageWithSet(cmd, 2, descSetMotionEighth_, procEighthW_, procEighthH_, &p2Eig, sizeof(p2Eig));
+
+            VkImageMemoryBarrier bFlowEig = barrier(flowEighth_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            vk_.cmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                   0, 0, nullptr, 0, nullptr, 1, &bFlowEig);
+
+            // Stage 2b: Seeded local refinement at L2 (1/4 proc res)
+            bindSetTo(descSetMotionQtr_, {quarterA_.view, quarterB_.view, flowEighth_.view}, {flowQuarter_.view}, {});
+            MotionPush p2Qtr{procQuarterW_, procQuarterH_, std::clamp(config.pyramidRefineRadius, 1, 3), 2u, 1u,
+                             eigUvSX, eigUvSY, eigUvMX, eigUvMY, 16.0f};
+            dispatchStageWithSet(cmd, 2, descSetMotionQtr_, procQuarterW_, procQuarterH_, &p2Qtr, sizeof(p2Qtr));
+
+            VkImageMemoryBarrier bFlowQtr = barrier(flowQuarter_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            vk_.cmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                   0, 0, nullptr, 0, nullptr, 1, &bFlowQtr);
+
+            // Stage 2c: Seeded local refinement at L1 (1/2 proc res)
+            bindSet(2, {halfA_.view, halfB_.view, flowQuarter_.view}, {flowRaw_.view}, {});
+            MotionPush p2Half{procHalfW_, procHalfH_, std::clamp(config.pyramidRefineRadius, 1, 3), 2u, 1u,
+                              qtrUvSX, qtrUvSY, qtrUvMX, qtrUvMY, 32.0f};
+            dispatchStage(cmd, 2, procHalfW_, procHalfH_, &p2Half, sizeof(p2Half));
+        } else {
+            // Safe single-level exhaustive fallback (searchMode=0u, 81 candidates; 33-cand only if explicitly opted in).
+            bindSet(2, {halfA_.view, halfB_.view, halfA_.view}, {flowRaw_.view}, {});
+            MotionPush p2{procHalfW_, procHalfH_, std::clamp(config.motionSearchRadius, 0, 4),
+                          config.useGuardedTwoStepFallback ? 1u : 0u, 0u,
+                          0.0f, 0.0f, 0.0f, 0.0f, 8.0f};
+            dispatchStage(cmd, 2, procHalfW_, procHalfH_, &p2, sizeof(p2));
+        }
 
         VkImageMemoryBarrier bFlowRaw = barrier(flowRaw_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         vk_.cmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                0, 0, nullptr, 0, nullptr, 1, &bFlowRaw);
 
-        // Stage 3: Motion refinement
+        // Stage 3: Motion refinement (bilateral smooth + QW-10 gradScale=2.0 + AUD-04 bidirectional Gauss-Newton)
         bindSet(3, {halfA_.view, halfB_.view, flowRaw_.view}, {flowRefined_.view}, {});
-        dispatchStage(cmd, 3, halfW_, halfH_, &p1, sizeof(p1));
+        struct {
+            uint32_t w, h;
+            float uvSX, uvSY, uvMX, uvMY;
+            uint32_t refineBwd;
+            float gradScale;
+        } p3{
+            procHalfW_, procHalfH_, flowUvSX, flowUvSY, flowUvMX, flowUvMY,
+            config.refineBackwardFlow ? 1u : 0u, 2.0f
+        };
+        static_assert(sizeof(p3) == 32, "p3 must match qw_motion_refine.comp");
+        dispatchStage(cmd, 3, procHalfW_, procHalfH_, &p3, sizeof(p3));
 
         VkImageMemoryBarrier bFlowRef = barrier(flowRefined_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         vk_.cmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -420,8 +589,16 @@ public:
 
         // Stage 4: Occlusion & confidence
         bindSet(4, {featA_.view, featB_.view, flowRefined_.view}, {occConf_.view}, {});
-        struct { uint32_t w, h; } p4{width_, height_};
-        dispatchStage(cmd, 4, width_, height_, &p4, sizeof(p4));
+        struct {
+            uint32_t w, h;
+            float featSX, featSY, featMX, featMY;
+            float flowSX, flowSY, flowMX, flowMY;
+        } p4{
+            procWidth_, procHeight_,
+            featUvSX, featUvSY, featUvMX, featUvMY,
+            flowUvSX, flowUvSY, flowUvMX, flowUvMY
+        };
+        dispatchStage(cmd, 4, procWidth_, procHeight_, &p4, sizeof(p4));
 
         VkImageMemoryBarrier bOcc = barrier(occConf_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         VkImageMemoryBarrier bw[2] = {bOcc, {}};
@@ -450,10 +627,31 @@ public:
         vk_.cmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                0, 0, nullptr, 0, nullptr, 1, &bSynth);
 
-        // Stage 8: Arbitrary-phase synthesis + phase-dependent bounded camera compensation
+        const float flowScaleX = float(width_) / float(std::max(1u, procHalfW_));
+        const float flowScaleY = float(height_) / float(std::max(1u, procHalfH_));
+        const float subUvSX = float(procHalfW_) / float(std::max(1u, halfW_));
+        const float subUvSY = float(procHalfH_) / float(std::max(1u, halfH_));
+        const float subUvMX = (float(procHalfW_) - 0.5f) / float(std::max(1u, halfW_));
+        const float subUvMY = (float(procHalfH_) - 0.5f) / float(std::max(1u, halfH_));
+        const float occUvSX = float(procWidth_) / float(std::max(1u, width_));
+        const float occUvSY = float(procHeight_) / float(std::max(1u, height_));
+        const float occUvMX = (float(procWidth_) - 0.5f) / float(std::max(1u, width_));
+        const float occUvMY = (float(procHeight_) - 0.5f) / float(std::max(1u, height_));
+
+        // Stage 8: Arbitrary-phase synthesis at FULL output resolution + anisotropic flow scaling
         bindSet(8, {viewA, viewB, lastCameraWarpDispatched ? flowWarped_.view : flowRefined_.view, occConf_.view}, {synthImg_.view}, {camMotionBuf_.buffer});
-        struct { uint32_t w, h; float phase, flowScale; uint32_t sceneCut; float maxCorr; } p8{
-            width_, height_, std::clamp(phase, 0.01f, 0.99f), 2.0f, sceneCut ? 1u : 0u, config.cameraWarpMaxCorrectionPx
+        struct {
+            uint32_t w, h;
+            float phase;
+            uint32_t sceneCut;
+            float flowScaleX, flowScaleY, maxCorr;
+            float flowSX, flowSY, flowMX, flowMY;
+            float occSX, occSY, occMX, occMY;
+        } p8{
+            width_, height_, std::clamp(phase, 0.01f, 0.99f), sceneCut ? 1u : 0u,
+            flowScaleX, flowScaleY, config.cameraWarpMaxCorrectionPx,
+            subUvSX, subUvSY, subUvMX, subUvMY,
+            occUvSX, occUvSY, occUvMX, occUvMY
         };
         dispatchStage(cmd, 8, width_, height_, &p8, sizeof(p8));
 
@@ -463,8 +661,13 @@ public:
 
         // Stage 9: Anti-ghosting reconstruction into caller-owned dstView (already GENERAL)
         bindSet(9, {synthImg_.view, viewA, viewB, occConf_.view}, {dstView}, {});
-        struct { uint32_t w, h; float phase, clampStrength; } p9{
-            width_, height_, p8.phase, config.antiGhostStrength
+        struct {
+            uint32_t w, h;
+            float phase, clampStrength;
+            float occSX, occSY, occMX, occMY;
+        } p9{
+            width_, height_, p8.phase, config.antiGhostStrength,
+            occUvSX, occUvSY, occUvMX, occUvMY
         };
         dispatchStage(cmd, 9, width_, height_, &p9, sizeof(p9));
         ++synthesisPasses;
@@ -474,6 +677,7 @@ public:
     void invalidatePair() {
         cachedPairAId = cachedPairBId = 0;
         pairPrepared = false;
+        cachedCamWarpZeroed_ = false;
     }
 
     void shutdown() {
@@ -489,6 +693,12 @@ public:
                 descSets_[s] = VK_NULL_HANDLE;
             }
             descSetPyramidB_ = VK_NULL_HANDLE;
+            descSetPyramidQtrA_ = VK_NULL_HANDLE;
+            descSetPyramidQtrB_ = VK_NULL_HANDLE;
+            descSetPyramidEighthA_ = VK_NULL_HANDLE;
+            descSetPyramidEighthB_ = VK_NULL_HANDLE;
+            descSetMotionEighth_ = VK_NULL_HANDLE;
+            descSetMotionQtr_ = VK_NULL_HANDLE;
             if (descPool_ && vk_.destroyDescriptorPool) vk_.destroyDescriptorPool(device_, descPool_, nullptr);
             if (sampler_ && vk_.destroySampler) vk_.destroySampler(device_, sampler_, nullptr);
             descPool_ = VK_NULL_HANDLE;
@@ -500,7 +710,10 @@ public:
         initialized_ = false;
         pairPrepared = false;
         cachedPairAId = cachedPairBId = 0;
-        width_ = height_ = 0;
+        width_ = height_ = halfW_ = halfH_ = quarterW_ = quarterH_ = eighthW_ = eighthH_ = 0;
+        procWidth_ = procHeight_ = procHalfW_ = procHalfH_ = procQuarterW_ = procQuarterH_ = procEighthW_ = procEighthH_ = 0;
+        allocatedTileCount_ = maxTileGroupsX_ = maxTileGroupsY_ = 0;
+        cachedCamWarpZeroed_ = false;
     }
 
 private:
@@ -509,7 +722,26 @@ private:
     Dispatch vk_{};
     bool initialized_ = false;
     uint32_t width_ = 0, height_ = 0, halfW_ = 0, halfH_ = 0;
+    uint32_t quarterW_ = 0, quarterH_ = 0, eighthW_ = 0, eighthH_ = 0;
+    uint32_t procWidth_ = 0, procHeight_ = 0, procHalfW_ = 0, procHalfH_ = 0;
+    uint32_t procQuarterW_ = 0, procQuarterH_ = 0, procEighthW_ = 0, procEighthH_ = 0;
+    float procScale_ = 1.0f;
+    bool cachedCamWarpZeroed_ = false;
+    uint32_t maxTileGroupsX_ = 0, maxTileGroupsY_ = 0, allocatedTileCount_ = 0;
     uint32_t tileGroupsX_ = 0, tileGroupsY_ = 0, tileCount_ = 0;
+
+    void updateProcessingDims(float scale) {
+        AdaptiveResolutionControl::alignedDimensions(width_, height_, scale, procWidth_, procHeight_);
+        procHalfW_ = std::max(1u, procWidth_ / 2);
+        procHalfH_ = std::max(1u, procHeight_ / 2);
+        procQuarterW_ = std::max(1u, procHalfW_ / 2);
+        procQuarterH_ = std::max(1u, procHalfH_ / 2);
+        procEighthW_ = std::max(1u, procQuarterW_ / 2);
+        procEighthH_ = std::max(1u, procQuarterH_ / 2);
+        tileGroupsX_ = (procHalfW_ + 15) / 16;
+        tileGroupsY_ = (procHalfH_ + 15) / 16;
+        tileCount_ = std::max(1u, tileGroupsX_ * tileGroupsY_);
+    }
 
     VkSampler sampler_ = VK_NULL_HANDLE;
     VkDescriptorPool descPool_ = VK_NULL_HANDLE;
@@ -518,8 +750,16 @@ private:
     std::array<VkPipeline, kStageCount> pipelines_{};
     std::array<VkDescriptorSet, kStageCount> descSets_{};
     VkDescriptorSet descSetPyramidB_ = VK_NULL_HANDLE;
+    VkDescriptorSet descSetPyramidQtrA_ = VK_NULL_HANDLE;
+    VkDescriptorSet descSetPyramidQtrB_ = VK_NULL_HANDLE;
+    VkDescriptorSet descSetPyramidEighthA_ = VK_NULL_HANDLE;
+    VkDescriptorSet descSetPyramidEighthB_ = VK_NULL_HANDLE;
+    VkDescriptorSet descSetMotionEighth_ = VK_NULL_HANDLE;
+    VkDescriptorSet descSetMotionQtr_ = VK_NULL_HANDLE;
 
     GpuImage featA_{}, featB_{}, halfA_{}, halfB_{};
+    GpuImage quarterA_{}, quarterB_{}, eighthA_{}, eighthB_{};
+    GpuImage flowEighth_{}, flowQuarter_{};
     GpuImage flowRaw_{}, flowRefined_{}, flowWarped_{}, occConf_{}, synthImg_{};
     GpuBuffer tileStatsBuf_{}, camMotionBuf_{};
 
@@ -624,6 +864,12 @@ private:
         destroyImage(featB_);
         destroyImage(halfA_);
         destroyImage(halfB_);
+        destroyImage(quarterA_);
+        destroyImage(quarterB_);
+        destroyImage(eighthA_);
+        destroyImage(eighthB_);
+        destroyImage(flowEighth_);
+        destroyImage(flowQuarter_);
         destroyImage(flowRaw_);
         destroyImage(flowRefined_);
         destroyImage(flowWarped_);
@@ -647,10 +893,12 @@ private:
         return b;
     }
 
-    static VkBufferMemoryBarrier bufBarrier(VkBuffer buf, VkAccessFlags srcAccess = VK_ACCESS_SHADER_WRITE_BIT) {
+    static VkBufferMemoryBarrier bufBarrier(VkBuffer buf,
+                                              VkAccessFlags srcAccess = VK_ACCESS_SHADER_WRITE_BIT,
+                                              VkAccessFlags dstAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT) {
         VkBufferMemoryBarrier b{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
         b.srcAccessMask = srcAccess;
-        b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        b.dstAccessMask = dstAccess;
         b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         b.buffer = buf;
@@ -660,15 +908,45 @@ private:
     }
 
     void dispatchCameraWarpStages(VkCommandBuffer cmd, bool runCamWarp, const QwTimestampHook* ts) {
-        if (runCamWarp) {
-            // Stage 5: GPU tile parallel reduction (half-res flow + occ + luma diff)
-            bindSet(5, {flowRefined_.view, occConf_.view, halfA_.view, halfB_.view}, {}, {tileStatsBuf_.buffer});
-            struct { uint32_t hw, hh, gx; float minPixConf; } p5{halfW_, halfH_, tileGroupsX_, 0.60f};
-            dispatchStage(cmd, 5, halfW_, halfH_, &p5, sizeof(p5));
+        const float flowUvSX = float(procHalfW_) / float(std::max(1u, halfW_));
+        const float flowUvSY = float(procHalfH_) / float(std::max(1u, halfH_));
+        const float flowUvMX = (float(procHalfW_) - 0.5f) / float(std::max(1u, halfW_));
+        const float flowUvMY = (float(procHalfH_) - 0.5f) / float(std::max(1u, halfH_));
+        const float occUvSX = float(procWidth_) / float(std::max(1u, width_));
+        const float occUvSY = float(procHeight_) / float(std::max(1u, height_));
+        const float occUvMX = (float(procWidth_) - 0.5f) / float(std::max(1u, width_));
+        const float occUvMY = (float(procHeight_) - 0.5f) / float(std::max(1u, height_));
+        const float flowScaleX = float(width_) / float(std::max(1u, procHalfW_));
+        const float flowScaleY = float(height_) / float(std::max(1u, procHalfH_));
 
-            VkBufferMemoryBarrier bb1 = bufBarrier(tileStatsBuf_.buffer);
+        // AUD-05 / QW-03: run scene-cut luma reduction on every pair even when Camera Warp is OFF.
+        // When runCamWarp == false, minPixConf = -1.0f skips flow/occ reads in qw_cam_reduce.comp
+        // and enabled = 0.0f zeroes camMotion while still writing sceneInfo.xy in qw_cam_finalize.comp.
+        {
+            cachedCamWarpZeroed_ = !runCamWarp;
+            bindSet(5, {flowRefined_.view, occConf_.view, halfA_.view, halfB_.view}, {}, {tileStatsBuf_.buffer});
+            struct {
+                uint32_t hw, hh, gx;
+                float minPixConf;
+                float flowSX, flowSY, flowMX, flowMY;
+                float occSX, occSY, occMX, occMY;
+                float flowScaleX, flowScaleY;
+            } p5{procHalfW_, procHalfH_, tileGroupsX_, runCamWarp ? 0.60f : -1.0f,
+                 flowUvSX, flowUvSY, flowUvMX, flowUvMY,
+                 occUvSX, occUvSY, occUvMX, occUvMY,
+                 flowScaleX, flowScaleY};
+            dispatchStage(cmd, 5, procHalfW_, procHalfH_, &p5, sizeof(p5));
+
+            VkBufferMemoryBarrier bb1 = bufBarrier(tileStatsBuf_.buffer, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
             vk_.cmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                    0, 0, nullptr, 1, &bb1, 0, nullptr);
+
+            // AUD-10: synchronize prior compute reads/writes on camMotionBuf_ before stage 6 writes it.
+            VkBufferMemoryBarrier bbPre6 = bufBarrier(camMotionBuf_.buffer,
+                                                      VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                                                      VK_ACCESS_SHADER_WRITE_BIT);
+            vk_.cmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                   0, 0, nullptr, 1, &bbPre6, 0, nullptr);
 
             // Stage 6: GPU 2-pass IRLS outlier-rejecting finalize + scene-cut detection -> camMotionBuf_
             bindSet(6, {}, {}, {tileStatsBuf_.buffer, camMotionBuf_.buffer});
@@ -677,22 +955,18 @@ private:
                 float minConf, maxCorr, enabled;
                 float sceneCutThreshold;
                 float outlierThresh;
-            } p6{tileCount_, config.cameraWarpMinConfidence, config.cameraWarpMaxCorrectionPx, 1.0f, config.sceneCutThreshold, 2.5f};
+            } p6{tileCount_, config.cameraWarpMinConfidence, config.cameraWarpMaxCorrectionPx,
+                 runCamWarp ? 1.0f : 0.0f, config.sceneCutThreshold, 2.5f};
             vk_.cmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines_[6]);
             vk_.cmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayouts_[6], 0, 1, &descSets_[6], 0, nullptr);
             vk_.cmdPushConstants(cmd, pipeLayouts_[6], VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(p6), &p6);
             vk_.cmdDispatch(cmd, 1, 1, 1);
 
-            VkBufferMemoryBarrier bb2 = bufBarrier(camMotionBuf_.buffer);
+            VkBufferMemoryBarrier bb2 = bufBarrier(camMotionBuf_.buffer, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
             vk_.cmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                    0, 0, nullptr, 1, &bb2, 0, nullptr);
-            ++camReducePasses;
-        } else {
-            // Clear camMotionBuf_ (camMotion + sceneInfo) so qw_camera_warp and qw_synthesize see activeFlag = 0.0
-            vk_.cmdFillBuffer(cmd, camMotionBuf_.buffer, 0, 32, 0u);
-            VkBufferMemoryBarrier bbZero = bufBarrier(camMotionBuf_.buffer, VK_ACCESS_TRANSFER_WRITE_BIT);
-            vk_.cmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                   0, 0, nullptr, 1, &bbZero, 0, nullptr);
+            if (runCamWarp) ++camReducePasses;
+            else ++sceneCutReducePasses;
         }
         if (ts) ts->mark(cmd, 1); // end of camera reduction
 
@@ -702,10 +976,19 @@ private:
         }
         // Stage 7: Camera Warp regularization
         bindSet(7, {flowRefined_.view, occConf_.view}, {flowWarped_.view}, {camMotionBuf_.buffer});
-        struct { uint32_t w, h; float maxCorr, enabled; } p7{
-            halfW_, halfH_, config.cameraWarpMaxCorrectionPx, runCamWarp ? 1.0f : 0.0f
+        struct {
+            uint32_t w, h;
+            float maxCorr, enabled;
+            float flowSX, flowSY, flowMX, flowMY;
+            float occSX, occSY, occMX, occMY;
+            float flowScaleX, flowScaleY;
+        } p7{
+            procHalfW_, procHalfH_, config.cameraWarpMaxCorrectionPx, runCamWarp ? 1.0f : 0.0f,
+            flowUvSX, flowUvSY, flowUvMX, flowUvMY,
+            occUvSX, occUvSY, occUvMX, occUvMY,
+            flowScaleX, flowScaleY
         };
-        dispatchStage(cmd, 7, halfW_, halfH_, &p7, sizeof(p7));
+        dispatchStage(cmd, 7, procHalfW_, procHalfH_, &p7, sizeof(p7));
         if (ts) ts->mark(cmd, 2); // end of camera warp
 
         VkImageMemoryBarrier bFinalFlow = barrier(flowWarped_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);

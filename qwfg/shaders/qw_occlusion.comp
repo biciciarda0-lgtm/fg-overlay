@@ -11,29 +11,48 @@ layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D uOcclusionConf;
 layout(push_constant) uniform Push {
     uint width;
     uint height;
+    float featUvScaleX;
+    float featUvScaleY;
+    float featUvMaxX;
+    float featUvMaxY;
+    float flowUvScaleX;
+    float flowUvScaleY;
+    float flowUvMaxX;
+    float flowUvMaxY;
 } pc;
 
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (p.x >= int(pc.width) || p.y >= int(pc.height)) return;
 
-    vec2 invSize = 1.0 / vec2(float(pc.width), float(pc.height));
-    vec2 uv = (vec2(p) + 0.5) * invSize;
+    vec2 normUv = (vec2(p) + 0.5) / vec2(float(pc.width), float(pc.height));
+    vec2 featScale = vec2(pc.featUvScaleX, pc.featUvScaleY);
+    vec2 featMax = vec2(pc.featUvMaxX, pc.featUvMaxY);
+    vec2 flowScale = vec2(pc.flowUvScaleX, pc.flowUvScaleY);
+    vec2 flowMax = vec2(pc.flowUvMaxX, pc.flowUvMaxY);
 
-    vec4 f = texture(uFlow, uv);
+    vec2 featUv = clamp(normUv * featScale, vec2(0.0), featMax);
+    vec2 flowUv = clamp(normUv * flowScale, vec2(0.0), flowMax);
+    vec2 flowInv = flowScale / max(vec2(float(pc.width), float(pc.height)), vec2(1.0));
+    vec2 featInv = featScale / max(vec2(float(pc.width), float(pc.height)), vec2(1.0));
+
+    vec4 f = texture(uFlow, flowUv);
     vec2 fwd = f.rg;
     vec2 bwd = f.ba;
 
-    vec2 uvB = clamp(uv + fwd * invSize, vec2(0.0), vec2(1.0));
-    vec2 bwdAtB = texture(uFlow, uvB).ba;
+    // QW-05: fwd/bwd are in half-resolution texels; pc.width/pc.height are proc full-res pixels.
+    // Multiply by 2.0 * flowInv so the consistency check samples the true opposite endpoint.
+    vec2 flowUvB = clamp(flowUv + fwd * (2.0 * flowInv), vec2(0.0), flowMax);
+    vec2 bwdAtB = texture(uFlow, flowUvB).ba;
     float fbErr = length(fwd + bwdAtB);
 
-    vec2 uvA = clamp(uv + bwd * invSize, vec2(0.0), vec2(1.0));
-    vec2 fwdAtA = texture(uFlow, uvA).rg;
+    vec2 flowUvA = clamp(flowUv + bwd * (2.0 * flowInv), vec2(0.0), flowMax);
+    vec2 fwdAtA = texture(uFlow, flowUvA).rg;
     float bfErr = length(bwd + fwdAtA);
 
-    vec4 featA = texture(uFeatA, uv);
-    float photoErr = abs(featA.r - texture(uFeatB, uvB).r);
+    vec2 featUvB = clamp(featUv + fwd * (2.0 * featInv), vec2(0.0), featMax);
+    vec4 featA = texture(uFeatA, featUv);
+    float photoErr = abs(featA.r - texture(uFeatB, featUvB).r);
 
     float occA = clamp((fbErr - 1.25) / 3.0, 0.0, 1.0);
     float occB = clamp((bfErr - 1.25) / 3.0, 0.0, 1.0);

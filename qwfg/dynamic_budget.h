@@ -7,25 +7,92 @@
 namespace qw {
 
 // Updated only after retirement. A retry is applied at the next pair boundary.
+// Alpha 5.2 adds evidence-based trip threshold, minimum QW dwell time, bounded
+// exponential backoff on repeated failed probes, and switch reason diagnostics.
 struct BackendRecovery {
+    static constexpr int64_t kBaseCooldownUs = 5000000;   // 5 s base Compat dwell
+    static constexpr int64_t kMaxCooldownUs = 20000000;   // 20 s bounded max Compat dwell
+    static constexpr unsigned kHealthyForProbe = 30;
+    static constexpr unsigned kHealthyToClearBackoff = 30;
+
     int64_t retryAt = 0;
-    unsigned misses = 0, healthy = 0;
+    int64_t lastSwitchAtUs = 0;
+    int64_t minQwDwellUs = 0;        // Configurable min QW dwell before non-fatal fallback
+    unsigned missesToFallback = 2;   // Default 2 keeps legacy contract; Interop sets 3
+    unsigned misses = 0;
+    unsigned healthy = 0;
+    unsigned backoffLevel = 0;       // 0->5s, 1->10s, 2->20s
     bool fallback = false;
-    bool retire(bool missed, int64_t now) {
+    bool probeActive = false;
+
+    const char* lastSwitchReason = "initial_qw";
+    uint64_t switchToCompatCount = 0;
+    uint64_t switchToQwCount = 0;
+    uint64_t probeCount = 0;
+    uint64_t failedProbeCount = 0;
+
+    void reset() {
+        const auto dwell = minQwDwellUs;
+        const auto thresh = missesToFallback;
+        *this = {};
+        minQwDwellUs = dwell;
+        missesToFallback = thresh;
+    }
+
+    int64_t cooldownRemainingUs(int64_t now) const {
+        if (!fallback || now >= retryAt) return 0;
+        return retryAt - now;
+    }
+
+    bool retire(bool missed, int64_t now, bool fatal = false, const char* reason = nullptr) {
         if (fallback) {
-            healthy = missed ? 0 : std::min(30u, healthy + 1);
+            healthy = missed ? 0 : std::min(kHealthyForProbe, healthy + 1);
             return false;
         }
-        misses = missed ? misses + 1 : 0;
-        if (misses < 2) return false;
+        if (missed) {
+            ++misses;
+            healthy = 0;
+        } else {
+            misses = 0;
+            healthy = std::min(kHealthyToClearBackoff, healthy + 1);
+            if (probeActive && healthy >= kHealthyToClearBackoff) {
+                probeActive = false;
+                backoffLevel = 0;
+            }
+            return false;
+        }
+        const bool inDwell = (!fatal && lastSwitchAtUs > 0 && now > lastSwitchAtUs &&
+                              (now - lastSwitchAtUs) < minQwDwellUs);
+        if (!fatal && (misses < std::max(1u, missesToFallback) || inDwell)) {
+            return false;
+        }
+        if (probeActive) {
+            ++failedProbeCount;
+            backoffLevel = std::min(2u, backoffLevel + 1);
+            probeActive = false;
+        }
+        const int64_t cooldown = std::min<int64_t>(kMaxCooldownUs, kBaseCooldownUs << backoffLevel);
         fallback = true;
-        retryAt = now + 5000000;
+        retryAt = now + cooldown;
+        lastSwitchAtUs = now;
         healthy = 0;
+        misses = 0;
+        lastSwitchReason = reason ? reason : (fatal ? "fatal_gpu_error" : "consecutive_deadline_misses");
+        ++switchToCompatCount;
         return true;
     }
+
     bool probe(unsigned slot, int64_t now) {
-        if (!fallback || slot || healthy < 30 || now < retryAt) return false;
-        *this = {};
+        if (!fallback || slot || healthy < kHealthyForProbe || now < retryAt) return false;
+        fallback = false;
+        probeActive = true;
+        retryAt = 0;
+        lastSwitchAtUs = now;
+        misses = 0;
+        healthy = 0;
+        lastSwitchReason = "healthy_compat_probe";
+        ++probeCount;
+        ++switchToQwCount;
         return true;
     }
 };
