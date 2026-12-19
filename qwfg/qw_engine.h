@@ -120,8 +120,10 @@ struct QwEngineConfig {
     float hudDiffThreshold = 0.04f;
     float antiGhostStrength = 0.65f;
     int motionSearchRadius = 4;      // Exhaustive radius at coarsest level (or single-level fallback)
-    int pyramidRefineRadius = 2;     // Local refinement radius at seeded L2/L1 pyramid levels
-    bool usePyramidMotion = true;    // Alpha 5.2 Rev 3: 3-level pyramid (L3 -> L2 -> L1); false = exhaustive L1 fallback
+    int pyramidRefineRadius = 2;     // Local refinement radius at seeded L2/L1 pyramid levels (r=1 when confident)
+    bool usePyramidMotion = true;    // Alpha 5.3: 3-level pyramid (L3 -> L2 -> L1) with static early-out & adaptive refine
+    bool useFixedPixelBudget = true; // Alpha 5.3: cap internal motion-est pixel count instead of pure percentage scaling
+    uint32_t motionPixelBudget = 960u * 540u; // ~518,400 px budget for predictable 1080p/1440p/4K cost
     bool refineBackwardFlow = true;  // AUD-04: symmetric Gauss-Newton sub-pixel refinement on backward flow
     bool useGuardedTwoStepFallback = false; // Keep defective 33-candidate mode strictly opt-in off by default
 };
@@ -148,6 +150,7 @@ struct QwPairAnalysis {
 // output synthesis at full display resolution. Reuses pre-allocated full-res
 // GPU textures via sub-rectangle push constants (zero reallocation on switch).
 struct AdaptiveResolutionControl {
+    static constexpr float kMinScale = 0.25f; // Alpha 5.3 Rev 3: allows 4K -> 960x540 (518,400 px) exact budget
     static constexpr size_t kTierCount = 5;
     static constexpr std::array<float, kTierCount> kScales = {1.00f, 0.85f, 0.75f, 0.67f, 0.50f};
     static constexpr int64_t kMinDwellUs = 2000000;      // 2 s min dwell between switches
@@ -168,21 +171,118 @@ struct AdaptiveResolutionControl {
     float currentScale() const { return kScales[std::min(tier, kTierCount - 1)]; }
     bool canStepDown() const { return tier + 1 < kTierCount; }
 
+    static constexpr uint32_t kMinDim = 16u;
+    static constexpr uint32_t kMinPixelBudget = kMinDim * kMinDim; // 256 px absolute minimum
+
+    struct ProcessingPlan {
+        float requestedScale = 1.0f;
+        float budgetScale = 1.0f;
+        float effectiveScale = 1.0f;
+        float actualScaleX = 1.0f;
+        float actualScaleY = 1.0f;
+        uint32_t procW = 16u;
+        uint32_t procH = 16u;
+    };
+
+    static uint32_t alignEvenDim(uint32_t v, uint32_t maxV) {
+        const uint32_t cap = std::max<uint32_t>(kMinDim, maxV);
+        const uint32_t clamped = std::max<uint32_t>(kMinDim, std::min(cap, v));
+        const uint32_t even = clamped & ~1u;
+        return std::max<uint32_t>(kMinDim, even);
+    }
+
     static void alignedDimensions(uint32_t outW, uint32_t outH, float scale,
                                   uint32_t& procW, uint32_t& procH) {
-        const float clamped = std::clamp(scale, 0.50f, 1.00f);
-        auto alignEven = [](uint32_t v, uint32_t maxV) -> uint32_t {
-            const uint32_t floored = std::max<uint32_t>(16u, std::min(maxV, v));
-            const uint32_t even = floored & ~1u;
-            return std::max<uint32_t>(16u, even);
-        };
-        if (clamped >= 0.999f || outW <= 16u || outH <= 16u) {
+        const float clamped = std::clamp(scale, kMinScale, 1.00f);
+        if (outW <= kMinDim || outH <= kMinDim) {
+            procW = std::max<uint32_t>(1u, outW);
+            procH = std::max<uint32_t>(1u, outH);
+            return;
+        }
+        if (clamped >= 0.999f) {
             procW = outW;
             procH = outH;
             return;
         }
-        procW = alignEven(static_cast<uint32_t>(std::lround(static_cast<double>(outW) * clamped)), outW);
-        procH = alignEven(static_cast<uint32_t>(std::lround(static_cast<double>(outH) * clamped)), outH);
+        procW = alignEvenDim(static_cast<uint32_t>(std::lround(static_cast<double>(outW) * clamped)), outW);
+        procH = alignEvenDim(static_cast<uint32_t>(std::lround(static_cast<double>(outH) * clamped)), outH);
+    }
+
+    // Alpha 5.3: Fixed pixel-budget scale & dimensions for predictable motion-est cost
+    // across 1080p, 1440p, and 4K displays without collapsing output synthesis resolution.
+    static float fixedBudgetScale(uint32_t outW, uint32_t outH, uint32_t pixelBudget) {
+        const double total = double(outW) * double(outH);
+        if (total <= 0.0 || pixelBudget == 0u || total <= double(pixelBudget)) return 1.00f;
+        const uint32_t safeBudget = std::max<uint32_t>(kMinPixelBudget, pixelBudget);
+        return std::clamp(static_cast<float>(std::sqrt(double(safeBudget) / total)), kMinScale, 1.00f);
+    }
+
+    // Alpha 5.3 Rev 4 (M-02): Guarantee even alignment >= 16x16 and procW * procH <= max(256, pixelBudget),
+    // safely handling odd dimensions (e.g., 17 -> 16 instead of 15) and tiny/invalid budgets.
+    static void clampDimsToPixelBudget(uint32_t outW, uint32_t outH, uint32_t pixelBudget,
+                                       uint32_t& procW, uint32_t& procH) {
+        if (pixelBudget == 0u) return;
+        const uint32_t safeBudget = std::max<uint32_t>(kMinPixelBudget, pixelBudget);
+        if (outW >= kMinDim && outH >= kMinDim) {
+            procW = alignEvenDim(procW, outW);
+            procH = alignEvenDim(procH, outH);
+        }
+        if (uint64_t(procW) * uint64_t(procH) <= uint64_t(safeBudget)) return;
+        const double aspect = (outH > 0u) ? (double(outW) / double(outH)) : 16.0 / 9.0;
+        while (uint64_t(procW) * uint64_t(procH) > uint64_t(safeBudget) &&
+               (procW > kMinDim || procH > kMinDim)) {
+            const double curAspect = (procH > 0u) ? (double(procW) / double(procH)) : aspect;
+            if (procW > kMinDim && (procH <= kMinDim || curAspect >= aspect)) {
+                procW = std::max<uint32_t>(kMinDim, (procW - 2u) & ~1u);
+            } else if (procH > kMinDim) {
+                procH = std::max<uint32_t>(kMinDim, (procH - 2u) & ~1u);
+            }
+        }
+    }
+
+    static ProcessingPlan computeProcessingPlan(uint32_t outW, uint32_t outH, float requestedScale,
+                                                bool useFixedPixelBudget, uint32_t pixelBudget) {
+        ProcessingPlan plan{};
+        plan.requestedScale = std::clamp(requestedScale, kMinScale, 1.00f);
+        plan.budgetScale = (useFixedPixelBudget && pixelBudget > 0u)
+            ? fixedBudgetScale(outW, outH, pixelBudget)
+            : 1.00f;
+        plan.effectiveScale = std::min(plan.requestedScale, plan.budgetScale);
+        alignedDimensions(outW, outH, plan.effectiveScale, plan.procW, plan.procH);
+        if (useFixedPixelBudget && pixelBudget > 0u) {
+            clampDimsToPixelBudget(outW, outH, pixelBudget, plan.procW, plan.procH);
+        }
+        plan.actualScaleX = outW > 0u ? static_cast<float>(plan.procW) / static_cast<float>(outW) : 1.0f;
+        plan.actualScaleY = outH > 0u ? static_cast<float>(plan.procH) / static_cast<float>(outH) : 1.0f;
+        return plan;
+    }
+
+    static void fixedBudgetDimensions(uint32_t outW, uint32_t outH, uint32_t pixelBudget,
+                                      uint32_t& procW, uint32_t& procH) {
+        const auto plan = computeProcessingPlan(outW, outH, 1.00f, true, pixelBudget);
+        procW = plan.procW;
+        procH = plan.procH;
+    }
+
+    // Rev 4: True only if stepping down from current tier actually reduces processing dimensions
+    // under the active fixed pixel budget (prevents NO-OP tiers from deferring Compat fallback).
+    bool hasEffectiveLowerTier(uint32_t outW, uint32_t outH, bool useFixedPixelBudget, uint32_t pixelBudget) const {
+        if (tier + 1 >= kTierCount) return false;
+        const auto cur = computeProcessingPlan(outW, outH, currentScale(), useFixedPixelBudget, pixelBudget);
+        for (size_t t = tier + 1; t < kTierCount; ++t) {
+            const auto nxt = computeProcessingPlan(outW, outH, kScales[t], useFixedPixelBudget, pixelBudget);
+            if (nxt.procW < cur.procW || nxt.procH < cur.procH) return true;
+        }
+        return false;
+    }
+
+    static size_t tierForScale(float scale) {
+        size_t best = 0;
+        for (size_t i = 0; i < kTierCount; ++i) {
+            if (kScales[i] <= scale + 0.01f) { best = i; break; }
+            best = i;
+        }
+        return best;
     }
 
     static unsigned popcount16(uint32_t m) {
@@ -193,6 +293,8 @@ struct AdaptiveResolutionControl {
 
     uint64_t prepObservations = 0;
     uint64_t reusedObservations = 0;
+    double lastGpuMs = 0.0;
+    double lastCompletionResidualMs = 0.0; // fenceMs - gpuMs; includes scheduling/CPU/driver/contention (not pure GPU queue wait)
 
     // Observe a completed QW Engine job. Returns true if processing tier changed.
     // QW-R5: motionReused=true marks inexpensive synthesis-only phases so they never
@@ -214,10 +316,18 @@ struct AdaptiveResolutionControl {
         if (motionReused) ++reusedObservations;
         else ++prepObservations;
 
+        // Alpha 5.3 Rev 2: Separate GPU timestamp compute cost from submission-completion residual (fenceMs - gpuMs).
+        // The residual may include driver scheduling, CPU preemption, contention, or timestamp overhead;
+        // do not treat it as definitive pure GPU queue wait.
+        const double completionResidualMs = std::max(0.0, fenceMs - gpuMs);
+        lastGpuMs = gpuMs;
+        lastCompletionResidualMs = completionResidualMs;
         const bool late = requestMs >= budgetMs;
-        const bool pressure = (gpuMs >= budgetMs * 0.30 || fenceMs >= budgetMs * 0.50);
-        const bool tight = delivered && pressure && requestMs >= budgetMs * 0.72;
-        missMask = ((missMask << 1) | static_cast<uint32_t>((late && pressure) ? 1u : 0u)) & 0xFFFFu;
+        const bool gpuHeavy = (gpuMs >= budgetMs * 0.42);
+        const bool gpuMissPressure = (late && gpuMs >= budgetMs * 0.28);
+        const bool pressure = gpuHeavy || gpuMissPressure;
+        const bool tight = delivered && gpuHeavy && requestMs >= budgetMs * 0.78;
+        missMask = ((missMask << 1) | static_cast<uint32_t>(gpuMissPressure ? 1u : 0u)) & 0xFFFFu;
         tightMask = ((tightMask << 1) | static_cast<uint32_t>(tight ? 1u : 0u)) & 0xFFFFu;
         hot = popcount16(tightMask);
 
@@ -225,14 +335,14 @@ struct AdaptiveResolutionControl {
                               (endUs - lastSwitchAtUs) < kMinDwellUs);
 
         if (tier + 1 < kTierCount) {
-            const bool needDown = (popcount16(missMask) >= 2 || hot >= 6);
+            const bool needDown = (popcount16(missMask) >= 3 || hot >= 8);
             if (needDown && !inDwell) {
                 ++tier;
                 missMask = tightMask = 0;
                 hot = cool = 0;
                 lastSwitchAtUs = endUs;
                 ++switchCount;
-                lastReason = (late && pressure) ? "qw_gpu_deadlines" : "qw_tight_budget";
+                lastReason = gpuMissPressure ? "qw_gpu_deadlines" : "qw_gpu_compute_pressure";
                 return true;
             }
         }
@@ -241,14 +351,16 @@ struct AdaptiveResolutionControl {
             const float nextScale = kScales[tier - 1];
             const float curScale = kScales[tier];
             const double extraRatio = std::max(0.0, (double(nextScale) * nextScale) / (double(curScale) * curScale) - 1.0);
-            const double projected = requestMs + gpuMs * extraRatio;
-            if (late || pressure || projected >= budgetMs * 0.65) {
+            // Project compute cost separately from queue wait so step-up is realistic and reversible.
+            const double projectedGpu = gpuMs * (1.0 + extraRatio);
+            const double projectedTotal = requestMs + gpuMs * extraRatio;
+            if (late || gpuHeavy || projectedGpu >= budgetMs * 0.42 || projectedTotal >= budgetMs * 0.80) {
                 cool = 0;
-            } else if (delivered && !motionReused && projected < budgetMs * 0.52) {
+            } else if (delivered && !motionReused && projectedGpu < budgetMs * 0.34 && projectedTotal < budgetMs * 0.68) {
                 // Only expensive motion-prep jobs earn recovery credit toward a higher scale.
                 ++cool;
             } else if (!motionReused && cool > 0) {
-                cool -= std::min(2u, cool);
+                cool -= std::min(1u, cool);
             }
             if (cool >= kCoolToStepUp && !inDwell) {
                 --tier;

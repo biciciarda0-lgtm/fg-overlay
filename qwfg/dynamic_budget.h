@@ -30,6 +30,23 @@ struct BackendRecovery {
     uint64_t switchToQwCount = 0;
     uint64_t probeCount = 0;
     uint64_t failedProbeCount = 0;
+    uint64_t blockedProbeCount = 0;
+    // Alpha 5.3: remembered QW GPU compute cost to block blind probes that would thrash back to Compat.
+    int64_t lastQwGpuUs = 0;
+    int64_t lastQwQueueUs = 0;
+    int64_t lastQwBudgetUs = 0;
+
+    void recordQwCost(int64_t gpuUs, int64_t queueUs, int64_t budgetUs) {
+        if (gpuUs > 0) lastQwGpuUs = lastQwGpuUs ? (lastQwGpuUs * 3 + gpuUs) / 4 : gpuUs;
+        if (queueUs >= 0) lastQwQueueUs = lastQwQueueUs ? (lastQwQueueUs * 3 + queueUs) / 4 : queueUs;
+        if (budgetUs > 0) lastQwBudgetUs = budgetUs;
+    }
+
+    bool probeCostFits(int64_t currentBudgetUs) const {
+        if (lastQwGpuUs <= 0 || currentBudgetUs <= 0) return true;
+        // Require QW's own measured GPU compute time (+15% safety) to fit within 70% of current budget.
+        return (lastQwGpuUs * 115 / 100) <= (currentBudgetUs * 70 / 100);
+    }
 
     void reset() {
         const auto dwell = minQwDwellUs;
@@ -82,8 +99,15 @@ struct BackendRecovery {
         return true;
     }
 
-    bool probe(unsigned slot, int64_t now) {
+    bool probe(unsigned slot, int64_t now, int64_t currentBudgetUs = 0) {
         if (!fallback || slot || healthy < kHealthyForProbe || now < retryAt) return false;
+        if (currentBudgetUs > 0 && !probeCostFits(currentBudgetUs)) {
+            // Defer probe cleanly instead of thrashing from Compat (~76% gen) back into overloaded QW (~47% gen).
+            retryAt = now + kBaseCooldownUs;
+            lastSwitchReason = "qw_probe_blocked_by_cost";
+            ++blockedProbeCount;
+            return false;
+        }
         fallback = false;
         probeActive = true;
         retryAt = 0;

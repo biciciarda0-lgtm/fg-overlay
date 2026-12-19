@@ -28,7 +28,7 @@ int main(){
     check(!p.acceptsCapture());check(p.action(t+p.lifetime(),0)==Kind::expired);
     check(p.acceptsCapture());
     // Package A checks
-    for(Us stall:{50000,120000,200000}){
+    for(Us stall:{adaptiveMaxSpan,Us(200000)}){
         Source src(72,true,true);src.uncapped=true;
         check(src.accept(t,t-5000)==Source::Take::frame);
         check(src.accept(t+stall+1,t+stall+1)==Source::Take::frame&&src.jumped);

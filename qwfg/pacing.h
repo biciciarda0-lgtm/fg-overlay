@@ -58,8 +58,8 @@ inline Us wgcUs(Us ticks){return ticks/10;}
 // A conservative host-side midpoint spacing guard, not a scanout clock.
 // Half a display period leaves normal X2 cadence unchanged.
 constexpr Us minPresentGap(unsigned hz){return hz?period(hz)/2:0;}
-inline Us maxAge(Us step){return std::max<Us>(50000,2*step);}
-constexpr Us adaptiveMaxSpan=50000; // no interpolation across stalls below 20 Hz
+inline Us maxAge(Us step){return std::max<Us>(50000,2*step);} // Alpha 5.3 Rev 2: stale-frame age stays separate from 120ms source cadence limit
+constexpr Us adaptiveMaxSpan=120000; // Alpha 5.3: supports 10-120 FPS (~8.3 Hz floor); real stalls caught by interrupted/jumped
 constexpr Us adaptiveRetry=1000000; // at most one overload probe per second
 constexpr Us transientRetry=250000; // first unqualified excursion
 constexpr Us stableRetry=100000; // one early probe after a proven cheap run
@@ -843,7 +843,18 @@ struct Plan {
         const Us pllSpan=(pll50.locked&&pll50.safeIntervalUs()>0)?std::min(span,pll50.safeIntervalUs()):span;
         const Us capSpan=((alpha50&&displayPeriod>0)||(priority40&&pllSpan<refreshSpan*9/10))?
             (pllSpan-std::max<Us>(draw+300,pllSpan/8)):std::min(pllSpan*3/4,step);
-        const Us limit=pending.arrival+capSpan;
+        // Alpha 5.3: Cap excessive real-frame hold when the source span is larger than needed
+        // for the requested generated slots (cuts 30 FPS / 20 FPS real_age latency).
+        const unsigned reqGen=std::max(1u,maxGeneratedForMode(requestedMultiplier));
+        // Alpha 5.3 Rev 4: Keep equal-interval spacing proportional to requested multiplier
+        // instead of hard-capping hold to 14 ms (avoids asymmetric cadence at 20-30 FPS).
+        const Us evenSlotHold=(span*Us(reqGen))/Us(reqGen+1u);
+        const Us minSlotsHold=displayPeriod>0
+            ? std::max(evenSlotHold,displayPeriod*Us(reqGen)+draw+minMidGap)
+            : evenSlotHold;
+        const Us lowLatencyHold=std::max<Us>(minSlotsHold,std::min<Us>(capSpan,14000));
+        const Us effectiveCap=(alpha50&&span>20000)?std::min(capSpan,lowLatencyHold):capSpan;
+        const Us limit=pending.arrival+effectiveCap;
         targetReal=std::max(pending.source,std::min({targetReal,limit,expiry-minMidGap}));
         if(guardFloor>0){
             const Us guarded=std::max(pending.source,pending.arrival+guardFloor-draw);

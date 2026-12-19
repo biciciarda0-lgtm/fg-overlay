@@ -222,7 +222,7 @@ void adaptiveReplay(){
         p.result(Kind::real,Draw::ok,priorEnd);
     }
     VERIFY(generated+pacingSkipped==149&&pacingSkipped<=2);
-    raw+=100000;
+    raw+=150000;
     VERIFY(s.accept(raw,raw-2000)==Source::Take::frame&&s.jumped);
     VERIFY(p.take({s.serial,raw,raw-2000},raw-1800,true)==Admission::cadence&&p.skip==Skip::sequence);
     p.result(Kind::real,Draw::ok,p.realDue);

@@ -103,7 +103,7 @@ int main() {
     std::cout << "=== " << QWFG_VERSION_STR << " Regression Suite ===" << std::endl;
 
     // 1. Version identity check
-    check(std::string(QWFG_VERSION_STR).find("Alpha 5.2 Revision") != std::string::npos, "version string must identify Alpha 5.2 Revision");
+    check(std::string(QWFG_VERSION_STR).find("Alpha 5.") != std::string::npos, "version string must identify Alpha 5.x");
 
     // 2. Motion accuracy table: pyramid vs exhaustive (81) vs guarded 33-cand across H/V/D and beyond +-8 px
     struct Case { const char* name; int dx; int dy; int kind; }; // kind: 0=noise4, 1=noise8, 2=sine

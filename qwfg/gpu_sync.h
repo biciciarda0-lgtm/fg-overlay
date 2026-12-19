@@ -143,6 +143,19 @@ struct BoundedFlightRing {
         return true;
     }
 
+    // Release a slot acquired before vkQueueSubmit when a pre-submit error prevents
+    // GPU submission. Never quarantines the ring since the GPU never owned the work.
+    bool releaseUnused(unsigned slotIdx, uint64_t frameId, uint64_t epoch) {
+        if (slotIdx >= Capacity) return false;
+        auto& s = slots[slotIdx];
+        if (!s.resourceOwnedByGpu || s.frameId != frameId || s.epoch != epoch) return false;
+        if (s.state != FenceRetirementState::submitted) return false;
+        s = {};
+        if (inFlight > 0) --inFlight;
+        if (head == (slotIdx + 1) % Capacity && inFlight == 0) head = slotIdx;
+        return true;
+    }
+
     void resetIfIdle() {
         if (inFlight == 0 && !quarantined) {
             for (auto& s : slots) s = {};

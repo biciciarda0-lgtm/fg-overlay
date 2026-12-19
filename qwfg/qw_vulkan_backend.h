@@ -149,11 +149,19 @@ public:
     bool isAvailable() const noexcept { return initialized_; }
     uint32_t outputWidth() const noexcept { return width_; }
     uint32_t outputHeight() const noexcept { return height_; }
+    uint32_t allocatedWidth() const noexcept { return allocW_; }
+    uint32_t allocatedHeight() const noexcept { return allocH_; }
     uint32_t processingWidth() const noexcept { return procWidth_; }
     uint32_t processingHeight() const noexcept { return procHeight_; }
+    float requestedScale() const noexcept { return requestedScale_; }
+    float budgetScale() const noexcept { return budgetScale_; }
     float processingScale() const noexcept { return procScale_; }
+    float actualScaleX() const noexcept { return actualScaleX_; }
+    float actualScaleY() const noexcept { return actualScaleY_; }
     uint32_t currentTileCount() const noexcept { return tileCount_; }
     uint32_t allocatedTileCount() const noexcept { return allocatedTileCount_; }
+    uint64_t descriptorUpdateCount = 0;
+    uint64_t descriptorCacheHits = 0;
     uint64_t sceneCutReducePasses = 0;
 
     bool initialize(VkPhysicalDevice phys, VkDevice dev,
@@ -320,23 +328,31 @@ public:
         destroyImagesAndBuffers();
         width_ = w;
         height_ = h;
-        halfW_ = std::max(1u, w / 2);
-        halfH_ = std::max(1u, h / 2);
+        // Alpha 5.3 Rev 4 (M-05): Size internal motion/feature/pyramid/occlusion images to the
+        // maximum achievable processing dimensions (budget-capped when useFixedPixelBudget is on),
+        // keeping synthImg_ at full output resolution. Eliminates wasted 4K/1440p/1080p VRAM.
+        const auto maxPlan = AdaptiveResolutionControl::computeProcessingPlan(
+            w, h, 1.00f, config.useFixedPixelBudget, config.motionPixelBudget);
+        allocW_ = std::max(16u, maxPlan.procW);
+        allocH_ = std::max(16u, maxPlan.procH);
+        halfW_ = std::max(1u, allocW_ / 2);
+        halfH_ = std::max(1u, allocH_ / 2);
         quarterW_ = std::max(1u, halfW_ / 2);
         quarterH_ = std::max(1u, halfH_ / 2);
         eighthW_ = std::max(1u, quarterW_ / 2);
         eighthH_ = std::max(1u, quarterH_ / 2);
-        // AUD-01 / QW-06: always allocate tileStatsBuf_ for full 1.00x output tile count
-        // so scaling up after a low-scale resize can never write out of bounds on GPU.
+        // AUD-01 / QW-06: allocate tileStatsBuf_ for the max allocated tile count
+        // so scaling up within the budget can never write out of bounds on GPU.
         maxTileGroupsX_ = (halfW_ + 15) / 16;
         maxTileGroupsY_ = (halfH_ + 15) / 16;
         allocatedTileCount_ = std::max(1u, maxTileGroupsX_ * maxTileGroupsY_);
-        updateProcessingDims(procScale_);
+        updateProcessingDims(requestedScale_);
         cachedCamWarpZeroed_ = false;
+        descCache_.clear();
 
         const VkImageUsageFlags rwUsage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-        bool ok = createImage(featA_, width_, height_, VK_FORMAT_R16G16B16A16_SFLOAT, rwUsage) &&
-                  createImage(featB_, width_, height_, VK_FORMAT_R16G16B16A16_SFLOAT, rwUsage) &&
+        bool ok = createImage(featA_, allocW_, allocH_, VK_FORMAT_R16G16B16A16_SFLOAT, rwUsage) &&
+                  createImage(featB_, allocW_, allocH_, VK_FORMAT_R16G16B16A16_SFLOAT, rwUsage) &&
                   createImage(halfA_, halfW_, halfH_, VK_FORMAT_R16G16B16A16_SFLOAT, rwUsage) &&
                   createImage(halfB_, halfW_, halfH_, VK_FORMAT_R16G16B16A16_SFLOAT, rwUsage) &&
                   createImage(quarterA_, quarterW_, quarterH_, VK_FORMAT_R16G16B16A16_SFLOAT, rwUsage) &&
@@ -348,7 +364,7 @@ public:
                   createImage(flowRaw_, halfW_, halfH_, VK_FORMAT_R16G16B16A16_SFLOAT, rwUsage) &&
                   createImage(flowRefined_, halfW_, halfH_, VK_FORMAT_R16G16B16A16_SFLOAT, rwUsage) &&
                   createImage(flowWarped_, halfW_, halfH_, VK_FORMAT_R16G16B16A16_SFLOAT, rwUsage) &&
-                  createImage(occConf_, width_, height_, VK_FORMAT_R16G16B16A16_SFLOAT, rwUsage) &&
+                  createImage(occConf_, allocW_, allocH_, VK_FORMAT_R16G16B16A16_SFLOAT, rwUsage) &&
                   createImage(synthImg_, width_, height_, VK_FORMAT_R8G8B8A8_UNORM, rwUsage) &&
                   createBuffer(tileStatsBuf_, VkDeviceSize(allocatedTileCount_) * 32) &&
                   createBuffer(camMotionBuf_, 64);
@@ -365,19 +381,29 @@ public:
     // GPU images or buffers. Invalidates incompatible cached motion pairs safely.
     bool setProcessingScale(float scale) {
         if (!initialized_ || width_ == 0 || height_ == 0) return false;
-        const float clamped = std::clamp(scale, 0.50f, 1.00f);
-        uint32_t newW = width_, newH = height_;
-        AdaptiveResolutionControl::alignedDimensions(width_, height_, clamped, newW, newH);
-        const bool changed = (newW != procWidth_ || newH != procHeight_);
-        procScale_ = clamped;
-        if (!changed) return false;
-        invalidatePair();
-        updateProcessingDims(clamped);
-        if (tileCount_ > allocatedTileCount_) {
+        const auto plan = AdaptiveResolutionControl::computeProcessingPlan(
+            width_, height_, scale, config.useFixedPixelBudget, config.motionPixelBudget);
+        // Clamp to allocated internal image bounds (never exceed allocW_ x allocH_).
+        const uint32_t targetW = std::min(plan.procW, allocW_);
+        const uint32_t targetH = std::min(plan.procH, allocH_);
+        const uint32_t targetHalfW = std::max(1u, targetW / 2);
+        const uint32_t targetHalfH = std::max(1u, targetH / 2);
+        const uint32_t targetTiles = std::max(1u, ((targetHalfW + 15) / 16) * ((targetHalfH + 15) / 16));
+        if (targetTiles > allocatedTileCount_) {
             // Defensive invariant check (AUD-01 / QW-06): never allow out-of-bounds tile reduction.
-            updateProcessingDims(procScale_);
             return false;
         }
+        const bool changed = (targetW != procWidth_ || targetH != procHeight_);
+        requestedScale_ = plan.requestedScale;
+        budgetScale_ = plan.budgetScale;
+        procScale_ = plan.effectiveScale;
+        if (!changed) {
+            actualScaleX_ = width_ > 0 ? float(procWidth_) / float(width_) : 1.0f;
+            actualScaleY_ = height_ > 0 ? float(procHeight_) / float(height_) : 1.0f;
+            return false;
+        }
+        invalidatePair();
+        updateProcessingDims(plan.effectiveScale);
         ++resolutionSwitchCount;
         return true;
     }
@@ -443,10 +469,10 @@ public:
                                    0, 0, nullptr, 0, nullptr, 7, initBarriers.data());
         }
 
-        const float featUvSX = float(procWidth_) / float(width_);
-        const float featUvSY = float(procHeight_) / float(height_);
-        const float featUvMX = (float(procWidth_) - 0.5f) / float(width_);
-        const float featUvMY = (float(procHeight_) - 0.5f) / float(height_);
+        const float featUvSX = float(procWidth_) / float(std::max(1u, allocW_));
+        const float featUvSY = float(procHeight_) / float(std::max(1u, allocH_));
+        const float featUvMX = (float(procWidth_) - 0.5f) / float(std::max(1u, allocW_));
+        const float featUvMY = (float(procHeight_) - 0.5f) / float(std::max(1u, allocH_));
         const float flowUvSX = float(procHalfW_) / float(halfW_);
         const float flowUvSY = float(procHalfH_) / float(halfH_);
         const float flowUvMX = (float(procHalfW_) - 0.5f) / float(halfW_);
@@ -633,10 +659,10 @@ public:
         const float subUvSY = float(procHalfH_) / float(std::max(1u, halfH_));
         const float subUvMX = (float(procHalfW_) - 0.5f) / float(std::max(1u, halfW_));
         const float subUvMY = (float(procHalfH_) - 0.5f) / float(std::max(1u, halfH_));
-        const float occUvSX = float(procWidth_) / float(std::max(1u, width_));
-        const float occUvSY = float(procHeight_) / float(std::max(1u, height_));
-        const float occUvMX = (float(procWidth_) - 0.5f) / float(std::max(1u, width_));
-        const float occUvMY = (float(procHeight_) - 0.5f) / float(std::max(1u, height_));
+        const float occUvSX = float(procWidth_) / float(std::max(1u, allocW_));
+        const float occUvSY = float(procHeight_) / float(std::max(1u, allocH_));
+        const float occUvMX = (float(procWidth_) - 0.5f) / float(std::max(1u, allocW_));
+        const float occUvMY = (float(procHeight_) - 0.5f) / float(std::max(1u, allocH_));
 
         // Stage 8: Arbitrary-phase synthesis at FULL output resolution + anisotropic flow scaling
         bindSet(8, {viewA, viewB, lastCameraWarpDispatched ? flowWarped_.view : flowRefined_.view, occConf_.view}, {synthImg_.view}, {camMotionBuf_.buffer});
@@ -710,10 +736,12 @@ public:
         initialized_ = false;
         pairPrepared = false;
         cachedPairAId = cachedPairBId = 0;
-        width_ = height_ = halfW_ = halfH_ = quarterW_ = quarterH_ = eighthW_ = eighthH_ = 0;
+        width_ = height_ = allocW_ = allocH_ = halfW_ = halfH_ = quarterW_ = quarterH_ = eighthW_ = eighthH_ = 0;
         procWidth_ = procHeight_ = procHalfW_ = procHalfH_ = procQuarterW_ = procQuarterH_ = procEighthW_ = procEighthH_ = 0;
         allocatedTileCount_ = maxTileGroupsX_ = maxTileGroupsY_ = 0;
+        requestedScale_ = budgetScale_ = procScale_ = actualScaleX_ = actualScaleY_ = 1.0f;
         cachedCamWarpZeroed_ = false;
+        descCache_.clear();
     }
 
 private:
@@ -721,17 +749,29 @@ private:
     VkDevice device_ = VK_NULL_HANDLE;
     Dispatch vk_{};
     bool initialized_ = false;
-    uint32_t width_ = 0, height_ = 0, halfW_ = 0, halfH_ = 0;
+    uint32_t width_ = 0, height_ = 0, allocW_ = 0, allocH_ = 0, halfW_ = 0, halfH_ = 0;
     uint32_t quarterW_ = 0, quarterH_ = 0, eighthW_ = 0, eighthH_ = 0;
     uint32_t procWidth_ = 0, procHeight_ = 0, procHalfW_ = 0, procHalfH_ = 0;
     uint32_t procQuarterW_ = 0, procQuarterH_ = 0, procEighthW_ = 0, procEighthH_ = 0;
+    float requestedScale_ = 1.0f;
+    float budgetScale_ = 1.0f;
     float procScale_ = 1.0f;
+    float actualScaleX_ = 1.0f;
+    float actualScaleY_ = 1.0f;
     bool cachedCamWarpZeroed_ = false;
     uint32_t maxTileGroupsX_ = 0, maxTileGroupsY_ = 0, allocatedTileCount_ = 0;
     uint32_t tileGroupsX_ = 0, tileGroupsY_ = 0, tileCount_ = 0;
 
     void updateProcessingDims(float scale) {
-        AdaptiveResolutionControl::alignedDimensions(width_, height_, scale, procWidth_, procHeight_);
+        const auto plan = AdaptiveResolutionControl::computeProcessingPlan(
+            width_, height_, scale, config.useFixedPixelBudget, config.motionPixelBudget);
+        requestedScale_ = plan.requestedScale;
+        budgetScale_ = plan.budgetScale;
+        procScale_ = plan.effectiveScale;
+        procWidth_ = std::min(plan.procW, allocW_ > 0u ? allocW_ : plan.procW);
+        procHeight_ = std::min(plan.procH, allocH_ > 0u ? allocH_ : plan.procH);
+        actualScaleX_ = width_ > 0u ? float(procWidth_) / float(width_) : 1.0f;
+        actualScaleY_ = height_ > 0u ? float(procHeight_) / float(height_) : 1.0f;
         procHalfW_ = std::max(1u, procWidth_ / 2);
         procHalfH_ = std::max(1u, procHeight_ / 2);
         procQuarterW_ = std::max(1u, procHalfW_ / 2);
@@ -912,10 +952,10 @@ private:
         const float flowUvSY = float(procHalfH_) / float(std::max(1u, halfH_));
         const float flowUvMX = (float(procHalfW_) - 0.5f) / float(std::max(1u, halfW_));
         const float flowUvMY = (float(procHalfH_) - 0.5f) / float(std::max(1u, halfH_));
-        const float occUvSX = float(procWidth_) / float(std::max(1u, width_));
-        const float occUvSY = float(procHeight_) / float(std::max(1u, height_));
-        const float occUvMX = (float(procWidth_) - 0.5f) / float(std::max(1u, width_));
-        const float occUvMY = (float(procHeight_) - 0.5f) / float(std::max(1u, height_));
+        const float occUvSX = float(procWidth_) / float(std::max(1u, allocW_));
+        const float occUvSY = float(procHeight_) / float(std::max(1u, allocH_));
+        const float occUvMX = (float(procWidth_) - 0.5f) / float(std::max(1u, allocW_));
+        const float occUvMY = (float(procHeight_) - 0.5f) / float(std::max(1u, allocH_));
         const float flowScaleX = float(width_) / float(std::max(1u, procHalfW_));
         const float flowScaleY = float(height_) / float(std::max(1u, procHalfH_));
 
@@ -1003,6 +1043,14 @@ private:
         bindSetTo(descSets_[stage], sampled, storageImg, ssbos);
     }
 
+    struct CachedDescBinding {
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        uint8_t sc = 0, st = 0, ss = 0;
+        std::array<VkImageView, 6> imgs{};
+        std::array<VkBuffer, 6> bufs{};
+    };
+    std::vector<CachedDescBinding> descCache_{};
+
     void bindSetTo(VkDescriptorSet dstSet,
                    std::initializer_list<VkImageView> sampled,
                    std::initializer_list<VkImageView> storageImg,
@@ -1011,6 +1059,26 @@ private:
         constexpr size_t capacity = 6;
         if (sampled.size()+storageImg.size()+ssbos.size()>capacity)
             throw std::logic_error("QW descriptor capacity exceeded");
+        CachedDescBinding key{};
+        key.set = dstSet;
+        key.sc = static_cast<uint8_t>(sampled.size());
+        key.st = static_cast<uint8_t>(storageImg.size());
+        key.ss = static_cast<uint8_t>(ssbos.size());
+        size_t ki = 0;
+        for (VkImageView v : sampled) key.imgs[ki++] = v;
+        for (VkImageView v : storageImg) key.imgs[ki++] = v;
+        size_t kb = 0;
+        for (VkBuffer b : ssbos) key.bufs[kb++] = b;
+        for (const auto& entry : descCache_) {
+            if (entry.set == key.set) {
+                if (entry.sc == key.sc && entry.st == key.st && entry.ss == key.ss &&
+                    entry.imgs == key.imgs && entry.bufs == key.bufs) {
+                    ++descriptorCacheHits;
+                    return;
+                }
+                break;
+            }
+        }
         std::array<VkDescriptorImageInfo,capacity> imgInfos{};
         size_t imageIndex=0, bufferIndex=0;
         for (VkImageView v : sampled) {
@@ -1046,6 +1114,12 @@ private:
             }
         }
         vk_.updateDescriptorSets(device_, total, writes.data(), 0, nullptr);
+        ++descriptorUpdateCount;
+        bool replaced = false;
+        for (auto& entry : descCache_) {
+            if (entry.set == key.set) { entry = key; replaced = true; break; }
+        }
+        if (!replaced) descCache_.push_back(key);
     }
 
     void dispatchStage(VkCommandBuffer cmd, unsigned stage, uint32_t w, uint32_t h,

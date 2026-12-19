@@ -579,7 +579,9 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                 Us submit=0;
                 const float drawPhase=p.activePhase;
                 auto drawStart=nowUs();
-                auto result=display.draw(texture,current->frame.id*2-(mid?1:0),mid?p.cutoff:p.expiry,submit,
+                const uint64_t phaseSlot=mid?std::clamp<uint64_t>(ws.resultSlot?ws.resultSlot:1u,1u,3u):0u;
+                const uint64_t uniqueFrameId=mid?(current->frame.id*4u-(4u-phaseSlot)):(current->frame.id*4u);
+                auto result=display.draw(texture,uniqueFrameId,mid?p.cutoff:p.expiry,submit,
                                          p.realDue+p.minMidGap,epoch);
                 auto end=nowUs();
                 if(!s.cfg.priority40&&(result==Draw::ok||(!p.a29&&result==Draw::drawing)))p.samplePresent(end-drawStart,end);
@@ -628,7 +630,7 @@ void pump(Session& s,Graphics& g,Worker& worker,Output& display,unsigned hz){
                     if((s.cfg.stability41||s.cfg.alpha50)&&mid){worker.cancel();ready=0;} // consumed result, no late-GPU count
                     if(mid&&display.trace&&display.trace->rows.size()<Trace::limit&&!s.newer())
                         display.trace->content.submit(g,previous->tex.get(),current->tex.get(),texture,
-                            current->frame.id*2-1,nowUs());
+                            uniqueFrameId,nowUs());
                     // Collect fresh worker and capture state before launching the next phase.
                     if(mid&&p.alpha50&&p.mid)continue;
                     bool clockFallback=!current->frame.trusted||p.skip==Skip::clock;

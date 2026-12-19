@@ -154,7 +154,7 @@ struct Interop {
     Id pairEpoch=0;
     SubmitReserve reserve;
     double lastGpuMs=0;
-    BoundedFlightRing<3> flightRing{};
+    BoundedFlightRing<1> flightRing{};
     SubmissionTiming lastSubmission{};
     // QW-04: bound how many consecutive deadline misses adaptive resolution may defer Compat fallback.
     static constexpr unsigned kMaxAdaptiveDeferredMisses = 6;
@@ -234,7 +234,8 @@ struct Interop {
         if(s.cfg.alpha50 && (pairEpoch!=job.epoch || job.slotIndex==0)){
             vk.qwEngine.invalidatePair();
             if(pairEpoch!=job.epoch){cache={};pairEpoch=job.epoch;adaptiveDeferredMisses=0;}
-            if(recovery.probe(job.slotIndex,nowUs())){
+            const int64_t probeBudgetUs=std::max<int64_t>(0,job.deadline-job.enqueued);
+            if(recovery.probe(job.slotIndex,nowUs(),probeBudgetUs)){
                 vk.useQwEngine=true;
                 reserve={};
                 adaptiveDeferredMisses=0;
@@ -361,7 +362,13 @@ struct Interop {
                                      s.cfg.dynamic28?&retire:nullptr,s.cfg.pipeline29,job.phase,job.allowCameraWarp);
         }catch(...){
             if(flight.hasFlightSlot){
-                flightRing.retire(flight.flightSlot,id,job.epoch,FenceRetirementState::timedOut);
+                if(!vk.lastSubmitAttempted){
+                    flightRing.releaseUnused(flight.flightSlot,id,job.epoch);
+                    vk.releaseUnusedCmdSlot();
+                }else{
+                    flightRing.retire(flight.flightSlot,id,job.epoch,
+                        vk.uncertain?FenceRetirementState::timedOut:FenceRetirementState::deviceLost);
+                }
                 flight.hasFlightSlot=false;
             }
             throw;
@@ -531,6 +538,12 @@ struct Interop {
         // unless the current job timed out / is uncertain or we are already at the lowest tier (0.50x).
         bool qwSteppedDown=false;
         const bool missedDeadline=(released>=job.deadline);
+        if(vk.useQwEngine){
+            const int64_t qUs=std::max<int64_t>(0,static_cast<int64_t>((completion-gpuMs)*1000.0));
+            const int64_t gUs=gpuMs>0.0?static_cast<int64_t>(gpuMs*1000.0):0;
+            const int64_t bUs=std::max<int64_t>(0,job.deadline-job.enqueued);
+            recovery.recordQwCost(gUs,qUs,bUs);
+        }
         if(vk.useQwEngine && vk.scale==Scale::adaptive && vk.qwEngine.isAvailable() && !vk.uncertain){
             const double request=(released-job.enqueued)/1000.,budget=(job.deadline-job.enqueued)/1000.;
             const size_t prevTier=vk.qwAdaptiveRes.tier;
@@ -573,14 +586,19 @@ struct Interop {
                 adaptiveDeferredMisses=0;
             }else if(!missedDeadline){
                 adaptiveDeferredMisses=0;
-            }else if(gpuMs>0.0 && vk.qwAdaptiveRes.canStepDown() &&
+            }else if(gpuMs>0.0 &&
+                     vk.qwAdaptiveRes.hasEffectiveLowerTier(
+                         vk.qwEngine.outputWidth(), vk.qwEngine.outputHeight(),
+                         vk.qwEngine.config.useFixedPixelBudget, vk.qwEngine.config.motionPixelBudget) &&
                      adaptiveDeferredMisses<kMaxAdaptiveDeferredMisses){
                 ++adaptiveDeferredMisses;
                 deferFallbackForAdaptive=true;
             }
         }
+        const bool residualDominated=(gpuMs>0.0 && (completion-gpuMs)>gpuMs);
         const char* fallbackReason=vk.uncertain?"qw_fence_timeout":
             (gpuMs<=0.0)?"qw_deadlines_invalid_timestamp":
+            residualDominated?"qw_completion_residual_high":
             vk.qwAdaptiveRes.canStepDown()?"qw_deadlines_deferred_exhausted":
             "qw_deadlines_exhausted_at_min_scale";
         if(s.cfg.alpha50 && s.cfg.autoBackend && vk.qwEngine.isAvailable() &&

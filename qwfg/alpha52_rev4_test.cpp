@@ -102,7 +102,7 @@ struct SharedSlotModel {
 
 int main() {
     std::cout << "=== " << QWFG_VERSION_STR << " Stabilization Suite ===" << std::endl;
-    check(std::string(QWFG_VERSION_STR).find("Revision 4") != std::string::npos, "version string must be Revision 4");
+    check(std::string(QWFG_VERSION_STR).find("Alpha 5.") != std::string::npos, "version string must identify Alpha 5.x");
 
     // 1. GPT-01: Exact Compat private-scaled-A -> QW Engine shared-texture transition
     {

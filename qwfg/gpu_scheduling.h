@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <utility>
 
@@ -267,6 +268,84 @@ struct GpuPriorityController {
         restoreSucceeded = false;
         restoreFailed = true;
         return false;
+    }
+};
+
+// Alpha 5.3: Non-blocking multi-slot submission & safe resource retirement tracker.
+// Guarantees a command pool/buffer/fence/image slot is never reset or reused
+// while its GPU submission is still in flight (prevents early reuse hazards).
+template<size_t N = 3>
+struct CommandSlotRing {
+    static_assert(N >= 1, "CommandSlotRing requires at least one slot");
+    enum class SlotState : uint8_t { free = 0, inFlight = 1, completed = 2, quarantined = 3 };
+
+    struct Slot {
+        SlotState state = SlotState::free;
+        uint64_t frameId = 0;
+        uint64_t epoch = 0;
+        int64_t submittedAtUs = 0;
+        int64_t retiredAtUs = 0;
+    };
+
+    std::array<Slot, N> slots{};
+    size_t cursor = 0;
+    uint64_t submissions = 0;
+    uint64_t nonBlockingRetirements = 0;
+    uint64_t reuseBlockedCount = 0;
+    uint64_t quarantinedCount = 0;
+
+    void reset() { *this = {}; }
+
+    // Poll in-flight slots with a caller-supplied non-blocking fence status callback.
+    // Callback returns true ONLY when vkGetFenceStatus returned VK_SUCCESS.
+    template<typename PollFn>
+    size_t retireReady(int64_t nowUs, PollFn&& isSignaled) {
+        size_t retired = 0;
+        for (size_t i = 0; i < N; ++i) {
+            if (slots[i].state == SlotState::inFlight && isSignaled(i)) {
+                slots[i].state = SlotState::free;
+                slots[i].retiredAtUs = nowUs;
+                ++nonBlockingRetirements;
+                ++retired;
+            }
+        }
+        return retired;
+    }
+
+    // Acquire the next free slot without blocking. Returns false if all slots are in flight or quarantined.
+    bool acquire(size_t& outSlot, uint64_t frameId, uint64_t epoch, int64_t nowUs) {
+        for (size_t off = 0; off < N; ++off) {
+            const size_t idx = (cursor + off) % N;
+            if (slots[idx].state == SlotState::free) {
+                slots[idx] = {SlotState::inFlight, frameId, epoch, nowUs, 0};
+                cursor = (idx + 1) % N;
+                outSlot = idx;
+                ++submissions;
+                return true;
+            }
+        }
+        ++reuseBlockedCount;
+        return false;
+    }
+
+    void markCompleted(size_t slot, int64_t nowUs) {
+        if (slot >= N || slots[slot].state == SlotState::quarantined) return;
+        slots[slot].state = SlotState::free;
+        slots[slot].retiredAtUs = nowUs;
+    }
+
+    void quarantine(size_t slot) {
+        if (slot >= N) return;
+        if (slots[slot].state != SlotState::quarantined) {
+            slots[slot].state = SlotState::quarantined;
+            ++quarantinedCount;
+        }
+    }
+
+    size_t inFlightCount() const {
+        size_t c = 0;
+        for (const auto& s : slots) if (s.state == SlotState::inFlight) ++c;
+        return c;
     }
 };
 

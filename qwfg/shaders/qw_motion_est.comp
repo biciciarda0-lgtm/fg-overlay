@@ -21,9 +21,25 @@ layout(push_constant) uniform Push {
 
 // Shared memory tile: 26x26 covers 16x16 workgroup + radius 4 + 1 SAD border on each side.
 // RGBA16F round-trips through packed halves (both A and B packed into 10,816 bytes).
-const int side = 26;
+const int kMaxExhaustiveRadius = 4;
+const int kSadBorder = 1;
+const int kHalo = kMaxExhaustiveRadius + kSadBorder; // 5
+const int side = 16 + 2 * kHalo; // 26: exact shared-memory cover for 16x16 + r<=4 + 1px SAD border
 shared uvec4 tile[side * side];
-int indexOf(ivec2 p) { return p.y * side + p.x; }
+
+// Alpha 5.3 Rev 2: Static-block early-out threshold (3x3 weighted SAD in luma+grad).
+// Pixels below this error at (0,0) skip all motion search sweeps.
+const float kStaticZeroThreshold = 0.012;
+// Confident coarse-seed threshold: when the direct seed matches tightly (< 0.030),
+// refine strictly in a 3x3 (r=1) window. When confidence is low (>= 0.030), safely
+// fall back to local [-3..+3] shared-memory search + seed neighborhood to prevent
+// periodic texture aliasing traps (restores Translate/FastPan PSNR).
+const float kConfidentSeedThreshold = 0.030;
+
+int indexOf(ivec2 p) {
+    ivec2 c = clamp(p, ivec2(0), ivec2(side - 1));
+    return c.y * side + c.x;
+}
 
 float error3(vec3 a, vec3 b) {
     vec3 d = abs(a - b);
@@ -35,9 +51,10 @@ vec3 unpackB(uvec4 t) { return vec3(unpackHalf2x16(t.y), unpackHalf2x16(t.z).y);
 
 vec2 evalBidirectional(ivec2 p, ivec2 origin, ivec2 delta) {
     vec2 e = vec2(0.0);
+    ivec2 base = p - origin;
     for (int j = -1; j <= 1; ++j) {
         for (int i = -1; i <= 1; ++i) {
-            ivec2 local = p - origin + ivec2(i, j);
+            ivec2 local = base + ivec2(i, j);
             uvec4 a = tile[indexOf(local)];
             uvec4 b = tile[indexOf(local + delta)];
             vec2 za = unpackHalf2x16(a.z), zb = unpackHalf2x16(b.z);
@@ -50,9 +67,10 @@ vec2 evalBidirectional(ivec2 p, ivec2 origin, ivec2 delta) {
 
 float evalDir(ivec2 p, ivec2 origin, ivec2 delta, bool forward) {
     float e = 0.0;
+    ivec2 base = p - origin;
     for (int j = -1; j <= 1; ++j) {
         for (int i = -1; i <= 1; ++i) {
-            ivec2 local = p - origin + ivec2(i, j);
+            ivec2 local = base + ivec2(i, j);
             uvec4 a = tile[indexOf(local)];
             uvec4 b = tile[indexOf(local + delta)];
             vec2 za = unpackHalf2x16(a.z), zb = unpackHalf2x16(b.z);
@@ -66,20 +84,18 @@ float evalDir(ivec2 p, ivec2 origin, ivec2 delta, bool forward) {
     return e + 0.0008 * float(delta.x * delta.x + delta.y * delta.y);
 }
 
-// GPT-02: evaluate a seeded candidate reusing preloaded 3x3 reference patches
-// and the shared tile whenever (p + delta +- 1) lies inside the tile bounds.
 float evalSeededF(ivec2 p, ivec2 origin, ivec2 limit, ivec2 delta, vec3 refA[9]) {
-    ivec2 localBase = p - origin;
-    ivec2 lo = localBase + delta - 1;
-    ivec2 hi = localBase + delta + 1;
-    bool inTile = (lo.x >= 0 && lo.y >= 0 && hi.x < side && hi.y < side);
+    ivec2 localBase = p - origin + delta;
+    bool inTile = (localBase.x >= 1 && localBase.y >= 1 && localBase.x < side - 1 && localBase.y < side - 1);
     float e = 0.0;
     int k = 0;
     if (inTile) {
+        int row = localBase.y * side + localBase.x;
         for (int j = -1; j <= 1; ++j) {
-            for (int i = -1; i <= 1; ++i) {
-                e += error3(refA[k++], unpackB(tile[indexOf(localBase + delta + ivec2(i, j))]));
-            }
+            int off = row + j * side;
+            e += error3(refA[k++], unpackB(tile[off - 1]));
+            e += error3(refA[k++], unpackB(tile[off    ]));
+            e += error3(refA[k++], unpackB(tile[off + 1]));
         }
     } else {
         for (int j = -1; j <= 1; ++j) {
@@ -93,17 +109,17 @@ float evalSeededF(ivec2 p, ivec2 origin, ivec2 limit, ivec2 delta, vec3 refA[9])
 }
 
 float evalSeededB(ivec2 p, ivec2 origin, ivec2 limit, ivec2 delta, vec3 refB[9]) {
-    ivec2 localBase = p - origin;
-    ivec2 lo = localBase + delta - 1;
-    ivec2 hi = localBase + delta + 1;
-    bool inTile = (lo.x >= 0 && lo.y >= 0 && hi.x < side && hi.y < side);
+    ivec2 localBase = p - origin + delta;
+    bool inTile = (localBase.x >= 1 && localBase.y >= 1 && localBase.x < side - 1 && localBase.y < side - 1);
     float e = 0.0;
     int k = 0;
     if (inTile) {
+        int row = localBase.y * side + localBase.x;
         for (int j = -1; j <= 1; ++j) {
-            for (int i = -1; i <= 1; ++i) {
-                e += error3(refB[k++], unpackA(tile[indexOf(localBase + delta + ivec2(i, j))]));
-            }
+            int off = row + j * side;
+            e += error3(refB[k++], unpackA(tile[off - 1]));
+            e += error3(refB[k++], unpackA(tile[off    ]));
+            e += error3(refB[k++], unpackA(tile[off + 1]));
         }
     } else {
         for (int j = -1; j <= 1; ++j) {
@@ -121,7 +137,6 @@ void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     ivec2 origin = ivec2(gl_WorkGroupID.xy) * 16 - 5;
 
-    // Load shared 26x26 tile ONCE for ALL paths (zero-centered local search, seeded hits in tile, and L3 exhaustive).
     for (int i = int(gl_LocalInvocationIndex); i < side * side; i += 256) {
         ivec2 q = clamp(origin + ivec2(i % side, i / side), ivec2(0), limit);
         vec3 a = texelFetch(uFeatA, q, 0).rgb;
@@ -129,10 +144,9 @@ void main() {
         tile[i] = uvec4(packHalf2x16(a.xy), packHalf2x16(b.xy),
                         packHalf2x16(vec2(a.z, b.z)), 0u);
     }
-    barrier(); // partial workgroups must participate before returning
+    barrier();
     if (any(greaterThan(p, limit))) return;
 
-    // Pyramid-seeded local refinement path (L2 quarter-res and L1 half-res).
     if (pc.useCoarse != 0u) {
         vec2 normUv = (vec2(p) + 0.5) / max(vec2(float(pc.width), float(pc.height)), vec2(1.0));
         vec2 cUv = clamp(normUv * vec2(pc.coarseUvScaleX, pc.coarseUvScaleY),
@@ -141,68 +155,136 @@ void main() {
         int maxS = max(4, int(pc.maxSearchPx + 0.5));
         ivec2 seedF = clamp(ivec2(round(coarse.rg * 2.0)), ivec2(-maxS), ivec2(maxS));
         ivec2 seedB = clamp(ivec2(round(coarse.ba * 2.0)), ivec2(-maxS), ivec2(maxS));
-        int r = clamp(pc.searchRadius, 1, 3);
+        int maxR = clamp(pc.searchRadius, 1, 2);
 
-        // Preload pixel's 3x3 reference patches ONCE from shared memory (cuts global ref fetches to 0).
         vec3 refA[9];
         vec3 refB[9];
         ivec2 localBase = p - origin;
         int k = 0;
         for (int j = -1; j <= 1; ++j) {
+            int row = (localBase.y + j) * side + localBase.x;
             for (int i = -1; i <= 1; ++i) {
-                uvec4 t = tile[indexOf(localBase + ivec2(i, j))];
+                uvec4 t = tile[row + i];
                 refA[k] = unpackA(t);
                 refB[k] = unpackB(t);
                 ++k;
             }
         }
 
-        // 1. Evaluate (0,0) and local [-3..+3] anti-aliasing neighborhood strictly from shared memory.
+        // Step 1: Zero-motion check from shared memory (0 global fetches).
         ivec2 bestF = ivec2(0);
         ivec2 bestB = ivec2(0);
         float bestFErr = evalSeededF(p, origin, limit, ivec2(0), refA);
         float bestBErr = evalSeededB(p, origin, limit, ivec2(0), refB);
 
-        const int rLocal = 3;
-        for (int dy = -rLocal; dy <= rLocal; ++dy) {
-            for (int dx = -rLocal; dx <= rLocal; ++dx) {
-                if (dx == 0 && dy == 0) continue;
-                ivec2 d = ivec2(dx, dy);
-                float ef = evalSeededF(p, origin, limit, d, refA);
-                if (ef < bestFErr) { bestFErr = ef; bestF = d; }
-                float eb = evalSeededB(p, origin, limit, d, refB);
-                if (eb < bestBErr) { bestBErr = eb; bestB = d; }
+        const bool seedFZero = (seedF.x == 0 && seedF.y == 0);
+        const bool seedBZero = (seedB.x == 0 && seedB.y == 0);
+        const bool staticF = (bestFErr < kStaticZeroThreshold) && (abs(seedF.x) <= 1 && abs(seedF.y) <= 1);
+        const bool staticB = (bestBErr < kStaticZeroThreshold) && (abs(seedB.x) <= 1 && abs(seedB.y) <= 1);
+        if (staticF && staticB) {
+            imageStore(uOutFlow, p, vec4(0.0));
+            return;
+        }
+
+        // Step 2: Evaluate coarse seed directly when non-zero.
+        if (!staticF && !seedFZero) {
+            float ef = evalSeededF(p, origin, limit, seedF, refA);
+            if (ef < bestFErr) { bestFErr = ef; bestF = seedF; }
+        }
+        if (!staticB && !seedBZero) {
+            float eb = evalSeededB(p, origin, limit, seedB, refB);
+            if (eb < bestBErr) { bestBErr = eb; bestB = seedB; }
+        }
+
+        // Step 3: Adaptive confidence-gated refinement.
+        // - High confidence (< 0.030): compact 3x3 refinement around winner.
+        // - Low confidence (>= 0.030): safe fallback to shared-memory [-3..+3] local sweep
+        //   plus maxR (<=2) refinement around coarse seed (eliminates periodic aliasing traps).
+        if (!staticF) {
+            if (bestFErr < kConfidentSeedThreshold) {
+                ivec2 cF = bestF;
+                for (int dy = -1; dy <= 1; ++dy) {
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        if (dx == 0 && dy == 0) continue;
+                        ivec2 dF = clamp(cF + ivec2(dx, dy), ivec2(-maxS), ivec2(maxS));
+                        if (dF == cF || dF == ivec2(0)) continue;
+                        float ef = evalSeededF(p, origin, limit, dF, refA);
+                        if (ef < bestFErr) { bestFErr = ef; bestF = dF; }
+                    }
+                }
+            } else {
+                const int rLocal = 3;
+                for (int dy = -rLocal; dy <= rLocal; ++dy) {
+                    for (int dx = -rLocal; dx <= rLocal; ++dx) {
+                        if (dx == 0 && dy == 0) continue;
+                        float ef = evalSeededF(p, origin, limit, ivec2(dx, dy), refA);
+                        if (ef < bestFErr) { bestFErr = ef; bestF = ivec2(dx, dy); }
+                    }
+                }
+                for (int dy = -maxR; dy <= maxR; ++dy) {
+                    for (int dx = -maxR; dx <= maxR; ++dx) {
+                        ivec2 dF = clamp(seedF + ivec2(dx, dy), ivec2(-maxS), ivec2(maxS));
+                        if (dF == seedF) continue; // already evaluated in Step 2
+                        if (abs(dF.x) <= rLocal && abs(dF.y) <= rLocal) continue;
+                        float ef = evalSeededF(p, origin, limit, dF, refA);
+                        if (ef < bestFErr) { bestFErr = ef; bestF = dF; }
+                    }
+                }
+            }
+        }
+        if (!staticB) {
+            if (bestBErr < kConfidentSeedThreshold) {
+                ivec2 cB = bestB;
+                for (int dy = -1; dy <= 1; ++dy) {
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        if (dx == 0 && dy == 0) continue;
+                        ivec2 dB = clamp(cB + ivec2(dx, dy), ivec2(-maxS), ivec2(maxS));
+                        if (dB == cB || dB == ivec2(0)) continue;
+                        float eb = evalSeededB(p, origin, limit, dB, refB);
+                        if (eb < bestBErr) { bestBErr = eb; bestB = dB; }
+                    }
+                }
+            } else {
+                const int rLocal = 3;
+                for (int dy = -rLocal; dy <= rLocal; ++dy) {
+                    for (int dx = -rLocal; dx <= rLocal; ++dx) {
+                        if (dx == 0 && dy == 0) continue;
+                        float eb = evalSeededB(p, origin, limit, ivec2(dx, dy), refB);
+                        if (eb < bestBErr) { bestBErr = eb; bestB = ivec2(dx, dy); }
+                    }
+                }
+                for (int dy = -maxR; dy <= maxR; ++dy) {
+                    for (int dx = -maxR; dx <= maxR; ++dx) {
+                        ivec2 dB = clamp(seedB + ivec2(dx, dy), ivec2(-maxS), ivec2(maxS));
+                        if (dB == seedB) continue; // already evaluated in Step 2
+                        if (abs(dB.x) <= rLocal && abs(dB.y) <= rLocal) continue;
+                        float eb = evalSeededB(p, origin, limit, dB, refB);
+                        if (eb < bestBErr) { bestBErr = eb; bestB = dB; }
+                    }
+                }
             }
         }
 
-        // 2. Refine around upsampled coarse seed, skipping any candidate already tested in [-rLocal..+rLocal].
-        for (int dy = -r; dy <= r; ++dy) {
-            for (int dx = -r; dx <= r; ++dx) {
-                ivec2 dF = clamp(seedF + ivec2(dx, dy), ivec2(-maxS), ivec2(maxS));
-                if (abs(dF.x) > rLocal || abs(dF.y) > rLocal) {
-                    float ef = evalSeededF(p, origin, limit, dF, refA);
-                    if (ef < bestFErr) { bestFErr = ef; bestF = dF; }
-                }
-                ivec2 dB = clamp(seedB + ivec2(dx, dy), ivec2(-maxS), ivec2(maxS));
-                if (abs(dB.x) > rLocal || abs(dB.y) > rLocal) {
-                    float eb = evalSeededB(p, origin, limit, dB, refB);
-                    if (eb < bestBErr) { bestBErr = eb; bestB = dB; }
-                }
-            }
-        }
         imageStore(uOutFlow, p, vec4(vec2(bestF), vec2(bestB)));
         return;
     }
 
     // Shared-memory exhaustive (searchMode == 0) or guarded 2-step (searchMode == 1, opt-in only).
+    vec2 zeroErr = evalBidirectional(p, origin, ivec2(0));
+    if (zeroErr.x < kStaticZeroThreshold && zeroErr.y < kStaticZeroThreshold) {
+        imageStore(uOutFlow, p, vec4(0.0));
+        return;
+    }
+
     ivec2 bestF = ivec2(0);
     ivec2 bestB = ivec2(0);
-    vec2 cost = vec2(1e9);
+    vec2 cost = zeroErr;
     int r = clamp(pc.searchRadius, 0, 4);
 
     if (pc.searchMode == 1u && r >= 2) {
         for (int y = -r; y <= r; y += 2) {
             for (int x = -r; x <= r; x += 2) {
+                if (x == 0 && y == 0) continue;
                 ivec2 d = ivec2(x, y);
                 vec2 e = evalBidirectional(p, origin, d);
                 if (e.x < cost.x) { cost.x = e.x; bestF = d; }
@@ -229,6 +311,7 @@ void main() {
     } else {
         for (int y = -r; y <= r; ++y) {
             for (int x = -r; x <= r; ++x) {
+                if (x == 0 && y == 0) continue;
                 ivec2 d = ivec2(x, y);
                 vec2 e = evalBidirectional(p, origin, d);
                 if (e.x < cost.x) { cost.x = e.x; bestF = d; }

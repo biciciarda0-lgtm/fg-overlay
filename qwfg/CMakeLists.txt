@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(qwfg VERSION 1.1.0 LANGUAGES CXX) # Alpha 5.2 Revision 4
+project(qwfg VERSION 1.1.0 LANGUAGES CXX) # Alpha 5.3 Revision 3
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "64-bit build required")
 endif()
@@ -224,3 +224,18 @@ target_compile_features(alpha52_rev4_test PRIVATE cxx_std_20)
 target_include_directories(alpha52_rev4_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 add_test(NAME alpha52_rev4_stabilization COMMAND alpha52_rev4_test)
 set_tests_properties(alpha52_rev4_stabilization PROPERTIES TIMEOUT 30)
+
+add_executable(alpha53_test alpha53_test.cpp)
+target_compile_features(alpha53_test PRIVATE cxx_std_20)
+target_include_directories(alpha53_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+add_test(NAME alpha53_performance_recovery COMMAND alpha53_test)
+set_tests_properties(alpha53_performance_recovery PROPERTIES TIMEOUT 30)
+
+add_executable(alpha53_rev4_test alpha53_rev4_test.cpp)
+target_compile_features(alpha53_rev4_test PRIVATE cxx_std_20)
+target_include_directories(alpha53_rev4_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+if(DEFINED vkh_SOURCE_DIR)
+  target_include_directories(alpha53_rev4_test PRIVATE "${vkh_SOURCE_DIR}/include")
+endif()
+add_test(NAME alpha53_rev4_stabilization COMMAND alpha53_rev4_test)
+set_tests_properties(alpha53_rev4_stabilization PROPERTIES TIMEOUT 30)

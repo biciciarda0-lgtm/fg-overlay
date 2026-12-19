@@ -243,6 +243,8 @@ struct Adapter {
     VkPhysicalDevice id{};
     VkPhysicalDeviceProperties prop{};
     unsigned family=0,bits=0;
+    unsigned computeFamily=0,computeBits=0,familyQueueCount=1;
+    bool hasDedicatedCompute=false;
     std::string reason;
     bool hardware() const {
         return prop.deviceType==VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ||
@@ -266,10 +268,32 @@ struct Bench {
     Adapter gpu;
     VkDevice device{};
     VkQueue queue{};
+    // Alpha 5.3 Rev 4: Enforced safe single-slot GPU execution (1 in-flight).
+    // Worker::busy admits one GPU job at a time and QwVulkanEngine holds one shared
+    // descriptor/intermediate-image graph; multi-slot overlap is intentionally disabled
+    // until per-slot descriptors and intermediate images are warranted.
+    static constexpr size_t kAsyncSlots = 1;
+    struct AsyncGpuSlot {
+        VkCommandPool pool{};
+        VkCommandBuffer cmd{};
+        VkFence fence{};
+        VkQueryPool queries{};
+        uint64_t frameId=0;
+        uint64_t epoch=0;
+        bool inFlight=false;
+        bool quarantined=false;
+        Clock::time_point submittedAt{};
+    };
+    std::array<AsyncGpuSlot, kAsyncSlots> asyncSlots{};
+    // Active-slot convenience aliases kept in sync by bindActiveSlot() for legacy call sites.
     VkCommandPool pool{};
     VkCommandBuffer cmd{};
     VkFence fence{};
     VkQueryPool queries{};
+    void bindActiveSlot(size_t idx) {
+        auto& s = asyncSlots[idx % kAsyncSlots];
+        pool = s.pool; cmd = s.cmd; fence = s.fence; queries = s.queries;
+    }
     VkBuffer staging{};
     VkDeviceMemory host{};
     void* mapped{};
@@ -324,9 +348,16 @@ struct Bench {
 
     ~Bench() {
         if (device) {
-            if (!uncertain && api.vkDeviceWaitIdle) api.vkDeviceWaitIdle(device);
+            bool anyQuarantined = uncertain;
+            for (const auto& s : asyncSlots) if (s.quarantined) anyQuarantined = true;
+            if (!anyQuarantined && api.vkDeviceWaitIdle) api.vkDeviceWaitIdle(device);
             qwEngine.shutdown();
-            if (pool) api.vkDestroyCommandPool(device,pool,nullptr);
+            for (auto& s : asyncSlots) {
+                if (s.quarantined) continue; // never destroy potentially in-flight Vulkan objects
+                if (s.pool) api.vkDestroyCommandPool(device, s.pool, nullptr);
+                s.pool = VK_NULL_HANDLE; s.cmd = VK_NULL_HANDLE;
+            }
+            pool = VK_NULL_HANDLE; cmd = VK_NULL_HANDLE;
             engine.reset();spare.engine.reset();
             auto release=[&](Texture& t){
                 if (t.desc.view) api.vkDestroyImageView(device,t.desc.view,nullptr);
@@ -343,9 +374,16 @@ struct Bench {
             if (mapped) api.vkUnmapMemory(device,host);
             if (staging) api.vkDestroyBuffer(device,staging,nullptr);
             if (host) api.vkFreeMemory(device,host,nullptr);
-            if (queries) api.vkDestroyQueryPool(device,queries,nullptr);
-            if (fence) api.vkDestroyFence(device,fence,nullptr);
-            api.vkDestroyDevice(device,nullptr);
+            for (auto& s : asyncSlots) {
+                if (s.quarantined) continue;
+                if (s.queries) api.vkDestroyQueryPool(device, s.queries, nullptr);
+                if (s.fence) api.vkDestroyFence(device, s.fence, nullptr);
+                s.queries = VK_NULL_HANDLE; s.fence = VK_NULL_HANDLE;
+            }
+            queries = VK_NULL_HANDLE; fence = VK_NULL_HANDLE;
+            if (!anyQuarantined) {
+                api.vkDestroyDevice(device,nullptr);
+            }
         }
         if (instance) api.vkDestroyInstance(instance,nullptr);
 #ifdef _WIN32
@@ -385,12 +423,12 @@ struct Bench {
             return "requires synchronization2, maintenance4 and extended storage formats";
         constexpr auto work=VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT|VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT|
                             VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
-        for (auto fmt:{format,VK_FORMAT_A2B10G10R10_UNORM_PACK32,VK_FORMAT_R16_SFLOAT,VK_FORMAT_R16G16B16A16_SFLOAT}) {
+        for (auto fmt:{format,VK_FORMAT_A2B10G10R10_UNORM_PACK32,VK_FORMAT_R8G8B8A8_UNORM,VK_FORMAT_R16_SFLOAT,VK_FORMAT_R16G16B16A16_SFLOAT}) {
             VkFormatProperties p{};
             api.vkGetPhysicalDeviceFormatProperties(a.id,fmt,&p);
             VkFormatFeatureFlags need=work;
-            if (fmt==VK_FORMAT_A2B10G10R10_UNORM_PACK32)
-                need=VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT|VK_FORMAT_FEATURE_BLIT_SRC_BIT;
+            if (fmt==VK_FORMAT_A2B10G10R10_UNORM_PACK32 || fmt==VK_FORMAT_R8G8B8A8_UNORM)
+                need=VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT|VK_FORMAT_FEATURE_BLIT_SRC_BIT|VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
             if (fmt==format) need=VK_FORMAT_FEATURE_BLIT_DST_BIT|VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT|
                                     VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT|VK_FORMAT_FEATURE_TRANSFER_DST_BIT|
                                     VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
@@ -402,8 +440,21 @@ struct Bench {
         api.vkGetPhysicalDeviceQueueFamilyProperties(a.id,&n,families.data());
         bool found=false;
         for (unsigned i=0;i<n;++i) if ((families[i].queueFlags&(VK_QUEUE_COMPUTE_BIT|VK_QUEUE_GRAPHICS_BIT))==(VK_QUEUE_COMPUTE_BIT|VK_QUEUE_GRAPHICS_BIT)) {
-            a.family=i; a.bits=families[i].timestampValidBits; found=true;
+            a.family=i; a.bits=families[i].timestampValidBits; a.familyQueueCount=std::max(1u,families[i].queueCount); found=true;
             if (a.bits) break;
+        }
+        // Alpha 5.3 Rev 2: Capability DETECTION & LOGGING ONLY (cross-queue async compute dispatch is NOT yet active).
+        a.computeFamily=a.family;
+        a.computeBits=a.bits;
+        a.hasDedicatedCompute=false;
+        for (unsigned i=0;i<n;++i) {
+            const VkQueueFlags qf=families[i].queueFlags;
+            if ((qf&VK_QUEUE_COMPUTE_BIT) && !(qf&VK_QUEUE_GRAPHICS_BIT)) {
+                a.computeFamily=i;
+                a.computeBits=families[i].timestampValidBits;
+                a.hasDedicatedCompute=true;
+                if (a.computeBits) break;
+            }
         }
         return found?"":"no graphics+compute queue";
     }
@@ -442,7 +493,10 @@ struct Bench {
         require(o.software ? gpu.prop.deviceType==VK_PHYSICAL_DEVICE_TYPE_CPU : gpu.hardware(),
                 "Device type rejected. Software requires explicit CPU smoke mode");
         report("selected=",*best," ",gpu.prop.deviceName,o.software?" SOFTWARE SMOKE ONLY":" hardware",
-               " queue=",gpu.family," timestamp_period_ns=",gpu.prop.limits.timestampPeriod);
+               " queue=",gpu.family," family_queues=",gpu.familyQueueCount,
+               " async_compute_available=",gpu.hasDedicatedCompute?1:0,
+               " compute_queue_family=",gpu.computeFamily,
+               " timestamp_period_ns=",gpu.prop.limits.timestampPeriod);
         return true;
     }
 
@@ -504,19 +558,23 @@ struct Bench {
         check(api.vkCreateDevice(gpu.id,&ci,nullptr,&device),"CreateDevice");
         api.init(instance,get,device);
         api.vkGetDeviceQueue(device,gpu.family,0,&queue);
-        VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
-        pi.queueFamilyIndex=gpu.family;
-        check(api.vkCreateCommandPool(device,&pi,nullptr,&pool),"CreateCommandPool");
-        VkCommandBufferAllocateInfo command{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-        command.commandPool=pool; command.commandBufferCount=1; command.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        check(api.vkAllocateCommandBuffers(device,&command,&cmd),"AllocateCommandBuffers");
-        VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-        check(api.vkCreateFence(device,&fi,nullptr,&fence),"CreateFence");
-        if (gpu.bits && gpu.prop.limits.timestampPeriod>0) {
-            VkQueryPoolCreateInfo query{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
-            query.queryType=VK_QUERY_TYPE_TIMESTAMP; query.queryCount=kMaxQueries;
-            check(api.vkCreateQueryPool(device,&query,nullptr,&queries),"CreateQueryPool");
+        for (size_t i = 0; i < kAsyncSlots; ++i) {
+            auto& s = asyncSlots[i];
+            VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+            pi.queueFamilyIndex=gpu.family;
+            check(api.vkCreateCommandPool(device,&pi,nullptr,&s.pool),"CreateCommandPool");
+            VkCommandBufferAllocateInfo command{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+            command.commandPool=s.pool; command.commandBufferCount=1; command.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            check(api.vkAllocateCommandBuffers(device,&command,&s.cmd),"AllocateCommandBuffers");
+            VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+            check(api.vkCreateFence(device,&fi,nullptr,&s.fence),"CreateFence");
+            if (gpu.bits && gpu.prop.limits.timestampPeriod>0) {
+                VkQueryPoolCreateInfo query{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+                query.queryType=VK_QUERY_TYPE_TIMESTAMP; query.queryCount=kMaxQueries;
+                check(api.vkCreateQueryPool(device,&query,nullptr,&s.queries),"CreateQueryPool");
+            }
         }
+        bindActiveSlot(0);
     }
     void prepare(const Options& o) {
         configure(o.w,o.h,o.scale); bytes=VkDeviceSize(w)*h*4;
@@ -574,8 +632,19 @@ struct Bench {
         }
     }
 
+    bool lastSubmitAttempted=false;
+    bool lastSubmitSucceeded=false;
     void begin() {
         if(uncertain)throw std::logic_error("Cannot reuse an outstanding Vulkan submission");
+        lastSubmitAttempted=false;
+        lastSubmitSucceeded=false;
+        if (!hasActiveCmdSlot) {
+            size_t slot=0;
+            if (!acquireAsyncSlot(nextCmdSlotFrameId++, 1, slot)) {
+                throw std::logic_error("CommandSlotRing full: refusing early GPU resource reuse");
+            }
+        }
+        bindActiveSlot(activeCmdSlot);
         check(api.vkResetCommandPool(device,pool,0),"ResetCommandPool");
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         bi.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -583,23 +652,92 @@ struct Bench {
     }
     // Set immediately upon a deferred submit, cleared only on confirmed
     // completion or device loss. Worker quarantines even on a handoff error.
+    // Alpha 5.3 Rev 2: Wire CommandSlotRing<3> to track in-flight submissions and prevent early reuse.
+    // Note: vkWaitForFences remains ONLY as a bounded fallback drain when a fence is not yet signaled
+    // at handoff/teardown time; completed submissions retire non-blockingly via vkGetFenceStatus.
     bool uncertain=false;
+    qw::CommandSlotRing<kAsyncSlots> cmdSlotRing{};
+    size_t activeCmdSlot=0;
+    bool hasActiveCmdSlot=false;
+    uint64_t nextCmdSlotFrameId=1;
     Clock::time_point queuedAt{};
     double queueMs=0,fenceMs=0,overlapMs=0;
     bool fenceReady=false;
+    // Poll ALL in-flight async slots non-blockingly using each slot's own VkFence.
+    void releaseUnusedCmdSlot() {
+        if (hasActiveCmdSlot && !lastSubmitAttempted && !asyncSlots[activeCmdSlot].inFlight) {
+            const auto nowTicks = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();
+            cmdSlotRing.markCompleted(activeCmdSlot, nowTicks);
+            hasActiveCmdSlot = false;
+        }
+    }
+    size_t tryRetireCmdSlots() {
+        const auto nowTicks = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();
+        return cmdSlotRing.retireReady(nowTicks, [&](size_t idx) {
+            auto& s = asyncSlots[idx];
+            if (!s.inFlight || s.quarantined || !s.fence) return false;
+            if (api.vkGetFenceStatus(device, s.fence) == VK_SUCCESS) {
+                s.inFlight = false;
+                if (hasActiveCmdSlot && idx == activeCmdSlot) hasActiveCmdSlot = false;
+                return true;
+            }
+            return false;
+        });
+    }
+    // Acquire a free slot whose fence is confirmed signaled/unused; never blocks or reuses in-flight resources.
+    bool acquireAsyncSlot(uint64_t frameId, uint64_t epoch, size_t& outSlot) {
+        tryRetireCmdSlots();
+        const auto nowTicks = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();
+        if (!cmdSlotRing.acquire(outSlot, frameId, epoch, nowTicks)) return false;
+        auto& s = asyncSlots[outSlot];
+        if (s.inFlight || s.quarantined) {
+            cmdSlotRing.quarantine(outSlot);
+            return false;
+        }
+        s.frameId = frameId;
+        s.epoch = epoch;
+        s.inFlight = false;
+        bindActiveSlot(outSlot);
+        activeCmdSlot = outSlot;
+        hasActiveCmdSlot = true;
+        return true;
+    }
     struct QueuedWork {
         void (*run)(void*) noexcept;
         void* data;
     };
     double submit(const void* next=nullptr, uint64_t timeout=90'000'000'000ull,
                   const QueuedWork* workWhileQueued=nullptr,bool defer=false) {
+        tryRetireCmdSlots();
+        const auto submitUs = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();
+        if (!hasActiveCmdSlot) {
+            size_t slot=0;
+            if(!acquireAsyncSlot(nextCmdSlotFrameId++, 1, slot)) {
+                throw std::logic_error("CommandSlotRing full: refusing early GPU resource reuse");
+            }
+        }
+        bindActiveSlot(activeCmdSlot);
+        auto& activeSlot = asyncSlots[activeCmdSlot];
         check(api.vkEndCommandBuffer(cmd),"EndCommandBuffer");
         check(api.vkResetFences(device,1,&fence),"ResetFences");
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         si.pNext=next; si.commandBufferCount=1; si.pCommandBuffers=&cmd;
         auto start=Clock::now();
-        check(api.vkQueueSubmit(queue,1,&si,fence),"QueueSubmit");
+        lastSubmitAttempted=true;
+        VkResult submitRc=api.vkQueueSubmit(queue,1,&si,fence);
+        if (submitRc != VK_SUCCESS) {
+            if (submitRc == VK_ERROR_DEVICE_LOST) {
+                activeSlot.inFlight=false;
+                activeSlot.quarantined=true;
+                cmdSlotRing.quarantine(activeCmdSlot);
+                hasActiveCmdSlot=false;
+            }
+            check(submitRc,"QueueSubmit");
+        }
+        lastSubmitSucceeded=true;
         queuedAt=Clock::now();
+        activeSlot.inFlight=true;
+        activeSlot.submittedAt=queuedAt;
         queueMs=std::chrono::duration<double,std::milli>(queuedAt-start).count();
         if(defer){
             uncertain=true;
@@ -635,6 +773,7 @@ struct Bench {
                 // Live: device loss completes pending operations for destruction.
                 // A timeout does not. Keep the whole interop graph alive then.
                 uncertain=rc!=VK_ERROR_DEVICE_LOST;
+                if(hasActiveCmdSlot && uncertain) { asyncSlots[activeCmdSlot].quarantined = true; cmdSlotRing.quarantine(activeCmdSlot); }
                 check(rc,"Vulkan worker fence");
             }
             // Never destroy potentially in-flight objects or wait unboundedly
@@ -644,6 +783,12 @@ struct Bench {
         }
         auto end=Clock::now();
         uncertain=false;
+        if(hasActiveCmdSlot){
+            const auto endUs = std::chrono::duration_cast<std::chrono::microseconds>(end.time_since_epoch()).count();
+            asyncSlots[activeCmdSlot].inFlight=false;
+            cmdSlotRing.markCompleted(activeCmdSlot, endUs);
+            hasActiveCmdSlot=false;
+        }
         overlapMs=std::chrono::duration<double,std::milli>(waitStart-queued).count();
         fenceMs=std::chrono::duration<double,std::milli>(end-waitStart).count();
         return queueMs+overlapMs+fenceMs;
